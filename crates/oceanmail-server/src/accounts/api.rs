@@ -18,6 +18,9 @@ pub fn router() -> Router<AppState> {
         .route("/v0/sessions", post(create_session))
         .route("/v0/sessions/current", delete(delete_session))
         .route("/v0/me", get(me))
+        .route("/v0/me/password", post(change_password))
+        .route("/v0/me/mfa/totp", post(totp_enroll).delete(totp_disable))
+        .route("/v0/me/mfa/totp/confirm", post(totp_confirm))
 }
 
 /// An authenticated account, from `Authorization: Bearer oms_...`.
@@ -75,6 +78,8 @@ struct ErrorBody {
 struct LoginRequest {
     name: String,
     password: String,
+    /// Required when the account has TOTP enabled.
+    totp: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -86,7 +91,7 @@ struct LoginResponse {
 }
 
 async fn create_session(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
-    match store::login(&state.db, &req.name, &req.password).await {
+    match store::login(&state.db, &req.name, &req.password, req.totp.as_deref()).await {
         Ok(s) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -101,6 +106,13 @@ async fn create_session(State(state): State<AppState>, Json(req): Json<LoginRequ
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
                 error: "login refused",
+            }),
+        )
+            .into_response(),
+        Err(AccountsError::MfaRequired) => (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "totp required",
             }),
         )
             .into_response(),
@@ -128,5 +140,99 @@ async fn me(State(state): State<AppState>, auth: Authenticated) -> Response {
             tracing::error!(error = %e, "account lookup failed");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
+    }
+}
+
+fn accounts_error(e: AccountsError) -> Response {
+    let (status, msg): (StatusCode, &'static str) = match e {
+        AccountsError::LoginRefused => (StatusCode::FORBIDDEN, "current password is wrong"),
+        AccountsError::Password(super::password::PasswordError::TooShort) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "new password is too short",
+        ),
+        AccountsError::Password(super::password::PasswordError::TooLong) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "new password is too long")
+        }
+        AccountsError::TotpAlreadyEnabled => (StatusCode::CONFLICT, "totp already enabled"),
+        AccountsError::TotpNotEnabled => (StatusCode::CONFLICT, "totp not enabled"),
+        AccountsError::BadCode => (StatusCode::FORBIDDEN, "code is wrong or already used"),
+        other => {
+            tracing::error!(error = %other, "account operation failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    (status, Json(ErrorBody { error: msg })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Json(req): Json<PasswordChange>,
+) -> Response {
+    match store::change_password(
+        &state.db,
+        auth.account_id,
+        &req.current_password,
+        &req.new_password,
+        &auth.token,
+    )
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => accounts_error(e),
+    }
+}
+
+#[derive(Serialize)]
+struct EnrollResponse {
+    secret_base32: String,
+    otpauth_uri: String,
+}
+
+async fn totp_enroll(State(state): State<AppState>, auth: Authenticated) -> Response {
+    match store::totp_enroll(&state.db, auth.account_id).await {
+        Ok(e) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(EnrollResponse {
+                secret_base32: e.secret_base32,
+                otpauth_uri: e.otpauth_uri,
+            }),
+        )
+            .into_response(),
+        Err(e) => accounts_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CodeBody {
+    code: String,
+}
+
+async fn totp_confirm(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Json(req): Json<CodeBody>,
+) -> Response {
+    match store::totp_confirm(&state.db, auth.account_id, &req.code).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => accounts_error(e),
+    }
+}
+
+async fn totp_disable(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Json(req): Json<CodeBody>,
+) -> Response {
+    match store::totp_disable(&state.db, auth.account_id, &req.code).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => accounts_error(e),
     }
 }

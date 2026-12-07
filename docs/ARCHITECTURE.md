@@ -64,6 +64,8 @@ The binary applies pending migrations on start.
 | `POST /v0/sessions` | password login; returns a 1-hour bearer token |
 | `DELETE /v0/sessions/current` | log out the presented token |
 | `GET /v0/me` | the authenticated account |
+| `POST /v0/me/password` | change password (revokes the account's other sessions) |
+| `POST /v0/me/mfa/totp`, `POST /v0/me/mfa/totp/confirm`, `DELETE /v0/me/mfa/totp` | TOTP enroll, confirm, disable |
 
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
@@ -85,12 +87,19 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   or when the account is disabled.
 - **Throttling**: 10 failed logins in 15 minutes refuses further logins for that account,
   including with the right password, until failures age out.
-- Every login failure returns the same `401 {"error":"login refused"}`.
+- Every login failure returns the same `401 {"error":"login refused"}`, except that a right
+  password on an account with TOTP and no code returns `401 {"error":"totp required"}` so the
+  client can ask for one. A wrong code counts as a failed login.
+- **TOTP** (RFC 6238: HMAC-SHA1, 6 digits, 30 s, ±1 step) is optional per account. Enrollment
+  returns an `otpauth://` URI and needs one valid code to activate; a used time step cannot be
+  replayed (compare-and-set); disabling needs a fresh code. The shared secret is stored as-is
+  (lab), pending the storage/key-separation gate.
+- **Password change** checks the current password and revokes every other session.
 - **No public sign-up.** Operators create and disable accounts with
   `oceanmail-server account create (person|vessel) NAME` (password on stdin) and
   `oceanmail-server account disable NAME`.
 
-Not implemented: MFA, recovery, password change, device keys, Station-mediated login.
+Not implemented: recovery codes, passkeys, device keys, Station-mediated login.
 
 
 ## Station registry and the Station listener (provisional)

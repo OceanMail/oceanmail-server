@@ -82,7 +82,7 @@ async fn call(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
 }
 
 async fn session(pool: &PgPool, name: &str) -> String {
-    accounts::login(pool, name, PW).await.unwrap().token
+    accounts::login(pool, name, PW, None).await.unwrap().token
 }
 
 fn client(method: &str, uri: &str, token: &str) -> Request<Body> {
