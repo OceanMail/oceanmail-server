@@ -31,6 +31,7 @@ const USAGE: &str = "usage:
   oceanmail-server account create (person|vessel) NAME   (password on stdin)
   oceanmail-server account disable NAME
   oceanmail-server station-ca init
+  oceanmail-server station status
   oceanmail-server station pending
   oceanmail-server station approve REGISTRATION_ID
   oceanmail-server station reject REGISTRATION_ID
@@ -64,6 +65,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "Station CA created. SHA-256 fingerprint: {}",
                 ca.fingerprint()
             );
+            Ok(())
+        }
+        ["station", "status"] => {
+            for st in stations::store::status(&pool).await? {
+                println!("{}", serde_json::to_string(&st)?);
+            }
             Ok(())
         }
         ["station", "pending"] => {

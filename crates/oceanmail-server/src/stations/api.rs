@@ -34,6 +34,8 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/station/whoami", get(whoami))
         .merge(crate::home::api::station_router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        // Telemetry batches carry their own, larger limit.
+        .merge(super::telemetry::router())
         .with_state(state)
 }
 
@@ -61,7 +63,12 @@ impl FromRequestParts<StationState> for AuthenticatedStation {
             return Err(err(StatusCode::UNAUTHORIZED, "client certificate required"));
         };
         match store::identify(&state.db, &sha).await {
-            Ok(Some(id)) => Ok(Self(id)),
+            Ok(Some(id)) => {
+                if let Err(e) = store::touch_last_seen(&state.db, id.station_id).await {
+                    tracing::warn!(error = %e, "could not record Station last contact");
+                }
+                Ok(Self(id))
+            }
             Ok(None) => Err(err(
                 StatusCode::FORBIDDEN,
                 "certificate not registered or revoked",
