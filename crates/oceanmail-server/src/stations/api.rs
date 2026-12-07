@@ -32,6 +32,7 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/stations/registrations", post(register))
         .route("/v0/stations/registrations/{id}", get(poll))
         .route("/v0/station/whoami", get(whoami))
+        .merge(crate::home::api::station_router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .with_state(state)
 }

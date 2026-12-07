@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod audit;
 pub mod config;
 pub mod db;
+pub mod home;
 pub mod http;
 pub mod stations;
 
