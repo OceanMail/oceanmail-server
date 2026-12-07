@@ -28,6 +28,7 @@ into its own crate and process without a rewrite.
 | Internet mail conversion and handoff | `mail` | not started |
 | Accounts, identity, authentication | `accounts` | provisional: names, passwords, sessions |
 | Telemetry, reputation, abuse | `telemetry` | not started |
+| Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
 | Grid coordination and publishing (incl. Station key directory) | `grid` | not started |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
@@ -43,6 +44,9 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address (loopback by default) |
 | `OCEANMAIL_DB_MAX_CONNECTIONS` | `10` | pool size, 1 to 1000 |
 | `OCEANMAIL_LOG` | `info` | `tracing` filter |
+| `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
+| `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
+| `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
 
 The binary applies pending migrations on start.
 
@@ -83,6 +87,52 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   `oceanmail-server account disable NAME`.
 
 Not implemented: MFA, recovery, password change, device keys, Station-mediated login.
+
+
+## Station registry and the Station listener (provisional)
+
+Implements option A of oceanmail-project #35 and D1/D2 of #47 until the owner decides:
+mutual TLS with a Server-issued Station client certificate, operator-approved registration.
+
+```text
+Station                                   Server (Station listener, TLS 1.3)
+  generate key, CSR  --POST /v0/stations/registrations {call_sign, csr_pem}-->  pending
+                     <-- 202 {registration_id, poll_token, csr_sha256, server_ca_pem}
+  pin server CA; read csr_sha256 to the operator out of band
+                                          operator: station pending / station approve ID
+  --GET /v0/stations/registrations/ID (Bearer poll_token)-->
+                     <-- {status: approved, certificate_pem}
+  --any Station request, client certificate-->  certificate looked up on every request
+```
+
+- **The Station CA** (`station-ca init`) is an ECDSA P-256 CA kept as two owner-only files.
+  It signs Station client certificates (1 year, `ClientAuth`, random 128-bit serial, subject
+  CN = call sign) and the Server's own certificate for this listener (issued in memory at
+  each start for `OCEANMAIL_STATION_TLS_NAMES`). Stations pin its SHA-256 fingerprint.
+  Production custody of this key is open (oceanmail-server #5).
+- **Registration** needs no client certificate. The call sign must be a valid Station name
+  (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
+  public key is used. At most 1000 requests may be pending. The poll token is stored hashed;
+  an unknown id and a wrong token both return 404.
+- **Approval** is an operator command. Approving a call sign that already has a Station
+  (replaced hardware) keeps the Station and revokes its old certificates; `station pending`
+  warns about this.
+- **Every request** that needs a Station requires a client certificate that chains to the CA
+  (checked in the TLS handshake) and is registered, unrevoked, unexpired and belongs to an
+  enabled Station (checked in the database). Revocation therefore takes effect on the next
+  request; no CRL is published yet.
+- Operator commands: `station pending`, `station approve ID`, `station reject ID`,
+  `station revoke CALL_SIGN`. All decisions are audited.
+
+| Path (Station listener) | Auth | Purpose |
+|---|---|---|
+| `GET /healthz` | none | liveness |
+| `POST /v0/stations/registrations` | none | request registration |
+| `GET /v0/stations/registrations/{id}` | poll token | status and certificate |
+| `GET /v0/station/whoami` | Station certificate | the Station's identity |
+
+Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
+oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
 
 ## Audit events
 

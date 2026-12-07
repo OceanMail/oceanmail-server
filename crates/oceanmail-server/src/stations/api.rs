@@ -1,0 +1,147 @@
+//! Station ↔ Server API, served only on the mutual-TLS Station listener.
+//!
+//! - `POST /v0/stations/registrations` (no client certificate needed)
+//! - `GET  /v0/stations/registrations/{id}` (poll token as Bearer)
+//! - `GET  /v0/station/whoami` (registered client certificate required)
+
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::StationCa;
+use super::store::{self, StationIdentity, StationsError};
+use super::tls::StationPeer;
+
+#[derive(Clone)]
+pub struct StationState {
+    pub db: PgPool,
+    pub ca: Arc<StationCa>,
+}
+
+pub fn router(state: StationState) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v0/stations/registrations", post(register))
+        .route("/v0/stations/registrations/{id}", get(poll))
+        .route("/v0/station/whoami", get(whoami))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(ErrorBody { error: msg.into() })).into_response()
+}
+
+/// A request from a registered, unrevoked Station.
+pub struct AuthenticatedStation(pub StationIdentity);
+
+impl FromRequestParts<StationState> for AuthenticatedStation {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &StationState) -> Result<Self, Response> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<StationPeer>>()
+            .map(|c| c.0);
+        let Some(sha) = peer.and_then(|p| p.cert_sha256) else {
+            return Err(err(StatusCode::UNAUTHORIZED, "client certificate required"));
+        };
+        match store::identify(&state.db, &sha).await {
+            Ok(Some(id)) => Ok(Self(id)),
+            Ok(None) => Err(err(
+                StatusCode::FORBIDDEN,
+                "certificate not registered or revoked",
+            )),
+            Err(e) => {
+                tracing::error!(error = %e, "station lookup failed");
+                Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    call_sign: String,
+    csr_pem: String,
+}
+
+#[derive(Serialize)]
+struct RegisterResponse {
+    registration_id: Uuid,
+    poll_token: String,
+    status: &'static str,
+    /// Read this to the operator out of band so they approve the right request.
+    csr_sha256: String,
+    /// The Station pins this CA for the Server's certificate.
+    server_ca_sha256: String,
+    server_ca_pem: String,
+}
+
+async fn register(State(s): State<StationState>, Json(req): Json<RegisterRequest>) -> Response {
+    match store::request(&s.db, &req.call_sign, &req.csr_pem).await {
+        Ok(r) => (
+            StatusCode::ACCEPTED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(RegisterResponse {
+                registration_id: r.id,
+                poll_token: r.poll_token,
+                status: "pending",
+                csr_sha256: r.csr_sha256,
+                server_ca_sha256: s.ca.fingerprint(),
+                server_ca_pem: s.ca.ca_pem.clone(),
+            }),
+        )
+            .into_response(),
+        Err(e @ (StationsError::CallSign(_) | StationsError::BadCsr)) => {
+            err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
+        Err(StationsError::Busy) => err(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
+        Err(e) => {
+            tracing::error!(error = %e, "registration failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+async fn poll(
+    State(s): State<StationState>,
+    Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim().to_owned());
+    let Some(token) = token else {
+        return err(StatusCode::UNAUTHORIZED, "poll token required");
+    };
+    match store::poll(&s.db, id, &token).await {
+        Ok(Some(status)) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
+        // Unknown id and wrong token look the same.
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such registration"),
+        Err(e) => {
+            tracing::error!(error = %e, "registration poll failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+async fn whoami(AuthenticatedStation(id): AuthenticatedStation) -> Json<StationIdentity> {
+    Json(id)
+}

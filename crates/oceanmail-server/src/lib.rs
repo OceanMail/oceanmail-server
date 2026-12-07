@@ -10,5 +10,6 @@ pub mod audit;
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod stations;
 
 pub use config::Config;
