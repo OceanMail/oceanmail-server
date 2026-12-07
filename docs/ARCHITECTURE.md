@@ -51,6 +51,10 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
 | `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting |
+| `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
+| `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
+| `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
+| `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 
 The binary applies pending migrations on start.
 
@@ -187,6 +191,16 @@ must never carry message content or credentials. Retention is not decided.
 `oceanmail-server station status` lists each Station's live certificates, last contact
 (updated at most once a minute on authenticated requests), telemetry cursor and number of
 active accounts.
+
+## Retention and cleanup (provisional)
+
+`retention` deletes short-lived operational rows in batches of 5000: ended sessions,
+old failed-login rows and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
+telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
+lost. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
+retention run` runs one pass and prints the counts. A pass that deletes anything records
+one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
+#47); the defaults are placeholders. Audit events and mail are never deleted here.
 
 ## Audit events
 
