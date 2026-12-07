@@ -26,7 +26,25 @@ pub struct Config {
     /// Station CA directory (`OCEANMAIL_STATION_CA_DIR`), also used by the
     /// operator `station` commands without a listener.
     pub station_ca_dir: Option<std::path::PathBuf>,
+    /// LMTP handoff from the Postfix edge; off unless `OCEANMAIL_LMTP_LISTEN`
+    /// is set.
+    pub lmtp: Option<LmtpListenerConfig>,
 }
+
+#[derive(Clone, Debug)]
+pub struct LmtpListenerConfig {
+    /// `OCEANMAIL_LMTP_LISTEN`. Must be a loopback address: LMTP here is
+    /// plaintext and unauthenticated.
+    pub listen: SocketAddr,
+    /// `OCEANMAIL_MAIL_DOMAIN`: the public mail domain (ADR-011), required.
+    pub mail_domain: String,
+    /// `OCEANMAIL_MAX_MESSAGE_BYTES`, default 10 MiB.
+    pub max_message_bytes: usize,
+    /// `OCEANMAIL_HOSTNAME` for the LMTP greeting, default `localhost`.
+    pub hostname: String,
+}
+
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StationListenerConfig {
@@ -106,12 +124,53 @@ impl Config {
             }
         };
 
+        let lmtp = match get("OCEANMAIL_LMTP_LISTEN").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(raw) => {
+                let listen: SocketAddr =
+                    raw.parse()
+                        .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
+                            name: "OCEANMAIL_LMTP_LISTEN",
+                            reason: e.to_string(),
+                        })?;
+                if !listen.ip().is_loopback() {
+                    return Err(ConfigError::Invalid {
+                        name: "OCEANMAIL_LMTP_LISTEN",
+                        reason: "LMTP is plaintext and unauthenticated; bind it to loopback".into(),
+                    });
+                }
+                let mail_domain = get("OCEANMAIL_MAIL_DOMAIN")
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty() && d.contains('.') && !d.contains('@'))
+                    .ok_or(ConfigError::Missing("OCEANMAIL_MAIL_DOMAIN"))?;
+                let max_message_bytes = match get("OCEANMAIL_MAX_MESSAGE_BYTES") {
+                    None => DEFAULT_MAX_MESSAGE_BYTES,
+                    Some(v) => match v.parse::<usize>() {
+                        Ok(n) if (1024..=(100 * 1024 * 1024)).contains(&n) => n,
+                        _ => {
+                            return Err(ConfigError::Invalid {
+                                name: "OCEANMAIL_MAX_MESSAGE_BYTES",
+                                reason: format!("expected 1024..=104857600, got {v:?}"),
+                            });
+                        }
+                    },
+                };
+                Some(LmtpListenerConfig {
+                    listen,
+                    mail_domain,
+                    max_message_bytes,
+                    hostname: get("OCEANMAIL_HOSTNAME").unwrap_or_else(|| "localhost".into()),
+                })
+            }
+        };
+
         Ok(Self {
             database_url,
             listen,
             db_max_connections,
             station,
             station_ca_dir,
+            lmtp,
         })
     }
 }
@@ -164,6 +223,25 @@ mod tests {
             .station
             .unwrap();
         assert_eq!(s.tls_names, vec!["server.test", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn lmtp_is_loopback_only_and_needs_a_domain() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        let domain = ("OCEANMAIL_MAIL_DOMAIN", "OceanMail.test");
+        let open = ("OCEANMAIL_LMTP_LISTEN", "0.0.0.0:2424");
+        assert!(Config::from_lookup(lookup(&[base, domain, open])).is_err());
+        let lo = ("OCEANMAIL_LMTP_LISTEN", "127.0.0.1:2424");
+        assert!(
+            Config::from_lookup(lookup(&[base, lo])).is_err(),
+            "domain required"
+        );
+        let l = Config::from_lookup(lookup(&[base, lo, domain]))
+            .unwrap()
+            .lmtp
+            .unwrap();
+        assert_eq!(l.mail_domain, "oceanmail.test");
+        assert_eq!(l.max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod config;
 pub mod db;
 pub mod home;
 pub mod http;
+pub mod mail;
 pub mod stations;
 
 pub use config::Config;
