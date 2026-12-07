@@ -1,0 +1,71 @@
+name: Rust
+
+# Zero-tolerance gate, same rule as the Station (oceanmail-project DECISIONS.md,
+# 2026-10-27): any rustfmt diff, clippy warning, failing test or Cargo.lock
+# advisory fails. Exceptions must be explicit, reviewed entries with a reason.
+
+on:
+  push:
+    branches: [main]
+  # Every PR, including PRs stacked on another branch.
+  pull_request:
+  schedule:
+    # New advisories appear without code changes.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: oceanmail
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oceanmail"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # sqlx::test creates a fresh database per test from this URL.
+      DATABASE_URL: postgres://oceanmail:ci-only-not-a-secret@127.0.0.1:5432/postgres
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral Rust toolchain
+        run: |
+          RUST_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          "$CARGO_HOME/bin/rustup" component add clippy rustfmt --toolchain "$RUST_TOOLCHAIN"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: Clippy, all targets, warnings denied
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests (unit and PostgreSQL integration)
+        run: cargo test --locked
+      - name: Install pinned cargo-audit
+        run: cargo install --locked cargo-audit --version 0.22.2
+      - name: Audit Cargo.lock, warnings denied
+        run: cargo audit --deny warnings

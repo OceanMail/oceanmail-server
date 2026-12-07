@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/oceanmail-server"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

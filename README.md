@@ -34,6 +34,8 @@ The architectural SMTP/MX authority is settled; exact production provider, host 
 
 Server implementation must follow current 0.2 contracts. Reused authentication, queue, persistence and security patterns require review and revalidation.
 
+The stack is Rust, axum and PostgreSQL (owner decision 2026-12-07). The current code is a bootstrap skeleton: configuration, database migrations, health endpoints and an append-only audit log. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Immediate milestone
 
 Define and implement the narrow authenticated service contracts required for real 0.2 end-to-end operation, including Station/Server and direct-client/Server paths, while coordinating account/identity semantics with the Station and preserving truthful external-mail evidence.
