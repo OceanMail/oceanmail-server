@@ -1,0 +1,18 @@
+# Lab example only: hand inbound mail for the OceanMail domain from the Postfix
+# edge to oceanmail-server over LMTP on loopback. Not a production MX config:
+# no TLS policy, spam filtering, rate limits, DKIM/SPF/DMARC checks or
+# reputation handling here (oceanmail-project #47 D8, oceanmail-server #5).
+#
+# oceanmail-server environment for this example:
+#   OCEANMAIL_LMTP_LISTEN=127.0.0.1:2424
+#   OCEANMAIL_MAIL_DOMAIN=oceanmail.test
+
+virtual_mailbox_domains = oceanmail.test
+virtual_transport = lmtp:inet:127.0.0.1:2424
+# Recipient checks happen in oceanmail-server (550 5.1.1 for unknown users).
+# For early rejection at SMTP time, Postfix can verify recipients by probing
+# the LMTP service:
+smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, reject_unverified_recipient
+address_verify_map = btree:$data_directory/verify_cache
+# Keep in step with OCEANMAIL_MAX_MESSAGE_BYTES (default 10 MiB).
+message_size_limit = 10485760

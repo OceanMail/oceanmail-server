@@ -25,7 +25,7 @@ into its own crate and process without a rewrite.
 
 | Logical domain (project spine) | Module | State |
 |---|---|---|
-| Internet mail conversion and handoff | `mail` | not started |
+| Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue |
 | Accounts, identity, authentication | `accounts` | provisional: names, passwords, sessions |
 | Telemetry, reputation, abuse | `telemetry` | not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
@@ -47,6 +47,10 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
+| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP listener for the Postfix edge; loopback only |
+| `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
+| `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
+| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting |
 
 The binary applies pending migrations on start.
 
@@ -133,6 +137,33 @@ Station                                   Server (Station listener, TLS 1.3)
 
 Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
+
+## Inbound Internet mail (lab only)
+
+```text
+Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
+                                                     -> account-home mailbox (PostgreSQL)
+                                                     -> station_delivery_queue, one row per
+                                                        active Station of the account
+```
+
+- Postfix stays the public SMTP/MX edge (oceanmail-project #47 D8 option A). Example settings:
+  [examples/postfix-main.cf.snippet](examples/postfix-main.cf.snippet).
+- The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
+  PIPELINING, ENHANCEDSTATUSCODES, 8BITMIME and SIZE, and answers once per recipient after
+  DATA. It is plaintext and unauthenticated, so configuration refuses a non-loopback address.
+- Recipients: `name[+tag]@OCEANMAIL_MAIL_DOMAIN` goes to account `name` (ADR-011 section 4);
+  other domains, unknown and disabled accounts get `550 5.1.1`. At most 100 recipients.
+- Messages over `OCEANMAIL_MAX_MESSAGE_BYTES` are refused (`552 5.3.4`) at MAIL (declared
+  SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
+- Each message is stored and queued in one transaction, so a database failure returns
+  `451` and Postfix retries; nothing half-delivered is acknowledged.
+- **Bodies are stored unencrypted.** This is lab storage, not production security readiness.
+- Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
+- Audit rows record size and SHA-256 only, never addresses or content.
+
+Not implemented: transfer from the queue to Stations (OCP, #38/#39/#42), conversion for HF
+(#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
 
 ## Audit events
 

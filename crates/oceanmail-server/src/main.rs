@@ -6,7 +6,7 @@ use std::sync::Arc;
 use oceanmail_server::stations::{
     self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
 };
-use oceanmail_server::{Config, db, http};
+use oceanmail_server::{Config, db, http, mail};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -135,6 +135,25 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     };
 
+    let lmtp_task = match &config.lmtp {
+        None => None,
+        Some(lc) => {
+            let listener = tokio::net::TcpListener::bind(lc.listen).await?;
+            tracing::info!(listen = %lc.listen, domain = %lc.mail_domain, "LMTP listener started");
+            let cfg = mail::lmtp::LmtpConfig {
+                hostname: lc.hostname.clone(),
+                mail_domain: lc.mail_domain.clone(),
+                max_message_bytes: lc.max_message_bytes,
+            };
+            Some(tokio::spawn(mail::lmtp::serve(
+                listener,
+                pool.clone(),
+                cfg,
+                stop_rx.clone(),
+            )))
+        }
+    };
+
     let app = http::router(http::AppState { db: pool });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
@@ -144,6 +163,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
             .await
     });
     let mut station_task = station_task;
+    let mut lmtp_task = lmtp_task;
 
     // Run until a signal, or until either listener stops on its own (error).
     let early: Option<std::io::Result<()>> = tokio::select! {
@@ -155,6 +175,12 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
                 None => std::future::pending().await,
             }
         } => { station_task = None; Some(r?) }
+        Some(r) = async {
+            match lmtp_task.as_mut() {
+                Some(t) => Some(t.await),
+                None => std::future::pending().await,
+            }
+        } => { lmtp_task = None; Some(r?) }
     };
     let _ = stop_tx.send(true);
     if let Some(r) = early {
@@ -163,6 +189,9 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
     }
     main_task.await??;
     if let Some(t) = station_task {
+        t.await??;
+    }
+    if let Some(t) = lmtp_task {
         t.await??;
     }
     tracing::info!("oceanmail-server stopped");
