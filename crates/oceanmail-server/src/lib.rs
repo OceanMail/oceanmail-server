@@ -1,0 +1,13 @@
+//! OceanMail Server.
+//!
+//! One binary for now. Modules map to the logical service domains in
+//! `oceanmail-project/docs/architecture/backend-service-decomposition.md`
+//! and are kept separable: each owns its tables and exposes its own router.
+//! See `docs/ARCHITECTURE.md` in this repository.
+
+pub mod audit;
+pub mod config;
+pub mod db;
+pub mod http;
+
+pub use config::Config;
