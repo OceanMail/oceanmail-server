@@ -345,3 +345,70 @@ pub async fn identify(
         },
     ))
 }
+
+/// Record the time of a Station's latest authenticated request, at most once
+/// a minute per Station.
+pub async fn touch_last_seen(db: &PgPool, station_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE stations SET last_seen_at = now() WHERE id = $1 \
+         AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')",
+    )
+    .bind(station_id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StationStatus {
+    pub call_sign: String,
+    pub station_id: Uuid,
+    pub disabled: bool,
+    pub live_certificates: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen_at: Option<OffsetDateTime>,
+    pub telemetry_acked_through: i64,
+    pub active_accounts: i64,
+}
+
+type StatusRow = (String, Uuid, bool, i64, Option<OffsetDateTime>, i64, i64);
+
+/// Operator overview of every registered Station.
+pub async fn status(db: &PgPool) -> Result<Vec<StationStatus>, sqlx::Error> {
+    let rows: Vec<StatusRow> = sqlx::query_as(
+        "SELECT s.call_sign, s.id, s.disabled_at IS NOT NULL, \
+           (SELECT count(*) FROM station_certificates c \
+              WHERE c.station_id = s.id AND c.revoked_at IS NULL AND c.not_after > now()), \
+           s.last_seen_at, \
+           COALESCE((SELECT acked_through FROM station_telemetry_cursor t WHERE t.station_id = s.id), 0), \
+           (SELECT count(*) FROM account_station_grants g \
+              WHERE g.station_id = s.id AND g.status = 'active') \
+         FROM stations s ORDER BY s.call_sign",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                call_sign,
+                station_id,
+                disabled,
+                live_certificates,
+                last_seen_at,
+                telemetry_acked_through,
+                active_accounts,
+            )| {
+                StationStatus {
+                    call_sign,
+                    station_id,
+                    disabled,
+                    live_certificates,
+                    last_seen_at,
+                    telemetry_acked_through,
+                    active_accounts,
+                }
+            },
+        )
+        .collect())
+}

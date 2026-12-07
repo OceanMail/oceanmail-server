@@ -143,6 +143,7 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/stations/registrations` | none | request registration |
 | `GET /v0/stations/registrations/{id}` | poll token | status and certificate |
 | `GET /v0/station/whoami` | Station certificate | the Station's identity |
+| `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
 
 Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
@@ -173,6 +174,19 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
 
 Not implemented: transfer from the queue to Stations (OCP, #38/#39/#42), conversion for HF
 (#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
+
+## Station telemetry (provisional)
+
+The telemetry contract is outstanding project work; this is a placeholder shape. Stations
+number events 1, 2, 3, ... and send batches of up to 500 (`{seq, occurred_at, kind, data}`,
+`data` a JSON object of at most 4 KiB, `kind` like `link.up`). Ingest is idempotent per
+(Station, seq) and a batch is all-or-nothing. The reply's `acked_through` is the highest seq
+with every earlier event stored, so a Station may delete local copies up to it. Telemetry
+must never carry message content or credentials. Retention is not decided.
+
+`oceanmail-server station status` lists each Station's live certificates, last contact
+(updated at most once a minute on authenticated requests), telemetry cursor and number of
+active accounts.
 
 ## Audit events
 

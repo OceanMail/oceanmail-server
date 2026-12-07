@@ -10,6 +10,7 @@
 pub mod api;
 pub mod ca;
 pub mod store;
+pub mod telemetry;
 pub mod tls;
 
 pub use ca::StationCa;
