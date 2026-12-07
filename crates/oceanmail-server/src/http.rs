@@ -21,6 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v0/version", get(version))
         .merge(crate::accounts::api::router())
+        .merge(crate::home::api::client_router())
         .with_state(state)
 }
 
