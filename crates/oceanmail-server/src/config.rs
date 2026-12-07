@@ -21,6 +21,21 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Maximum database connections (`OCEANMAIL_DB_MAX_CONNECTIONS`).
     pub db_max_connections: u32,
+    /// Station mutual-TLS listener; off unless all three are set.
+    pub station: Option<StationListenerConfig>,
+    /// Station CA directory (`OCEANMAIL_STATION_CA_DIR`), also used by the
+    /// operator `station` commands without a listener.
+    pub station_ca_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StationListenerConfig {
+    /// `OCEANMAIL_STATION_LISTEN`
+    pub listen: SocketAddr,
+    /// `OCEANMAIL_STATION_TLS_NAMES`: comma-separated DNS names/IPs for the
+    /// Server certificate Stations will see.
+    pub tls_names: Vec<String>,
+    pub ca_dir: std::path::PathBuf,
 }
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
@@ -59,10 +74,44 @@ impl Config {
             },
         };
 
+        let station_ca_dir = get("OCEANMAIL_STATION_CA_DIR")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let station = match get("OCEANMAIL_STATION_LISTEN").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(raw) => {
+                let listen =
+                    raw.parse()
+                        .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
+                            name: "OCEANMAIL_STATION_LISTEN",
+                            reason: e.to_string(),
+                        })?;
+                let tls_names: Vec<String> = get("OCEANMAIL_STATION_TLS_NAMES")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if tls_names.is_empty() {
+                    return Err(ConfigError::Missing("OCEANMAIL_STATION_TLS_NAMES"));
+                }
+                let ca_dir = station_ca_dir
+                    .clone()
+                    .ok_or(ConfigError::Missing("OCEANMAIL_STATION_CA_DIR"))?;
+                Some(StationListenerConfig {
+                    listen,
+                    tls_names,
+                    ca_dir,
+                })
+            }
+        };
+
         Ok(Self {
             database_url,
             listen,
             db_max_connections,
+            station,
+            station_ca_dir,
         })
     }
 }
@@ -98,6 +147,23 @@ mod tests {
         assert!(c.listen.ip().is_loopback());
         assert_eq!(c.listen.port(), 8080);
         assert_eq!(c.db_max_connections, DEFAULT_DB_MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn station_listener_needs_names_and_ca() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        let c = Config::from_lookup(lookup(&[base])).unwrap();
+        assert!(c.station.is_none(), "off by default");
+        let l = ("OCEANMAIL_STATION_LISTEN", "0.0.0.0:8443");
+        assert!(Config::from_lookup(lookup(&[base, l])).is_err());
+        let names = ("OCEANMAIL_STATION_TLS_NAMES", "server.test, 10.0.0.1");
+        assert!(Config::from_lookup(lookup(&[base, l, names])).is_err());
+        let ca = ("OCEANMAIL_STATION_CA_DIR", "/var/lib/oceanmail/station-ca");
+        let s = Config::from_lookup(lookup(&[base, l, names, ca]))
+            .unwrap()
+            .station
+            .unwrap();
+        assert_eq!(s.tls_names, vec!["server.test", "10.0.0.1"]);
     }
 
     #[test]

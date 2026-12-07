@@ -1,6 +1,11 @@
 use std::process::ExitCode;
 
 use oceanmail_server::accounts::{self, AccountKind};
+use std::sync::Arc;
+
+use oceanmail_server::stations::{
+    self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
+};
 use oceanmail_server::{Config, db, http};
 use tracing_subscriber::EnvFilter;
 
@@ -24,7 +29,12 @@ async fn main() -> ExitCode {
 const USAGE: &str = "usage:
   oceanmail-server [serve]
   oceanmail-server account create (person|vessel) NAME   (password on stdin)
-  oceanmail-server account disable NAME";
+  oceanmail-server account disable NAME
+  oceanmail-server station-ca init
+  oceanmail-server station pending
+  oceanmail-server station approve REGISTRATION_ID
+  oceanmail-server station reject REGISTRATION_ID
+  oceanmail-server station revoke CALL_SIGN";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,17 +58,113 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             accounts::store::disable(&pool, name).await?;
             Ok(())
         }
+        ["station-ca", "init"] => {
+            let ca = StationCa::init(ca_dir(&config)?)?;
+            println!(
+                "Station CA created. SHA-256 fingerprint: {}",
+                ca.fingerprint()
+            );
+            Ok(())
+        }
+        ["station", "pending"] => {
+            for r in stations::store::pending(&pool).await? {
+                println!("{}", serde_json::to_string(&r)?);
+            }
+            Ok(())
+        }
+        ["station", "approve", id] => {
+            let ca = StationCa::load(ca_dir(&config)?)?;
+            let a = stations::store::approve(&pool, &ca, id.parse()?).await?;
+            println!(
+                "approved {} (station {}), certificate serial {}, {} previous certificate(s) revoked",
+                a.call_sign, a.station_id, a.serial_hex, a.revoked_previous
+            );
+            Ok(())
+        }
+        ["station", "reject", id] => {
+            stations::store::reject(&pool, id.parse()?).await?;
+            Ok(())
+        }
+        ["station", "revoke", call_sign] => {
+            let n = stations::store::revoke(&pool, call_sign).await?;
+            println!("{n} certificate(s) revoked");
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
 }
 
+fn ca_dir(config: &Config) -> Result<&std::path::Path, &'static str> {
+    config
+        .station_ca_dir
+        .as_deref()
+        .ok_or("OCEANMAIL_STATION_CA_DIR is not set")
+}
+
 async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+
+    let station_task = match &config.station {
+        None => None,
+        Some(sc) => {
+            // Fail closed: no CA, no Station listener, no start.
+            let ca = Arc::new(StationCa::load(&sc.ca_dir)?);
+            let tls = ca.server_config(&sc.tls_names)?;
+            let listener = StationTlsListener::bind(sc.listen, tls).await?;
+            tracing::info!(
+                listen = %sc.listen,
+                ca_sha256 = %ca.fingerprint(),
+                "Station mutual-TLS listener started"
+            );
+            let app = stations::api::router(StationState {
+                db: pool.clone(),
+                ca,
+            });
+            let rx = stop_rx.clone();
+            Some(tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<StationPeer>(),
+                )
+                .with_graceful_shutdown(stopped(rx))
+                .await
+            }))
+        }
+    };
+
     let app = http::router(http::AppState { db: pool });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let mut main_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stopped(stop_rx))
+            .await
+    });
+    let mut station_task = station_task;
+
+    // Run until a signal, or until either listener stops on its own (error).
+    let early: Option<std::io::Result<()>> = tokio::select! {
+        () = shutdown_signal() => None,
+        r = &mut main_task => Some(r?),
+        Some(r) = async {
+            match station_task.as_mut() {
+                Some(t) => Some(t.await),
+                None => std::future::pending().await,
+            }
+        } => { station_task = None; Some(r?) }
+    };
+    let _ = stop_tx.send(true);
+    if let Some(r) = early {
+        r?;
+        return Err("a listener stopped unexpectedly".into());
+    }
+    main_task.await??;
+    if let Some(t) = station_task {
+        t.await??;
+    }
     tracing::info!("oceanmail-server stopped");
     Ok(())
 }
