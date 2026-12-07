@@ -5,6 +5,7 @@
 //! and are kept separable: each owns its tables and exposes its own router.
 //! See `docs/ARCHITECTURE.md` in this repository.
 
+pub mod accounts;
 pub mod audit;
 pub mod config;
 pub mod db;
