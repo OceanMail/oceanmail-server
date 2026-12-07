@@ -28,6 +28,7 @@ async fn main() -> ExitCode {
 
 const USAGE: &str = "usage:
   oceanmail-server [serve]
+  oceanmail-server retention run
   oceanmail-server account create (person|vessel) NAME   (password on stdin)
   oceanmail-server account disable NAME
   oceanmail-server station-ca init
@@ -53,6 +54,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let pw = pw.trim_end_matches(['\r', '\n']);
             let a = accounts::store::create(&pool, name, kind, pw).await?;
             println!("{}", serde_json::to_string(&a)?);
+            Ok(())
+        }
+        ["retention", "run"] => {
+            let r = oceanmail_server::retention::run_once(
+                &pool,
+                &config.retention,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&r)?);
             Ok(())
         }
         ["account", "disable", name] => {
@@ -161,6 +172,12 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     };
 
+    let retention_task = tokio::spawn(oceanmail_server::retention::run_periodically(
+        pool.clone(),
+        config.retention.clone(),
+        stop_rx.clone(),
+    ));
+
     let app = http::router(http::AppState { db: pool });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
@@ -201,6 +218,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
     if let Some(t) = lmtp_task {
         t.await??;
     }
+    let _ = retention_task.await;
     tracing::info!("oceanmail-server stopped");
     Ok(())
 }

@@ -29,6 +29,8 @@ pub struct Config {
     /// LMTP handoff from the Postfix edge; off unless `OCEANMAIL_LMTP_LISTEN`
     /// is set.
     pub lmtp: Option<LmtpListenerConfig>,
+    /// Cleanup periods; see `crate::retention`.
+    pub retention: crate::retention::RetentionConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +166,10 @@ impl Config {
             }
         };
 
+        let retention = retention_from(&get)?;
+
         Ok(Self {
+            retention,
             database_url,
             listen,
             db_max_connections,
@@ -173,6 +178,44 @@ impl Config {
             lmtp,
         })
     }
+}
+
+fn bounded(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<Option<i64>, ConfigError> {
+    match get(name).filter(|v| !v.trim().is_empty()) {
+        None => Ok(None),
+        Some(v) => match v.trim().parse::<i64>() {
+            Ok(n) if range.contains(&n) => Ok(Some(n)),
+            _ => Err(ConfigError::Invalid {
+                name,
+                reason: format!("expected {}..={}, got {v:?}", range.start(), range.end()),
+            }),
+        },
+    }
+}
+
+fn retention_from(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<crate::retention::RetentionConfig, ConfigError> {
+    use time::Duration;
+    let mut r = crate::retention::RetentionConfig::default();
+    if let Some(s) = bounded(get, "OCEANMAIL_RETENTION_INTERVAL_SECS", 60..=86_400)? {
+        r.interval = std::time::Duration::from_secs(s.unsigned_abs());
+    }
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_SESSIONS_DAYS", 1..=3650)? {
+        r.sessions_after = Duration::days(d);
+    }
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", 1..=3650)? {
+        r.login_failures_after = Duration::days(d);
+    }
+    // 0 or unset keeps telemetry: its retention is not decided.
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_TELEMETRY_DAYS", 0..=3650)? {
+        r.telemetry_after = (d > 0).then(|| Duration::days(d));
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -242,6 +285,38 @@ mod tests {
             .unwrap();
         assert_eq!(l.mail_domain, "oceanmail.test");
         assert_eq!(l.max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn retention_settings() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        let r = Config::from_lookup(lookup(&[base])).unwrap().retention;
+        assert_eq!(r, crate::retention::RetentionConfig::default());
+        assert!(r.telemetry_after.is_none(), "telemetry kept by default");
+        let r = Config::from_lookup(lookup(&[
+            base,
+            ("OCEANMAIL_RETENTION_INTERVAL_SECS", "600"),
+            ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "7"),
+            ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "2"),
+            ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "90"),
+        ]))
+        .unwrap()
+        .retention;
+        assert_eq!(r.interval.as_secs(), 600);
+        assert_eq!(r.sessions_after, time::Duration::days(7));
+        assert_eq!(r.login_failures_after, time::Duration::days(2));
+        assert_eq!(r.telemetry_after, Some(time::Duration::days(90)));
+        for (k, bad) in [
+            ("OCEANMAIL_RETENTION_INTERVAL_SECS", "59"),
+            ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "0"),
+            ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "x"),
+            ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "-1"),
+        ] {
+            assert!(
+                Config::from_lookup(lookup(&[base, (k, bad)])).is_err(),
+                "{k}={bad}"
+            );
+        }
     }
 
     #[test]
