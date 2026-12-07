@@ -142,13 +142,13 @@ async fn throttles_after_repeated_failures(pool: PgPool) {
         .unwrap();
     for _ in 0..store::MAX_FAILURES {
         assert!(matches!(
-            store::login(&pool, "bob", "wrong password!!").await,
+            store::login(&pool, "bob", "wrong password!!", None).await,
             Err(AccountsError::LoginRefused)
         ));
     }
     // Even the right password is refused while throttled.
     assert!(matches!(
-        store::login(&pool, "bob", PW).await,
+        store::login(&pool, "bob", PW, None).await,
         Err(AccountsError::LoginRefused)
     ));
     // Failures age out of the window.
@@ -156,7 +156,7 @@ async fn throttles_after_repeated_failures(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert!(store::login(&pool, "bob", PW).await.is_ok());
+    assert!(store::login(&pool, "bob", PW, None).await.is_ok());
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]

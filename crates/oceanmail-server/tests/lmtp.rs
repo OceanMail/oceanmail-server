@@ -148,7 +148,7 @@ async fn delivers_to_mailbox_and_queues_for_active_stations(pool: PgPool) {
     assert!(c.cmd("QUIT").await.starts_with("221"));
 
     let app = router(AppState { db: pool.clone() });
-    let token = accounts::login(&pool, "bob", PW).await.unwrap().token;
+    let token = accounts::login(&pool, "bob", PW, None).await.unwrap().token;
     let res = app
         .clone()
         .oneshot(
@@ -184,7 +184,10 @@ async fn delivers_to_mailbox_and_queues_for_active_stations(pool: PgPool) {
     );
 
     // Carol got her own copy, queued nowhere, and cannot read Bob's.
-    let carol_token = accounts::login(&pool, "carol", PW).await.unwrap().token;
+    let carol_token = accounts::login(&pool, "carol", PW, None)
+        .await
+        .unwrap()
+        .token;
     let res = app
         .oneshot(
             Request::get(format!("/v0/me/messages/{id}/raw"))

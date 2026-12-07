@@ -62,6 +62,15 @@ pub enum AccountsError {
     NotFound,
     #[error("login refused")]
     LoginRefused,
+    /// Password was right but the account requires a TOTP code.
+    #[error("second factor required")]
+    MfaRequired,
+    #[error("TOTP is already enabled")]
+    TotpAlreadyEnabled,
+    #[error("TOTP is not enabled")]
+    TotpNotEnabled,
+    #[error("code is wrong or already used")]
+    BadCode,
     #[error("random number generator failed")]
     Rng,
     #[error("internal task failed")]
@@ -184,7 +193,12 @@ pub struct NewSession {
 
 /// Password login. Every failure is the same `LoginRefused`, whether the
 /// name is unknown, malformed, disabled, throttled or the password is wrong.
-pub async fn login(db: &PgPool, name: &str, pw: &str) -> Result<NewSession, AccountsError> {
+pub async fn login(
+    db: &PgPool,
+    name: &str,
+    pw: &str,
+    totp_code: Option<&str>,
+) -> Result<NewSession, AccountsError> {
     let found: Option<(Uuid, String, Option<OffsetDateTime>)> = match AccountName::for_lookup(name)
     {
         Ok(n) => {
@@ -250,6 +264,26 @@ pub async fn login(db: &PgPool, name: &str, pw: &str) -> Result<NewSession, Acco
         return Err(AccountsError::LoginRefused);
     }
 
+    // Second factor, when enabled. A wrong code counts as a failed login.
+    match check_totp_for_login(db, id, totp_code).await? {
+        TotpCheck::NotEnabled | TotpCheck::Ok => {}
+        TotpCheck::Missing => return Err(AccountsError::MfaRequired),
+        TotpCheck::Wrong => {
+            sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
+                .bind(id)
+                .execute(db)
+                .await?;
+            audit::record(
+                db,
+                "accounts",
+                "login.refused",
+                Some(&id.to_string()),
+                serde_json::json!({ "reason": "totp" }),
+            )
+            .await?;
+            return Err(AccountsError::LoginRefused);
+        }
+    }
     let token = token::generate().map_err(|_| AccountsError::Rng)?;
     let digest = token::digest(&token).ok_or(AccountsError::Rng)?;
     let expires_at = OffsetDateTime::now_utc() + SESSION_TTL;
@@ -299,5 +333,189 @@ pub async fn logout(db: &PgPool, token: &str) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
     }
+    Ok(())
+}
+
+enum TotpCheck {
+    NotEnabled,
+    Missing,
+    Wrong,
+    Ok,
+}
+
+async fn check_totp_for_login(
+    db: &PgPool,
+    account_id: Uuid,
+    code: Option<&str>,
+) -> Result<TotpCheck, sqlx::Error> {
+    let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT secret, last_used_step FROM account_totp \
+         WHERE account_id = $1 AND confirmed_at IS NOT NULL",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((secret, last)) = row else {
+        return Ok(TotpCheck::NotEnabled);
+    };
+    let Some(code) = code else {
+        return Ok(TotpCheck::Missing);
+    };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let Some(step) = super::totp::verify(&secret, code, now, last) else {
+        return Ok(TotpCheck::Wrong);
+    };
+    // Compare-and-set so two concurrent logins cannot both use one code.
+    let n = sqlx::query(
+        "UPDATE account_totp SET last_used_step = $2 \
+         WHERE account_id = $1 AND last_used_step < $2",
+    )
+    .bind(account_id)
+    .bind(step)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(if n == 1 {
+        TotpCheck::Ok
+    } else {
+        TotpCheck::Wrong
+    })
+}
+
+pub struct TotpEnrollment {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+}
+
+/// Start (or restart) TOTP enrollment. Refused if TOTP is already active.
+pub async fn totp_enroll(db: &PgPool, account_id: Uuid) -> Result<TotpEnrollment, AccountsError> {
+    let account = get(db, account_id).await?;
+    let secret = super::totp::generate_secret().map_err(|_| AccountsError::Rng)?;
+    let n = sqlx::query(
+        "INSERT INTO account_totp (account_id, secret) VALUES ($1, $2) \
+         ON CONFLICT (account_id) DO UPDATE SET secret = EXCLUDED.secret, \
+           last_used_step = 0, created_at = now() \
+         WHERE account_totp.confirmed_at IS NULL",
+    )
+    .bind(account_id)
+    .bind(&secret[..])
+    .execute(db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AccountsError::TotpAlreadyEnabled);
+    }
+    Ok(TotpEnrollment {
+        secret_base32: super::totp::base32(&secret),
+        otpauth_uri: super::totp::otpauth_uri("OceanMail", &account.name, &secret),
+    })
+}
+
+/// Finish enrollment by proving the authenticator works.
+pub async fn totp_confirm(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
+    let row: Option<(Vec<u8>, i64, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT secret, last_used_step, confirmed_at FROM account_totp WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
+    let (secret, last, confirmed) = row.ok_or(AccountsError::TotpNotEnabled)?;
+    if confirmed.is_some() {
+        return Err(AccountsError::TotpAlreadyEnabled);
+    }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let step = super::totp::verify(&secret, code, now, last).ok_or(AccountsError::BadCode)?;
+    sqlx::query(
+        "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .bind(step)
+    .execute(db)
+    .await?;
+    audit::record(
+        db,
+        "accounts",
+        "totp.enabled",
+        Some(&account_id.to_string()),
+        serde_json::json!({}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Turn TOTP off; needs a current code.
+pub async fn totp_disable(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
+    match check_totp_for_login(db, account_id, Some(code)).await? {
+        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
+        TotpCheck::Ok => {}
+        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+    }
+    sqlx::query("DELETE FROM account_totp WHERE account_id = $1")
+        .bind(account_id)
+        .execute(db)
+        .await?;
+    audit::record(
+        db,
+        "accounts",
+        "totp.disabled",
+        Some(&account_id.to_string()),
+        serde_json::json!({}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Change the password after checking the current one. Revokes every other
+/// session of the account; `keep_token` (the caller's session) survives.
+pub async fn change_password(
+    db: &PgPool,
+    account_id: Uuid,
+    current: &str,
+    new: &str,
+    keep_token: &str,
+) -> Result<(), AccountsError> {
+    password::check_policy(new)?;
+    let phc: String = sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
+        .bind(account_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(AccountsError::NotFound)?;
+    let (cur, new_owned) = (current.to_owned(), new.to_owned());
+    let (ok, new_phc) = tokio::task::spawn_blocking(move || {
+        let ok = password::verify(&cur, &phc);
+        (ok, ok.then(|| password::hash(&new_owned)))
+    })
+    .await
+    .map_err(|_| AccountsError::Join)?;
+    if !ok {
+        return Err(AccountsError::LoginRefused);
+    }
+    let new_phc = new_phc.ok_or(AccountsError::Join)??;
+    let keep = token::digest(keep_token)
+        .map(|d| d.to_vec())
+        .unwrap_or_default();
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE account_passwords SET phc = $2, updated_at = now() WHERE account_id = $1")
+        .bind(account_id)
+        .bind(&new_phc)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE account_sessions SET revoked_at = now() \
+         WHERE account_id = $1 AND revoked_at IS NULL AND token_sha256 <> $2",
+    )
+    .bind(account_id)
+    .bind(&keep)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        "accounts",
+        "password.changed",
+        Some(&account_id.to_string()),
+        serde_json::json!({}),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }

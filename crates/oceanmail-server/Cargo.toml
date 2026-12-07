@@ -8,13 +8,16 @@ publish.workspace = true
 [dependencies]
 argon2 = "0.6.0"
 axum = "0.8.9"
+base32 = "0.5.1"
 base64 = "0.23.1"
 getrandom = "0.4.3"
+hmac = "0.13.0"
 pem = "3"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
+sha1 = "0.11.0"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "time", "tls-rustls-aws-lc-rs"] }
 thiserror = "2.0.21"
