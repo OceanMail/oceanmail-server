@@ -361,6 +361,9 @@ async fn check_totp_for_login(
     let Some(code) = code else {
         return Ok(TotpCheck::Missing);
     };
+    if let Some(normalized) = super::recovery::normalize(code) {
+        return use_recovery_code(db, account_id, &normalized).await;
+    }
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let Some(step) = super::totp::verify(&secret, code, now, last) else {
         return Ok(TotpCheck::Wrong);
@@ -380,6 +383,90 @@ async fn check_totp_for_login(
     } else {
         TotpCheck::Wrong
     })
+}
+
+/// Spend one recovery code. The `used_at IS NULL` guard makes each code
+/// single-use even under concurrent logins.
+async fn use_recovery_code(
+    db: &PgPool,
+    account_id: Uuid,
+    normalized: &str,
+) -> Result<TotpCheck, sqlx::Error> {
+    let n = sqlx::query(
+        "UPDATE account_recovery_codes SET used_at = now() \
+         WHERE account_id = $1 AND code_sha256 = $2 AND used_at IS NULL",
+    )
+    .bind(account_id)
+    .bind(&super::recovery::digest(normalized)[..])
+    .execute(db)
+    .await?
+    .rows_affected();
+    if n != 1 {
+        return Ok(TotpCheck::Wrong);
+    }
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_recovery_codes \
+         WHERE account_id = $1 AND used_at IS NULL",
+    )
+    .bind(account_id)
+    .fetch_one(db)
+    .await?;
+    audit::record(
+        db,
+        "accounts",
+        "totp.recovery_code_used",
+        Some(&account_id.to_string()),
+        serde_json::json!({ "remaining": remaining }),
+    )
+    .await?;
+    Ok(TotpCheck::Ok)
+}
+
+/// Replace all recovery codes of an account with fresh ones.
+async fn store_new_recovery_codes(
+    db: &PgPool,
+    account_id: Uuid,
+) -> Result<Vec<String>, AccountsError> {
+    let codes = super::recovery::generate().map_err(|_| AccountsError::Rng)?;
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM account_recovery_codes WHERE account_id = $1")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    for code in &codes {
+        let normalized = super::recovery::normalize(code).ok_or(AccountsError::Rng)?;
+        sqlx::query("INSERT INTO account_recovery_codes (account_id, code_sha256) VALUES ($1, $2)")
+            .bind(account_id)
+            .bind(&super::recovery::digest(&normalized)[..])
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(codes)
+}
+
+/// New recovery codes (the old ones stop working); needs a current TOTP
+/// code or an unused recovery code.
+pub async fn regenerate_recovery_codes(
+    db: &PgPool,
+    account_id: Uuid,
+    code: &str,
+) -> Result<Vec<String>, AccountsError> {
+    match check_totp_for_login(db, account_id, Some(code)).await? {
+        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
+        TotpCheck::Ok => {}
+        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+    }
+    let codes = store_new_recovery_codes(db, account_id).await?;
+    audit::record(
+        db,
+        "accounts",
+        "totp.recovery_codes_regenerated",
+        Some(&account_id.to_string()),
+        serde_json::json!({}),
+    )
+    .await?;
+    Ok(codes)
 }
 
 pub struct TotpEnrollment {
@@ -411,8 +498,13 @@ pub async fn totp_enroll(db: &PgPool, account_id: Uuid) -> Result<TotpEnrollment
     })
 }
 
-/// Finish enrollment by proving the authenticator works.
-pub async fn totp_confirm(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
+/// Finish enrollment by proving the authenticator works. Returns the
+/// account's recovery codes, shown to the person once.
+pub async fn totp_confirm(
+    db: &PgPool,
+    account_id: Uuid,
+    code: &str,
+) -> Result<Vec<String>, AccountsError> {
     let row: Option<(Vec<u8>, i64, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT secret, last_used_step, confirmed_at FROM account_totp WHERE account_id = $1",
     )
@@ -425,6 +517,8 @@ pub async fn totp_confirm(db: &PgPool, account_id: Uuid, code: &str) -> Result<(
     }
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let step = super::totp::verify(&secret, code, now, last).ok_or(AccountsError::BadCode)?;
+    // Codes first: if storing them fails, TOTP is not switched on yet.
+    let codes = store_new_recovery_codes(db, account_id).await?;
     sqlx::query(
         "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 WHERE account_id = $1",
     )
@@ -440,10 +534,11 @@ pub async fn totp_confirm(db: &PgPool, account_id: Uuid, code: &str) -> Result<(
         serde_json::json!({}),
     )
     .await?;
-    Ok(())
+    Ok(codes)
 }
 
-/// Turn TOTP off; needs a current code.
+/// Turn TOTP off; needs a current code or a recovery code. Recovery codes
+/// go with it (foreign-key cascade).
 pub async fn totp_disable(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
     match check_totp_for_login(db, account_id, Some(code)).await? {
         TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),

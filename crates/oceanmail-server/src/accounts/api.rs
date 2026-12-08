@@ -21,6 +21,7 @@ pub fn router() -> Router<AppState> {
         .route("/v0/me/password", post(change_password))
         .route("/v0/me/mfa/totp", post(totp_enroll).delete(totp_disable))
         .route("/v0/me/mfa/totp/confirm", post(totp_confirm))
+        .route("/v0/me/mfa/recovery-codes", post(regenerate_recovery_codes))
 }
 
 /// An authenticated account, from `Authorization: Bearer oms_...`.
@@ -221,7 +222,32 @@ async fn totp_confirm(
     Json(req): Json<CodeBody>,
 ) -> Response {
     match store::totp_confirm(&state.db, auth.account_id, &req.code).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(codes) => recovery_codes_response(codes),
+        Err(e) => accounts_error(e),
+    }
+}
+
+#[derive(Serialize)]
+struct RecoveryCodes {
+    recovery_codes: Vec<String>,
+}
+
+fn recovery_codes_response(recovery_codes: Vec<String>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(RecoveryCodes { recovery_codes }),
+    )
+        .into_response()
+}
+
+async fn regenerate_recovery_codes(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Json(req): Json<CodeBody>,
+) -> Response {
+    match store::regenerate_recovery_codes(&state.db, auth.account_id, &req.code).await {
+        Ok(codes) => recovery_codes_response(codes),
         Err(e) => accounts_error(e),
     }
 }

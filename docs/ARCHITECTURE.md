@@ -69,7 +69,8 @@ The binary applies pending migrations on start.
 | `DELETE /v0/sessions/current` | log out the presented token |
 | `GET /v0/me` | the authenticated account |
 | `POST /v0/me/password` | change password (revokes the account's other sessions) |
-| `POST /v0/me/mfa/totp`, `POST /v0/me/mfa/totp/confirm`, `DELETE /v0/me/mfa/totp` | TOTP enroll, confirm, disable |
+| `POST /v0/me/mfa/totp`, `POST /v0/me/mfa/totp/confirm`, `DELETE /v0/me/mfa/totp` | TOTP enroll, confirm (returns recovery codes), disable |
+| `POST /v0/me/mfa/recovery-codes` | replace recovery codes (needs a TOTP or recovery code) |
 
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
@@ -98,12 +99,17 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   returns an `otpauth://` URI and needs one valid code to activate; a used time step cannot be
   replayed (compare-and-set); disabling needs a fresh code. The shared secret is stored as-is
   (lab), pending the storage/key-separation gate.
+- **Recovery codes**: confirming TOTP returns 10 one-time codes (`xxxxx-xxxxx`, 50 random bits
+  each, case/spaces/hyphens ignored), shown once with `Cache-Control: no-store`. Only their
+  SHA-256 is stored. A recovery code is accepted wherever a TOTP code is (login `totp` field,
+  disable, regenerate), once; use is audited with the remaining count. Regenerating retires all
+  old codes; disabling TOTP deletes them.
 - **Password change** checks the current password and revokes every other session.
 - **No public sign-up.** Operators create and disable accounts with
   `oceanmail-server account create (person|vessel) NAME` (password on stdin) and
   `oceanmail-server account disable NAME`.
 
-Not implemented: recovery codes, passkeys, device keys, Station-mediated login.
+Not implemented: passkeys, device keys, Station-mediated login.
 
 
 ## Station registry and the Station listener (provisional)
