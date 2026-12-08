@@ -74,7 +74,7 @@ async fn totp_enroll_login_replay_disable(pool: PgPool) {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = call(
+    let (s, v) = call(
         &app,
         "POST",
         "/v0/me/mfa/totp/confirm",
@@ -82,7 +82,8 @@ async fn totp_enroll_login_replay_disable(pool: PgPool) {
         json!({"code": code_at(&secret, 0)}),
     )
     .await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["recovery_codes"].as_array().unwrap().len(), 10);
     let (s, _) = call(&app, "POST", "/v0/me/mfa/totp", Some(&token), Value::Null).await;
     assert_eq!(s, StatusCode::CONFLICT, "cannot silently re-enroll");
 
@@ -217,4 +218,119 @@ async fn password_change_revokes_other_sessions(pool: PgPool) {
             .await
             .is_ok()
     );
+}
+
+/// Enable TOTP for bob over the API; returns (session token, secret, codes).
+async fn bob_with_totp(pool: &PgPool, app: &Router) -> (String, Vec<u8>, Vec<String>) {
+    store::create(pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let token = store::login(pool, "bob", PW, None).await.unwrap().token;
+    let (_, e) = call(app, "POST", "/v0/me/mfa/totp", Some(&token), Value::Null).await;
+    let secret = secret_from_b32(e["secret_base32"].as_str().unwrap());
+    let (s, v) = call(
+        app,
+        "POST",
+        "/v0/me/mfa/totp/confirm",
+        Some(&token),
+        json!({"code": code_at(&secret, 0)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let codes = v["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    (token, secret, codes)
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn recovery_codes_are_single_use_and_regenerate(pool: PgPool) {
+    let app = router(AppState { db: pool.clone() });
+    let (token, secret, codes) = bob_with_totp(&pool, &app).await;
+
+    // Only digests are stored.
+    let raw: Vec<Vec<u8>> = sqlx::query_scalar("SELECT code_sha256 FROM account_recovery_codes")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(raw.len(), 10);
+    assert!(raw.iter().all(|d| d.len() == 32));
+
+    // A recovery code stands in for the TOTP code, once, in any case/spacing.
+    let typed = codes[0].to_ascii_uppercase().replace('-', " ");
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v0/sessions",
+        None,
+        json!({"name": "bob", "password": PW, "totp": typed}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert!(matches!(
+        store::login(&pool, "bob", PW, Some(&codes[0])).await,
+        Err(AccountsError::LoginRefused)
+    ));
+    // A recovery code never bypasses the password.
+    assert!(matches!(
+        store::login(&pool, "bob", "wrong password!!", Some(&codes[1])).await,
+        Err(AccountsError::LoginRefused)
+    ));
+    assert!(
+        store::login(&pool, "bob", PW, Some(&codes[1]))
+            .await
+            .is_ok()
+    );
+
+    // Regenerating needs a valid code and retires every old code.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v0/me/mfa/recovery-codes",
+        Some(&token),
+        json!({"code": "000000"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/v0/me/mfa/recovery-codes",
+        Some(&token),
+        json!({"code": code_at(&secret, 1)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let fresh: Vec<String> = v["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(fresh.len(), 10);
+    assert!(
+        store::login(&pool, "bob", PW, Some(&codes[2]))
+            .await
+            .is_err()
+    );
+
+    // Lost authenticator: a recovery code turns TOTP off, and the codes go too.
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        "/v0/me/mfa/totp",
+        Some(&token),
+        json!({"code": fresh[0]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM account_recovery_codes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(store::login(&pool, "bob", PW, None).await.is_ok());
 }
