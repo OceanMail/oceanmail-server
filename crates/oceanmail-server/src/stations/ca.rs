@@ -6,25 +6,32 @@
 //! Where this key lives in production (HSM, Infrastructure custody) is open:
 //! oceanmail-server #5.
 
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
     DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
     SerialNumber,
 };
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 pub const CA_COMMON_NAME: &str = "OceanMail Server Station CA";
 /// Station client certificate lifetime.
 pub const STATION_CERT_DAYS: i64 = 365;
+/// Lifetime of the Server's own certificate on the Station listener.
+pub const SERVER_CERT_DAYS: i64 = 90;
+/// The Server certificate is replaced this long before it expires.
+pub const SERVER_CERT_RENEW_BEFORE_DAYS: i64 = 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaError {
@@ -216,66 +223,245 @@ impl StationCa {
             not_after: not_after.replace_nanosecond(0).unwrap_or(not_after),
         })
     }
+}
 
-    /// TLS 1.3 server config for the Station listener. The server
-    /// certificate is issued in memory for `names` at each start. Client
-    /// certificates are optional at the TLS layer (a new Station has none
-    /// while it registers); handlers that need a Station require one and
-    /// check it against the registry.
-    pub fn server_config(&self, names: &[String]) -> Result<Arc<rustls::ServerConfig>, CaError> {
-        let sans = names
-            .iter()
-            .map(|n| match n.parse::<IpAddr>() {
-                Ok(ip) => Ok(SanType::IpAddress(ip)),
-                Err(_) => n
-                    .as_str()
-                    .try_into()
-                    .map(SanType::DnsName)
-                    .map_err(|_| CaError::Tls(format!("invalid TLS name {n:?}"))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if sans.is_empty() {
-            return Err(CaError::Tls("at least one TLS name is required".into()));
+/// Lifetime of the Server's certificate on the Station listener, and how long
+/// before expiry it is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerCertLifetime {
+    pub valid_for: time::Duration,
+    pub renew_before: time::Duration,
+}
+
+impl Default for ServerCertLifetime {
+    fn default() -> Self {
+        Self {
+            valid_for: time::Duration::days(SERVER_CERT_DAYS),
+            renew_before: time::Duration::days(SERVER_CERT_RENEW_BEFORE_DAYS),
         }
-
-        let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let mut params = CertificateParams::default();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "OceanMail Server");
-        params.distinguished_name = dn;
-        params.subject_alt_names = sans;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.not_before = OffsetDateTime::now_utc() - time::Duration::days(1);
-        params.not_after = OffsetDateTime::now_utc() + time::Duration::days(90);
-        params.use_authority_key_identifier_extension = true;
-        let server_cert = params.signed_by(&server_key, &self.issuer, &self.key)?;
-
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(self.ca_der.clone()))
-            .map_err(|e| CaError::Tls(e.to_string()))?;
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| CaError::Tls(e.to_string()))?;
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| CaError::Tls(e.to_string()))?
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![
-                    CertificateDer::from(server_cert.der().to_vec()),
-                    CertificateDer::from(self.ca_der.clone()),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
-            )
-            .map_err(|e| CaError::Tls(e.to_string()))?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Arc::new(config))
     }
+}
+
+/// The Station listener's TLS configuration and the resolver that holds, and
+/// rotates, its Server certificate.
+pub struct ServerTls {
+    pub config: Arc<rustls::ServerConfig>,
+    pub certs: Arc<ServerCertResolver>,
+}
+
+struct CurrentCert {
+    key: Arc<CertifiedKey>,
+    sha256: [u8; 32],
+    not_after: OffsetDateTime,
+}
+
+/// Serves the current Server certificate to every handshake. [`rotate`]
+/// replaces it in memory; connections already open keep the old one, new
+/// handshakes get the new one. No restart and no new `ServerConfig` needed.
+///
+/// [`rotate`]: ServerCertResolver::rotate
+pub struct ServerCertResolver {
+    ca: Arc<StationCa>,
+    sans: Vec<SanType>,
+    lifetime: ServerCertLifetime,
+    provider: Arc<CryptoProvider>,
+    current: RwLock<CurrentCert>,
+}
+
+impl fmt::Debug for ServerCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerCertResolver")
+            .field("sha256", &hex(&self.current_sha256()))
+            .field("not_after", &self.not_after())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvesServerCert for ServerCertResolver {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.read().key.clone())
+    }
+}
+
+fn issue_server_cert(
+    ca: &StationCa,
+    sans: &[SanType],
+    valid_for: time::Duration,
+    provider: &CryptoProvider,
+) -> Result<CurrentCert, CaError> {
+    let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let (serial, _) = random_serial()?;
+    let now = OffsetDateTime::now_utc();
+    let not_after = now + valid_for;
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "OceanMail Server");
+    params.distinguished_name = dn;
+    params.serial_number = Some(serial);
+    params.subject_alt_names = sans.to_vec();
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = not_after;
+    params.use_authority_key_identifier_extension = true;
+    let cert = params.signed_by(&server_key, &ca.issuer, &ca.key)?;
+    let der = cert.der().to_vec();
+    let key = CertifiedKey::from_der(
+        vec![
+            CertificateDer::from(der.clone()),
+            CertificateDer::from(ca.ca_der.clone()),
+        ],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        provider,
+    )
+    .map_err(|e| CaError::Tls(e.to_string()))?;
+    Ok(CurrentCert {
+        key: Arc::new(key),
+        sha256: Sha256::digest(&der).into(),
+        not_after: not_after.replace_nanosecond(0).unwrap_or(not_after),
+    })
+}
+
+impl ServerCertResolver {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, CurrentCert> {
+        // A panic while holding the lock cannot leave a half-written value:
+        // the new certificate is built before the lock is taken.
+        self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Issue a new Server certificate and serve it from the next handshake.
+    pub fn rotate(&self) -> Result<(), CaError> {
+        let next = issue_server_cert(
+            &self.ca,
+            &self.sans,
+            self.lifetime.valid_for,
+            &self.provider,
+        )?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    /// SHA-256 of the certificate now served.
+    pub fn current_sha256(&self) -> [u8; 32] {
+        self.read().sha256
+    }
+
+    pub fn not_after(&self) -> OffsetDateTime {
+        self.read().not_after
+    }
+
+    /// When the current certificate is due to be replaced.
+    pub fn renew_at(&self) -> OffsetDateTime {
+        self.not_after() - self.lifetime.renew_before
+    }
+
+    /// Replace the certificate each time it reaches [`renew_at`], until `stop`
+    /// turns true. The wait is re-checked at least hourly so a wall-clock
+    /// change cannot carry the certificate past its expiry. A failed issue is
+    /// logged and retried.
+    ///
+    /// [`renew_at`]: ServerCertResolver::renew_at
+    pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let retry = (self.lifetime.renew_before / 4_i32)
+            .clamp(time::Duration::seconds(1), time::Duration::minutes(1));
+        let mut wait;
+        loop {
+            let until_renewal = self.renew_at() - OffsetDateTime::now_utc();
+            if until_renewal <= time::Duration::ZERO {
+                match self.rotate() {
+                    Ok(()) => {
+                        tracing::info!(
+                            server_cert_sha256 = %hex(&self.current_sha256()),
+                            not_after = %self.not_after(),
+                            "Station listener Server certificate rotated"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            not_after = %self.not_after(),
+                            "could not rotate the Station listener Server certificate; retrying"
+                        );
+                        wait = retry;
+                    }
+                }
+            } else {
+                wait = until_renewal.min(time::Duration::hours(1));
+            }
+            let wait = std::time::Duration::try_from(wait).unwrap_or_default();
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                r = stop.wait_for(|v| *v) => {
+                    let _ = r;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// TLS 1.3 server config for the Station listener. The Server certificate is
+/// issued in memory for `names`, signed by the Station CA, and replaced by
+/// [`ServerCertResolver::run`] before it expires. Client certificates are
+/// optional at the TLS layer (a new Station has none while it registers);
+/// handlers that need a Station require one and check it against the
+/// registry.
+pub fn server_tls(
+    ca: Arc<StationCa>,
+    names: &[String],
+    lifetime: ServerCertLifetime,
+) -> Result<ServerTls, CaError> {
+    if lifetime.renew_before <= time::Duration::ZERO || lifetime.renew_before >= lifetime.valid_for
+    {
+        return Err(CaError::Tls(
+            "Server certificate renewal must fall within its lifetime".into(),
+        ));
+    }
+    let sans = names
+        .iter()
+        .map(|n| match n.parse::<IpAddr>() {
+            Ok(ip) => Ok(SanType::IpAddress(ip)),
+            Err(_) => n
+                .as_str()
+                .try_into()
+                .map(SanType::DnsName)
+                .map_err(|_| CaError::Tls(format!("invalid TLS name {n:?}"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if sans.is_empty() {
+        return Err(CaError::Tls("at least one TLS name is required".into()));
+    }
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.ca_der.clone()))
+        .map_err(|e| CaError::Tls(e.to_string()))?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| CaError::Tls(e.to_string()))?;
+
+    let current = issue_server_cert(&ca, &sans, lifetime.valid_for, &provider)?;
+    let certs = Arc::new(ServerCertResolver {
+        ca,
+        sans,
+        lifetime,
+        provider: provider.clone(),
+        current: RwLock::new(current),
+    });
+
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CaError::Tls(e.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(certs.clone());
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(ServerTls {
+        config: Arc::new(config),
+        certs,
+    })
 }
 
 #[cfg(test)]
@@ -315,9 +501,12 @@ mod tests {
         assert_eq!(issued.serial_hex.len(), 32);
         assert!(issued.not_after > issued.not_before);
         assert!(
-            again
-                .server_config(&["127.0.0.1".into(), "server.test".into()])
-                .is_ok()
+            server_tls(
+                Arc::new(again),
+                &["127.0.0.1".into(), "server.test".into()],
+                ServerCertLifetime::default()
+            )
+            .is_ok()
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -350,6 +539,46 @@ mod tests {
         StationCa::init(&dir).unwrap();
         fs::set_permissions(dir.join("ca.key"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(StationCa::load(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_cert_rotates_in_place() {
+        let dir = tmpdir("rotate");
+        let ca = Arc::new(StationCa::init(&dir).unwrap());
+        let lifetime = ServerCertLifetime::default();
+        let tls = server_tls(ca, &["server.test".into()], lifetime).unwrap();
+        let first = tls.certs.current_sha256();
+        let first_not_after = tls.certs.not_after();
+        let now = OffsetDateTime::now_utc();
+        assert!(first_not_after > now + time::Duration::days(SERVER_CERT_DAYS - 1));
+        assert_eq!(
+            tls.certs.renew_at(),
+            first_not_after - lifetime.renew_before
+        );
+
+        tls.certs.rotate().unwrap();
+        assert_ne!(tls.certs.current_sha256(), first, "a new certificate");
+        assert!(tls.certs.not_after() >= first_not_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renewal_must_fall_within_the_lifetime() {
+        let dir = tmpdir("lifetime");
+        let ca = Arc::new(StationCa::init(&dir).unwrap());
+        let names = ["server.test".to_string()];
+        for (valid, renew) in [(10, 10), (10, 20), (10, 0), (10, -1)] {
+            let lifetime = ServerCertLifetime {
+                valid_for: time::Duration::seconds(valid),
+                renew_before: time::Duration::seconds(renew),
+            };
+            assert!(
+                server_tls(ca.clone(), &names, lifetime).is_err(),
+                "{valid}/{renew} must be refused"
+            );
+        }
+        assert!(server_tls(ca.clone(), &[], ServerCertLifetime::default()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
