@@ -12,7 +12,8 @@ use crate::audit;
 
 /// Session lifetime. One hour, matching Station access tokens (ADR-013).
 pub const SESSION_TTL: time::Duration = time::Duration::hours(1);
-/// Failed logins allowed per account within `THROTTLE_WINDOW`.
+/// Failed logins allowed per account within `THROTTLE_WINDOW`. Wrong codes or
+/// current passwords on signed-in account routes count toward the same limit.
 pub const MAX_FAILURES: i64 = 10;
 pub const THROTTLE_WINDOW: time::Duration = time::Duration::minutes(15);
 
@@ -71,6 +72,9 @@ pub enum AccountsError {
     TotpNotEnabled,
     #[error("code is wrong or already used")]
     BadCode,
+    /// Too many failed attempts on this account within `THROTTLE_WINDOW`.
+    #[error("too many failed attempts")]
+    Throttled,
     #[error("random number generator failed")]
     Rng,
     #[error("internal task failed")]
@@ -336,6 +340,57 @@ pub async fn logout(db: &PgPool, token: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+async fn recent_failures(db: &PgPool, account_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
+    )
+    .bind(account_id)
+    .bind(OffsetDateTime::now_utc() - THROTTLE_WINDOW)
+    .fetch_one(db)
+    .await
+}
+
+/// Refuse a re-check on a signed-in route (`action`) while the account is
+/// throttled, before any code is spent or password hashed.
+async fn reauth_allowed(db: &PgPool, account_id: Uuid, action: &str) -> Result<(), AccountsError> {
+    if recent_failures(db, account_id).await? < MAX_FAILURES {
+        return Ok(());
+    }
+    reauth_refused(db, account_id, action, "throttled").await?;
+    Err(AccountsError::Throttled)
+}
+
+/// A failed re-check counts toward the account's failure limit.
+async fn reauth_failed(
+    db: &PgPool,
+    account_id: Uuid,
+    action: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
+        .bind(account_id)
+        .execute(db)
+        .await?;
+    reauth_refused(db, account_id, action, reason).await
+}
+
+async fn reauth_refused(
+    db: &PgPool,
+    account_id: Uuid,
+    action: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    audit::record(
+        db,
+        "accounts",
+        "reauth.refused",
+        Some(&account_id.to_string()),
+        serde_json::json!({ "action": action, "reason": reason }),
+    )
+    .await?;
+    Ok(())
+}
+
 enum TotpCheck {
     NotEnabled,
     Missing,
@@ -452,10 +507,15 @@ pub async fn regenerate_recovery_codes(
     account_id: Uuid,
     code: &str,
 ) -> Result<Vec<String>, AccountsError> {
+    const ACTION: &str = "recovery_codes_regenerate";
+    reauth_allowed(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
         TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
         TotpCheck::Ok => {}
-        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+        TotpCheck::Missing | TotpCheck::Wrong => {
+            reauth_failed(db, account_id, ACTION, "code").await?;
+            return Err(AccountsError::BadCode);
+        }
     }
     let codes = store_new_recovery_codes(db, account_id).await?;
     audit::record(
@@ -540,10 +600,15 @@ pub async fn totp_confirm(
 /// Turn TOTP off; needs a current code or a recovery code. Recovery codes
 /// go with it (foreign-key cascade).
 pub async fn totp_disable(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
+    const ACTION: &str = "totp_disable";
+    reauth_allowed(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
         TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
         TotpCheck::Ok => {}
-        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+        TotpCheck::Missing | TotpCheck::Wrong => {
+            reauth_failed(db, account_id, ACTION, "code").await?;
+            return Err(AccountsError::BadCode);
+        }
     }
     sqlx::query("DELETE FROM account_totp WHERE account_id = $1")
         .bind(account_id)
@@ -569,7 +634,9 @@ pub async fn change_password(
     new: &str,
     keep_token: &str,
 ) -> Result<(), AccountsError> {
+    const ACTION: &str = "password_change";
     password::check_policy(new)?;
+    reauth_allowed(db, account_id, ACTION).await?;
     let phc: String = sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
         .bind(account_id)
         .fetch_optional(db)
@@ -583,6 +650,7 @@ pub async fn change_password(
     .await
     .map_err(|_| AccountsError::Join)?;
     if !ok {
+        reauth_failed(db, account_id, ACTION, "password").await?;
         return Err(AccountsError::LoginRefused);
     }
     let new_phc = new_phc.ok_or(AccountsError::Join)??;

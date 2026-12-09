@@ -91,7 +91,11 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   They expire after one hour (the ADR-013 Station token lifetime) and are revoked on logout
   or when the account is disabled.
 - **Throttling**: 10 failed logins in 15 minutes refuses further logins for that account,
-  including with the right password, until failures age out.
+  including with the right password, until failures age out. A wrong code on TOTP disable or
+  recovery-code regeneration, or a wrong current password on password change, counts as a
+  failure too; while the account is throttled those routes return
+  `429 {"error":"too many failed attempts"}` without checking the code or password. Each
+  refusal is audited as `reauth.refused` with the route and reason.
 - Every login failure returns the same `401 {"error":"login refused"}`, except that a right
   password on an account with TOTP and no code returns `401 {"error":"totp required"}` so the
   client can ask for one. A wrong code counts as a failed login.

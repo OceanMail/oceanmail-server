@@ -10,6 +10,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
 
+### Changed
+
+- Account re-checks share the login failure limit: wrong codes on `DELETE /v0/me/mfa/totp` and `POST /v0/me/mfa/recovery-codes`, and wrong current passwords on `POST /v0/me/password`, count as failures; while throttled these routes answer `429 {"error":"too many failed attempts"}`. Refusals are audited as `reauth.refused`.
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.
