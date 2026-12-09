@@ -121,7 +121,10 @@ async fn join_confirm_deliver_depart(pool: PgPool) {
         db: pool.clone(),
         ca: f.ca.clone(),
     });
-    let cl = client_router(AppState { db: pool.clone() });
+    let cl = client_router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
 
     // The Station reports Bob joined, over its authenticated listener.
     let ev = json!({"event_id": Uuid::new_v4(), "account": "bob", "kind": "joined",
@@ -249,7 +252,10 @@ async fn a_station_cannot_activate_someone_by_itself(pool: PgPool) {
     // Another account cannot confirm Bob's grant: Carol's confirm finds no
     // grant of hers.
     let carol = session(&pool, "carol").await;
-    let cl = client_router(AppState { db: pool.clone() });
+    let cl = client_router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let (s, _) = call(
         &cl,
         client("POST", "/v0/me/stations/kd7abc/confirm", &carol),

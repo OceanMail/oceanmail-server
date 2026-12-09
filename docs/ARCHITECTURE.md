@@ -47,6 +47,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
+| `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
 | `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP listener for the Postfix edge; loopback only |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
@@ -185,7 +186,17 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
   `451` and Postfix retries; nothing half-delivered is acknowledged.
-- **Bodies are stored unencrypted.** This is lab storage, not production security readiness.
+- Stored mail is sealed at rest (#22). Each account has its own random 256-bit content key,
+  stored in `account_mail_keys` only wrapped (AES-256-GCM) by the mail key in
+  `OCEANMAIL_MAIL_KEY_FILE`. The raw message and both envelope addresses are sealed with
+  AES-256-GCM under the account key; the additional data binds each value to its field,
+  account and message, so a sealed value moved to another row does not open. Size and
+  SHA-256 stay in clear for audit and quotas. `serve` refuses to start without the key file,
+  and the file must be owner-only. `oceanmail-server mail-key init` writes a new key and never
+  overwrites one. Losing the key loses the stored mail.
+- **The mail key on disk is lab-only key custody** (Q25, ADR-027 decision 3). It is not
+  production security readiness; production custody waits on the key-management decision.
+  Migration 0010 deleted the rows stored in clear before this change.
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.
 

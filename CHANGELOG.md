@@ -14,6 +14,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station listener: the Server certificate (90 days) is now reissued in memory 30 days before it expires instead of only at start, so a long-running Server no longer serves an expired certificate. Failed accepts and TLS handshakes are logged at `warn` with peer address and reason, rate-limited to 10 lines a minute.
 
+### Security
+
+- Stored mail is encrypted at rest with a per-account key wrapped by a mail key file (`OCEANMAIL_MAIL_KEY_FILE`, created by `oceanmail-server mail-key init`). `serve` now refuses to start without it. Migration 0010 deletes mail stored in clear before this change (lab data). Lab-only key custody (#22).
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.

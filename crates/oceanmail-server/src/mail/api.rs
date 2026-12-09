@@ -32,7 +32,7 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    match store::list(&s.db, auth.account_id, limit).await {
+    match store::list(&s.db, &s.mail_key, auth.account_id, limit).await {
         Ok(m) => Json(m).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "mailbox list failed");
@@ -42,7 +42,7 @@ async fn list(
 }
 
 async fn raw(State(s): State<AppState>, auth: Authenticated, Path(id): Path<Uuid>) -> Response {
-    match store::raw(&s.db, auth.account_id, id).await {
+    match store::raw(&s.db, &s.mail_key, auth.account_id, id).await {
         Ok(Some(body)) => (
             [
                 (header::CONTENT_TYPE, "message/rfc822"),

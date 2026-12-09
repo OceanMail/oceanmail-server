@@ -9,10 +9,13 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 async fn get(pool: PgPool, uri: &str) -> (StatusCode, String) {
-    let res = router(AppState { db: pool })
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let res = router(AppState {
+        db: pool,
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    })
+    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+    .await
+    .unwrap();
     let status = res.status();
     let body = res.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8(body.to_vec()).unwrap())

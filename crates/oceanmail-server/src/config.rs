@@ -31,6 +31,9 @@ pub struct Config {
     pub lmtp: Option<LmtpListenerConfig>,
     /// Cleanup periods; see `crate::retention`.
     pub retention: crate::retention::RetentionConfig,
+    /// Wharf mail key file (`OCEANMAIL_MAIL_KEY_FILE`): owner-only, 64 hex
+    /// digits. Required to serve; see `crate::mail::crypto`.
+    pub mail_key_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,9 +170,13 @@ impl Config {
         };
 
         let retention = retention_from(&get)?;
+        let mail_key_file = get("OCEANMAIL_MAIL_KEY_FILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from);
 
         Ok(Self {
             retention,
+            mail_key_file,
             database_url,
             listen,
             db_max_connections,

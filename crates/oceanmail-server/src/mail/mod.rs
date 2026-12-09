@@ -9,5 +9,6 @@
 
 pub mod address;
 pub mod api;
+pub mod crypto;
 pub mod lmtp;
 pub mod store;
