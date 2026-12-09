@@ -138,8 +138,10 @@ Station                                   Server (Station listener, TLS 1.3)
   the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
   expiry; a failed rotation is logged at `error` and retried every minute.
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
-  `warn` with the peer address and reason, at most 10 lines a minute; the next line logged
-  says how many were left out (`suppressed`).
+  `warn` with the peer address and reason, at most 10 lines a minute for each of the two
+  kinds, so a flood of bad handshakes cannot hide accept errors (such as running out of file
+  descriptors). The next line of a kind says how many were left out (`suppressed`); if none
+  comes, a summary line gives the count within 15 seconds of the minute ending.
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
   public key is used. At most 1000 requests may be pending. The poll token is stored hashed;
