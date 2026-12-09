@@ -312,6 +312,50 @@ pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> 
     Ok(n)
 }
 
+/// Disable or re-enable a Station. A disabled Station cannot identify on
+/// the mutual-TLS listener and is skipped by delivery; its certificates and
+/// grants are kept. Returns `false` if it was already in that state.
+pub async fn set_disabled(
+    db: &PgPool,
+    call_sign: &str,
+    disabled: bool,
+) -> Result<bool, StationsError> {
+    let call_sign = station_name(call_sign)?;
+    let mut tx = db.begin().await?;
+    let station_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1 FOR UPDATE")
+            .bind(&call_sign)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let station_id = station_id.ok_or(StationsError::NoStation)?;
+    let changed = sqlx::query(if disabled {
+        "UPDATE stations SET disabled_at = now() WHERE id = $1 AND disabled_at IS NULL"
+    } else {
+        "UPDATE stations SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL"
+    })
+    .bind(station_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if changed {
+        audit::record(
+            &mut *tx,
+            "stations",
+            if disabled {
+                "station.disabled"
+            } else {
+                "station.enabled"
+            },
+            Some(&station_id.to_string()),
+            serde_json::json!({ "call_sign": call_sign }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StationIdentity {
     pub station_id: Uuid,

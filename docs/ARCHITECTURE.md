@@ -152,7 +152,9 @@ Station                                   Server (Station listener, TLS 1.3)
   enabled Station (checked in the database). Revocation therefore takes effect on the next
   request; no CRL is published yet.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
-  `station revoke CALL_SIGN`. All decisions are audited.
+  `station revoke CALL_SIGN`, `station disable CALL_SIGN`, `station enable CALL_SIGN`. All
+  decisions are audited. A disabled Station keeps its certificates and grants, but cannot
+  identify on this listener and is skipped when inbound mail is queued, until it is enabled.
 
 | Path (Station listener) | Auth | Purpose |
 |---|---|---|

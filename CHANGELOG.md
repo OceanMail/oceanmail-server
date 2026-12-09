@@ -9,6 +9,12 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Added
 
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+- `station disable CALL_SIGN` and `station enable CALL_SIGN` operator commands (audited). A disabled Station cannot identify on the Station listener and gets no new inbound mail.
+
+### Fixed
+
+- `POST /v0/me/mfa/totp/confirm` switches TOTP on with a compare-and-set in one transaction with the recovery codes, so concurrent confirmations enable it once and leave one set of codes.
+- A panic in the retention task is now logged at `error` when it happens instead of being discarded at shutdown.
 
 ### Fixed
 
