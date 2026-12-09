@@ -14,6 +14,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station listener: the Server certificate (90 days) is now reissued in memory 30 days before it expires instead of only at start, so a long-running Server no longer serves an expired certificate. Failed accepts and TLS handshakes are logged at `warn` with peer address and reason, rate-limited to 10 lines a minute.
 
+### Security
+
+- `OCEANMAIL_LISTEN` must now be a loopback address. The client API is plaintext HTTP, so configuration refuses a non-loopback address (the same rule as `OCEANMAIL_LMTP_LISTEN`) instead of serving passwords, tokens and mail in clear.
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.
