@@ -14,6 +14,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station listener: the Server certificate (90 days) is now reissued in memory 30 days before it expires instead of only at start, so a long-running Server no longer serves an expired certificate. Failed accepts and TLS handshakes are logged at `warn` with peer address and reason, rate-limited to 10 lines a minute.
 
+### Security
+
+- Login throttling: each attempt is recorded before the password is checked, so concurrent attempts count against the same 10-per-15-minutes limit. A login refused for a missing TOTP code is audited as `login.mfa_required`.
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.

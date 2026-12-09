@@ -91,10 +91,12 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   They expire after one hour (the ADR-013 Station token lifetime) and are revoked on logout
   or when the account is disabled.
 - **Throttling**: 10 failed logins in 15 minutes refuses further logins for that account,
-  including with the right password, until failures age out.
+  including with the right password, until failures age out. Each attempt is recorded before
+  the password is checked, so concurrent attempts count against the same limit.
 - Every login failure returns the same `401 {"error":"login refused"}`, except that a right
   password on an account with TOTP and no code returns `401 {"error":"totp required"}` so the
-  client can ask for one. A wrong code counts as a failed login.
+  client can ask for one (audited as `login.mfa_required`). A wrong code counts as a failed
+  login.
 - **TOTP** (RFC 6238: HMAC-SHA1, 6 digits, 30 s, ±1 step) is optional per account. Enrollment
   returns an `otpauth://` URI and needs one valid code to activate; a used time step cannot be
   replayed (compare-and-set); disabling needs a fresh code. The shared secret is stored as-is
