@@ -3,6 +3,8 @@
 //! - `POST /v0/stations/registrations` (no client certificate needed)
 //! - `GET  /v0/stations/registrations/{id}` (poll token as Bearer)
 //! - `GET  /v0/station/whoami` (registered client certificate required)
+//!
+//! Key directory routes are in `crate::keys::api`.
 
 use std::sync::Arc;
 
@@ -33,6 +35,7 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/stations/registrations/{id}", get(poll))
         .route("/v0/station/whoami", get(whoami))
         .merge(crate::home::api::station_router())
+        .merge(crate::keys::api::station_router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         // Telemetry batches carry their own, larger limit.
         .merge(super::telemetry::router())

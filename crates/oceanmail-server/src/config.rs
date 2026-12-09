@@ -31,6 +31,10 @@ pub struct Config {
     pub lmtp: Option<LmtpListenerConfig>,
     /// Cleanup periods; see `crate::retention`.
     pub retention: crate::retention::RetentionConfig,
+    /// Directory holding the key directory signing key
+    /// (`OCEANMAIL_KEY_DIRECTORY_DIR`), used only by the operator `keys` and
+    /// `key-directory` commands. Lab only (Q25).
+    pub key_directory_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +171,9 @@ impl Config {
         };
 
         let retention = retention_from(&get)?;
+        let key_directory_dir = get("OCEANMAIL_KEY_DIRECTORY_DIR")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from);
 
         Ok(Self {
             retention,
@@ -176,6 +183,7 @@ impl Config {
             station,
             station_ca_dir,
             lmtp,
+            key_directory_dir,
         })
     }
 }

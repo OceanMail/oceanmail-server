@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 argon2 = "0.6.0"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 axum = "0.8.9"
 base32 = "0.5.1"
 base64 = "0.23.1"

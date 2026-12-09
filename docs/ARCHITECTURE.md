@@ -29,7 +29,8 @@ into its own crate and process without a rewrite.
 | Accounts, identity, authentication | `accounts` | provisional: names, passwords, sessions |
 | Telemetry, reputation, abuse | `telemetry` | not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
-| Grid coordination and publishing (incl. Station key directory) | `grid` | not started |
+| Grid coordination and publishing | `grid` | not started |
+| Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
 | Shared: config, database, HTTP, audit | `config`, `db`, `http`, `audit` | bootstrap |
@@ -55,6 +56,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
+| `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 
 The binary applies pending migrations on start.
 
@@ -197,6 +199,16 @@ must never carry message content or credentials. Retention is not decided.
 `oceanmail-server station status` lists each Station's live certificates, last contact
 (updated at most once a minute on authenticated requests), telemetry cursor and number of
 active accounts.
+
+## Station key directory (provisional, lab only)
+
+The Server signs Station key records (ADR-016 §2): call sign, sealing public key, the SHA-256
+of the Station's client certificate, a reserved OCP link key slot, validity and serial. Stations
+submit their sealing key with `PUT /v0/station/keys/sealing` and read every Station's newest
+record with `GET /v0/station/key-directory`, both on the Station listener. An operator signs,
+renews and revokes with `oceanmail-server keys ...`; the Ed25519 signing key is used only by
+those commands, never by `serve`. Built on ADR-027, which is PROPOSED. The signing key on disk
+is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 
 ## Retention and cleanup (provisional)
 

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use oceanmail_server::accounts::{self, AccountKind};
 use std::sync::Arc;
 
+use oceanmail_server::keys::{self, DirectorySigner};
 use oceanmail_server::stations::{
     self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
 };
@@ -36,7 +37,12 @@ const USAGE: &str = "usage:
   oceanmail-server station pending
   oceanmail-server station approve REGISTRATION_ID
   oceanmail-server station reject REGISTRATION_ID
-  oceanmail-server station revoke CALL_SIGN";
+  oceanmail-server station revoke CALL_SIGN
+  oceanmail-server key-directory init
+  oceanmail-server key-directory show
+  oceanmail-server keys pending
+  oceanmail-server keys sign CALL_SIGN
+  oceanmail-server keys revoke CALL_SIGN";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -106,6 +112,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["station", "revoke", call_sign] => {
             let n = stations::store::revoke(&pool, call_sign).await?;
             println!("{n} certificate(s) revoked");
+            Ok(())
+        }
+        ["key-directory", "init"] => {
+            let signer = DirectorySigner::init(key_directory_dir(&config)?)?;
+            print_directory_key(&signer);
+            Ok(())
+        }
+        ["key-directory", "show"] => {
+            print_directory_key(&DirectorySigner::load(key_directory_dir(&config)?)?);
+            Ok(())
+        }
+        ["keys", "pending"] => {
+            for k in keys::store::pending(&pool).await? {
+                println!("{}", serde_json::to_string(&k)?);
+            }
+            Ok(())
+        }
+        ["keys", "sign", call_sign] => {
+            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let s = keys::store::sign(&pool, &signer, call_sign, now).await?;
+            println!("{}", serde_json::to_string(&s)?);
+            Ok(())
+        }
+        ["keys", "revoke", call_sign] => {
+            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let s = keys::store::revoke(&pool, &signer, call_sign, now).await?;
+            println!("{}", serde_json::to_string(&s)?);
             Ok(())
         }
         _ => Err(USAGE.into()),
@@ -239,4 +274,21 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { () = ctrl_c => {}, () = term => {} }
+}
+
+fn key_directory_dir(config: &Config) -> Result<&std::path::Path, &'static str> {
+    config
+        .key_directory_dir
+        .as_deref()
+        .ok_or("OCEANMAIL_KEY_DIRECTORY_DIR is not set")
+}
+
+/// Print what Stations are provisioned with to verify key records.
+fn print_directory_key(signer: &DirectorySigner) {
+    println!(
+        "Key directory signing key (lab only, Q25). key_id: {}, alg: {}, public_key: {}",
+        signer.key_id(),
+        keys::signer::DIRECTORY_ALG,
+        keys::record::b64(signer.public_key())
+    );
 }
