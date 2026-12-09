@@ -77,6 +77,14 @@ host. Every Station, gateway and client link to the Server must be authenticated
 encrypted (project ADR-009); no non-loopback plaintext listener will be supported for
 those APIs. Configuration refuses a non-loopback `OCEANMAIL_LISTEN`.
 
+Operator notes:
+- Only `127.0.0.0/8` and `[::1]` are accepted. An IPv4-mapped loopback address
+  (`[::ffff:127.0.0.1]`) is refused on purpose: one rule, no special cases.
+- A reverse proxy in a separate container reaches the Server through a bridge address,
+  which is not loopback, so that setup is refused. How the Wharf is fronted (proxy on the
+  same host or network namespace, or the web/TLS front end) is a deployment choice under
+  project ADR-027.
+
 ## Accounts (provisional)
 
 Implements option A of oceanmail-project #47 D3 until the owner decides #35 and #7:
@@ -140,6 +148,9 @@ Station                                   Server (Station listener, TLS 1.3)
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
   `warn` with the peer address and reason, at most 10 lines a minute; the next line logged
   says how many were left out (`suppressed`).
+  A TCP-only probe (a load balancer or port check that connects and closes) is one of these:
+  it logs `TLS handshake failed` with `reason="tls handshake eof"`. Point health checks at
+  `GET /healthz` over TLS instead, or expect these lines.
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
   public key is used. At most 1000 requests may be pending. The poll token is stored hashed;
