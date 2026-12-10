@@ -323,6 +323,10 @@ pub struct StationIdentity {
     pub certificate_serial: String,
     #[serde(with = "time::serde::rfc3339")]
     pub certificate_not_after: OffsetDateTime,
+    /// This certificate is a renewal and the certificate it replaced is still
+    /// live: the caller retires that one (`renew::complete_on_first_use`).
+    #[serde(skip)]
+    pub predecessor_live: bool,
 }
 
 /// Resolve a verified client certificate to a Station. `None` if the
@@ -331,8 +335,10 @@ pub async fn identify(
     db: &PgPool,
     cert_sha256: &[u8; 32],
 ) -> Result<Option<StationIdentity>, sqlx::Error> {
-    let row: Option<(Uuid, String, String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT s.id, s.call_sign, c.serial_hex, c.not_after \
+    let row: Option<(Uuid, String, String, OffsetDateTime, bool)> = sqlx::query_as(
+        "SELECT s.id, s.call_sign, c.serial_hex, c.not_after, \
+                EXISTS (SELECT 1 FROM station_certificates p \
+                        WHERE p.sha256 = c.renewed_from AND p.revoked_at IS NULL) \
          FROM station_certificates c JOIN stations s ON s.id = c.station_id \
          WHERE c.sha256 = $1 AND c.revoked_at IS NULL \
            AND c.not_before <= now() AND c.not_after > now() AND s.disabled_at IS NULL",
@@ -341,11 +347,14 @@ pub async fn identify(
     .fetch_optional(db)
     .await?;
     Ok(row.map(
-        |(station_id, call_sign, certificate_serial, certificate_not_after)| StationIdentity {
-            station_id,
-            call_sign,
-            certificate_serial,
-            certificate_not_after,
+        |(station_id, call_sign, certificate_serial, certificate_not_after, predecessor_live)| {
+            StationIdentity {
+                station_id,
+                call_sign,
+                certificate_serial,
+                certificate_not_after,
+                predecessor_live,
+            }
         },
     ))
 }

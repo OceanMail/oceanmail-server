@@ -74,7 +74,9 @@ impl FromRequestParts<StationState> for AuthenticatedStation {
                 // First use of a renewed certificate retires the one it
                 // replaced. On failure the old one stays live until it
                 // expires or the next request retries this.
-                if let Err(e) = renew::complete_on_first_use(&state.db, &sha).await {
+                if id.predecessor_live
+                    && let Err(e) = renew::complete_on_first_use(&state.db, &sha).await
+                {
                     tracing::error!(error = %e, "could not retire a renewed Station certificate");
                 }
                 Ok(Self(id))

@@ -176,15 +176,17 @@ pub async fn renew(
     })
 }
 
-/// Called for every request authenticated with the certificate `used`: if it
-/// is a renewal and the certificate it replaces is still live, revoke that
-/// one now. Returns true if a certificate was revoked.
+/// Called for a request authenticated with the certificate `used` when
+/// [`super::store::identify`] reports a live predecessor: if `used` is an
+/// unrevoked renewal and the certificate it replaces is still live, revoke
+/// that one now. Returns true if a certificate was revoked.
 pub async fn complete_on_first_use(db: &PgPool, used: &[u8; 32]) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
     let row: Option<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE station_certificates p SET revoked_at = now() \
          FROM station_certificates c \
-         WHERE c.sha256 = $1 AND p.sha256 = c.renewed_from AND p.revoked_at IS NULL \
+         WHERE c.sha256 = $1 AND c.revoked_at IS NULL \
+           AND p.sha256 = c.renewed_from AND p.revoked_at IS NULL \
          RETURNING c.station_id, p.serial_hex, c.serial_hex",
     )
     .bind(&used[..])

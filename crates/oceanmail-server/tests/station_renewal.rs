@@ -443,3 +443,32 @@ async fn revoke_during_a_renewal_also_revokes_the_new_certificate(pool: PgPool) 
     .unwrap();
     assert_eq!(live, 0, "no certificate of a revoked Station stays live");
 }
+
+/// A renewal that was revoked never retires the certificate it replaced.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_revoked_renewal_does_not_retire_its_predecessor(pool: PgPool) {
+    let lab = lab(pool).await;
+    let old = lab.registered("kd7abc").await;
+    let old_serial = lab.serial(&old).await;
+    lab.set_not_after(&old_serial, 30 * 24 * 60).await;
+    let (s, body, _) = lab.renew(Some(&old)).await;
+    assert_eq!(s, 200, "{body}");
+    let new_sha: Vec<u8> = sqlx::query_scalar(
+        "UPDATE station_certificates SET revoked_at = now() WHERE serial_hex = $1 RETURNING sha256",
+    )
+    .bind(body["certificate_serial"].as_str().unwrap())
+    .fetch_one(&lab.pool)
+    .await
+    .unwrap();
+    let new_sha: [u8; 32] = new_sha.try_into().unwrap();
+    assert!(
+        !oceanmail_server::stations::renew::complete_on_first_use(&lab.pool, &new_sha)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        lab.serial(&old).await,
+        old_serial,
+        "old certificate still works"
+    );
+}
