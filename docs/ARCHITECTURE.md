@@ -175,7 +175,9 @@ login (provisional rule, option A of #11).
   Event times more than 10 minutes ahead of the Server clock are refused (`422`).
 - A notice naming an unknown, disabled or invalid account gets the same answer as a real
   account with nothing on that Station: `pending_confirmation` for a join, `not_on_station`
-  for a departure. Nothing is stored for it except an audit row.
+  for a departure. Its event id is kept like any other, so reusing that id for a different
+  notice gets `409` whether or not the name is an account. Event ids are matched to the name
+  as given (in lookup form), not to the account.
 - A Station may have at most 50 unconfirmed joins open; further joins get `429` until holders
   confirm, the Station reports departures, or claims expire.
 - An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer

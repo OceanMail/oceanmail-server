@@ -708,3 +708,87 @@ async fn station_grant_list_shows_only_confirmed_grants(pool: PgPool) {
     let (_, mine) = call(&cl, client("GET", "/v0/me/stations", &token)).await;
     assert_eq!(mine[0]["status"], "pending");
 }
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_replayed_event_id_answers_alike_for_unknown_and_real_accounts(pool: PgPool) {
+    let f = fixture();
+    accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::create(&pool, "dave", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::disable(&pool, "dave").await.unwrap();
+    let (_, cert) = station(&pool, &f.ca, "kd7abc").await;
+    let st = station_router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let send = |id: Uuid, account: &str, kind: &str| {
+        from_station(
+            "POST",
+            "/v0/station/grant-events",
+            Some(cert),
+            json!({"event_id": id, "account": account, "kind": kind,
+                   "occurred_at": OffsetDateTime::now_utc()
+                       .format(&time::format_description::well_known::Rfc3339)
+                       .unwrap()}),
+        )
+    };
+
+    for name in ["bob", "nobody", "dave", "Not A Name!"] {
+        // The same id with a different kind is refused for every name.
+        let id = Uuid::new_v4();
+        let (s, v) = call(&st, send(id, name, "departed")).await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("not_on_station")),
+            "{name}"
+        );
+        let (s, _) = call(&st, send(id, name, "joined")).await;
+        assert_eq!(s, StatusCode::CONFLICT, "kind changed for {name}");
+        // An exact replay gets the first answer again.
+        let (s, v) = call(&st, send(id, name, "departed")).await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("not_on_station")),
+            "replay for {name}"
+        );
+        // The same id naming someone else is refused too.
+        let (s, _) = call(&st, send(id, "someone-else", "departed")).await;
+        assert_eq!(s, StatusCode::CONFLICT, "name changed for {name}");
+    }
+
+    // The name is matched in lookup form, as for a real account.
+    let id = Uuid::new_v4();
+    let (s, _) = call(&st, send(id, "nobody", "departed")).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&st, send(id, " NoBody ", "departed")).await;
+    assert_eq!(
+        (s, v["result"].as_str()),
+        (StatusCode::OK, Some("not_on_station"))
+    );
+}
+
+/// Migration 0009 fills `subject_sha256` for notices stored before it with
+/// SQL; that must match what the Server computes for new notices.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn stored_notice_subject_matches_the_migration_formula(pool: PgPool) {
+    let f = fixture();
+    accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let (kd7, _) = station(&pool, &f.ca, "kd7abc").await;
+    store::station_event(&pool, kd7, Uuid::new_v4(), " Bob", EventKind::Joined, now())
+        .await
+        .unwrap();
+    let same: bool = sqlx::query_scalar(
+        "SELECT e.subject_sha256 = sha256(convert_to( \
+           'oceanmail-station-notice-subject-v1' || chr(10) || a.name, 'UTF8')) \
+         FROM station_grant_events e JOIN accounts a ON a.id = e.account_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(same);
+}

@@ -1,6 +1,7 @@
 //! Grant-set persistence.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -111,6 +112,18 @@ async fn account_id(
         .await
 }
 
+/// Identifies the name a notice gave, whether or not it matches an account:
+/// SHA-256 over a fixed label and the name in lookup form, or the raw text
+/// when it is not a valid name. Migration 0009 computes the same value in SQL
+/// for notices stored before it.
+fn subject_key(name: &str) -> [u8; 32] {
+    let lookup = AccountName::for_lookup(name).map(|n| n.as_str().to_owned());
+    let mut h = Sha256::new();
+    h.update(b"oceanmail-station-notice-subject-v1\n");
+    h.update(lookup.as_deref().unwrap_or(name).as_bytes());
+    h.finalize().into()
+}
+
 /// Refuse a new pending grant when the Station already has the maximum
 /// number of unexpired ones for other accounts.
 async fn check_pending_cap(
@@ -141,8 +154,8 @@ async fn check_pending_cap(
 /// A notice naming an unknown, disabled or invalid account gets the answer a
 /// real account with nothing on this Station would get (`pending_confirmation`
 /// for a join, `not_on_station` for a departure), so a Station cannot use
-/// this route to learn which accounts exist. Nothing is stored for it beyond
-/// an audit row.
+/// this route to learn which accounts exist. Its event id is recorded like
+/// any other, so a replay of that id is answered the same way too.
 pub async fn station_event(
     db: &PgPool,
     station_id: Uuid,
@@ -161,17 +174,20 @@ pub async fn station_event(
         .execute(&mut *tx)
         .await?;
     let account_id = account_id(&mut tx, account).await?;
+    let subject = subject_key(account);
 
-    // Replay of an event already applied: same answer, no change.
-    let prior: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
-        "SELECT station_id, account_id, kind, result FROM station_grant_events \
+    // Replay of an event already applied: same answer, no change. The
+    // comparison is by the name the notice gave, so it does not depend on
+    // whether that name is an account.
+    let prior: Option<(Uuid, Vec<u8>, String, String)> = sqlx::query_as(
+        "SELECT station_id, subject_sha256, kind, result FROM station_grant_events \
          WHERE event_id = $1 FOR UPDATE",
     )
     .bind(event_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((s, a, k, result)) = prior {
-        if s != station_id || Some(a) != account_id || k != kind.as_str() {
+    if let Some((s, subj, k, result)) = prior {
+        if s != station_id || subj != subject || k != kind.as_str() {
             return Err(HomeError::EventIdReused);
         }
         return EventResult::parse(&result).ok_or(HomeError::EventIdReused);
@@ -185,6 +201,17 @@ pub async fn station_event(
             }
             EventKind::Departed => EventResult::NotOnStation,
         };
+        record_event(
+            &mut tx,
+            event_id,
+            station_id,
+            None,
+            &subject,
+            kind,
+            occurred_at,
+            result,
+        )
+        .await?;
         audit::record(
             &mut *tx,
             "home",
@@ -239,18 +266,16 @@ pub async fn station_event(
         }
     };
 
-    sqlx::query(
-        "INSERT INTO station_grant_events \
-           (event_id, station_id, account_id, kind, occurred_at, result) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+    record_event(
+        &mut tx,
+        event_id,
+        station_id,
+        Some(account_id),
+        &subject,
+        kind,
+        occurred_at,
+        result,
     )
-    .bind(event_id)
-    .bind(station_id)
-    .bind(account_id)
-    .bind(kind.as_str())
-    .bind(occurred_at)
-    .bind(result.as_str())
-    .execute(&mut *tx)
     .await?;
     audit::record(
         &mut *tx,
@@ -262,6 +287,35 @@ pub async fn station_event(
     .await?;
     tx.commit().await?;
     Ok(result)
+}
+
+/// Keep a notice for event-id idempotency.
+#[allow(clippy::too_many_arguments)]
+async fn record_event(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    station_id: Uuid,
+    account_id: Option<Uuid>,
+    subject: &[u8; 32],
+    kind: EventKind,
+    occurred_at: OffsetDateTime,
+    result: EventResult,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO station_grant_events \
+           (event_id, station_id, account_id, subject_sha256, kind, occurred_at, result) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(event_id)
+    .bind(station_id)
+    .bind(account_id)
+    .bind(&subject[..])
+    .bind(kind.as_str())
+    .bind(occurred_at)
+    .bind(result.as_str())
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
 }
 
 async fn touch(
