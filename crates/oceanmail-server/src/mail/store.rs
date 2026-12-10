@@ -24,6 +24,16 @@ async fn content_key(
     key: &MailKey,
     account_id: Uuid,
 ) -> Result<ContentKey, MailError> {
+    let existing: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT wrapped_key FROM account_mail_keys WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(wrapped) = existing {
+        return Ok(key.content_key(account_id, &wrapped)?);
+    }
+    // First mail for this account. A concurrent first delivery may insert
+    // too; ON CONFLICT keeps one key and both read it back.
     let fresh = key.new_wrapped_content_key(account_id)?;
     sqlx::query(
         "INSERT INTO account_mail_keys (account_id, wrapped_key) VALUES ($1, $2) \

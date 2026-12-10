@@ -4,7 +4,9 @@
 -- outside the database; lab only under Q25). See src/mail/crypto.rs.
 --
 -- Existing rows were stored in clear. They are lab data only and are
--- dropped rather than converted, so no plaintext copy survives this change.
+-- dropped rather than converted, so no plaintext copy is kept in the live
+-- tables (deleted rows can remain in table pages until vacuum, in WAL and in
+-- existing backups).
 
 DELETE FROM station_delivery_queue;
 DELETE FROM mailbox_messages;
