@@ -163,7 +163,8 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
 
 Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
-oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
+oceanmail-project #36), the item channel over this listener (a standard Internet protocol, not
+OCP: ADR-025; to be chosen, #27).
 
 ## Inbound Internet mail (lab only)
 
@@ -189,7 +190,8 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.
 
-Not implemented: transfer from the queue to Stations (OCP, #38/#39/#42), conversion for HF
+Not implemented: transfer from the queue to Stations (a standard protocol, not OCP: ADR-025),
+conversion for HF
 (#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
 
 ## Station telemetry (provisional)
@@ -217,8 +219,8 @@ one `retention.run` audit event with the counts. The periods are policy (oceanma
 
 ## Deleting mail and tombstones (owner rules; mostly not implemented)
 
-These are the owner's rules from oceanmail-project #112 (2026-12-09, 06:24Z to 06:36Z).
-Where an earlier rule there conflicts with a later one, the later one wins. They apply
+These are the owner's rules from oceanmail-project #112 (2026-12-09, 06:24Z to 06:36Z);
+sentences that came from Primary rather than the owner are marked. Where an earlier rule there conflicts with a later one, the later one wins. They apply
 under ADR-027 (proposed, oceanmail-project PR #116). There, the never-deleted copy is the
 user's mailcow mailbox (decision 5), and the Wharf, which is this service, is the sync
 conduit between mailcow and the Stations. The rest of the work is in #25.
@@ -234,15 +236,18 @@ conduit between mailcow and the Stations. The rest of the work is in #25.
 3. **Deleting received mail.** Offline, the client flags the message and acts at its next
    sync with its Station. Online, the client tells the Wharf the message is flagged. The Wharf
    acknowledges and deletes it from the inbox. The client drops its own copy only after the
-   Wharf's receipt.
+   Wharf's receipt. At its next sync the client tells its Station, which deletes its copy or
+   adds a tombstone to its next grid session.
 4. **Tombstones are grid housekeeping, not recall.** A tombstone tells relays to purge their
    copies of mail that has already been delivered and confirmed. It never recalls mail that was
-   delivered or sent to the Internet, and evidence must not claim that it does (ADR-005).
+   delivered or sent to the Internet. Evidence must not claim that it does (ADR-005); that
+   sentence is Primary's addition at 06:24Z, consistent with ADR-005.
 5. **Wharf agreement first.** A tombstone exists only after the user and the Wharf agree on
    the delete, over the Internet. The Wharf then hands the tombstone to the user's Station for
-   the grid. A Station that cannot reach the Wharf keeps the delete as a pending flag and sends
-   no tombstone. Relays must be able to check that a tombstone carries the Wharf's agreement,
-   so they cannot mint one themselves (Primary's reading; signing is not designed yet).
+   the grid (06:25Z, 06:29Z). A Station that cannot reach the Wharf keeps the delete as a pending
+   flag and sends no tombstone (Primary's reconciliation at 06:25Z, implied by 06:29Z).
+   Relays must be able to check that a tombstone carries the Wharf's agreement, so they
+   cannot mint one themselves (Primary's reading; signing is not designed yet).
 6. **Ship-to-ship bodies stay allowed** (Q27 closed). A tombstone stops relays forwarding a
    copy; it does not stop a copy already in transit.
 
