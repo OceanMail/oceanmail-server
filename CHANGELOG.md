@@ -15,9 +15,6 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - `POST /v0/me/mfa/totp/confirm` switches TOTP on with a compare-and-set in one transaction with the recovery codes, so concurrent confirmations enable it once and leave one set of codes.
 - A panic in the retention task is now logged at `error` when it happens instead of being discarded at shutdown.
-
-### Fixed
-
 - Station listener: the Server certificate (90 days) is now reissued in memory 30 days before it expires instead of only at start, so a long-running Server no longer serves an expired certificate. Failed accepts and TLS handshakes are logged at `warn` with peer address and reason, rate-limited to 10 lines a minute.
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)

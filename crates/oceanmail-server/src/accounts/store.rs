@@ -527,20 +527,33 @@ pub async fn totp_confirm(
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let step = super::totp::verify(&secret, code, now, last).ok_or(AccountsError::BadCode)?;
     // Compare-and-set: only one confirmation can switch TOTP on and use this
-    // step. The codes and the switch commit together or not at all.
+    // step, and only for the secret the code was checked against (a restarted
+    // enrollment replaces it). The codes and the switch commit together or
+    // not at all.
     let mut tx = db.begin().await?;
     let n = sqlx::query(
         "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 \
-         WHERE account_id = $1 AND confirmed_at IS NULL AND last_used_step = $3",
+         WHERE account_id = $1 AND confirmed_at IS NULL AND last_used_step = $3 AND secret = $4",
     )
     .bind(account_id)
     .bind(step)
     .bind(last)
+    .bind(&secret)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
-        return Err(AccountsError::TotpAlreadyEnabled);
+        // Lost the race: another confirmation won, or enrollment restarted
+        // with a new secret that this code was not made for.
+        let confirmed: Option<Option<OffsetDateTime>> =
+            sqlx::query_scalar("SELECT confirmed_at FROM account_totp WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        return Err(match confirmed {
+            Some(Some(_)) => AccountsError::TotpAlreadyEnabled,
+            _ => AccountsError::BadCode,
+        });
     }
     let codes = replace_recovery_codes(&mut tx, account_id).await?;
     audit::record(
