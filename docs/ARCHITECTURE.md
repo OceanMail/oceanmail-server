@@ -185,6 +185,15 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
   `451` and Postfix retries; nothing half-delivered is acknowledged.
+- The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
+  holder, cancels that account's queued rows at that Station. `station revoke` cancels the
+  Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and
+  `cancelled_at`. A grant that becomes active (holder confirmation) queues the account's mail
+  received within the Station's fill window, and so does approving new hardware for a known
+  Station, for each account active on it. Rows cancelled earlier are queued again. A disabled
+  Station is never filled. The window is `stations.fill_window_days`: 14 days by default, a
+  lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
+  ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.
 - **Bodies are stored unencrypted.** This is lab storage, not production security readiness.
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.

@@ -1,0 +1,265 @@
+//! The Station delivery queue follows grant changes (ADR-015, server #26).
+
+use oceanmail_server::accounts::{AccountKind, store as accounts};
+use oceanmail_server::home::store::{self as home, EventKind};
+use oceanmail_server::mail::store as mail;
+use oceanmail_server::stations::StationCa;
+use oceanmail_server::stations::store as stations;
+use rcgen::{CertificateParams, KeyPair};
+use sqlx::PgPool;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+const PW: &str = "correct horse battery staple";
+
+struct Ca {
+    ca: StationCa,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Ca {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ca() -> Ca {
+    let dir = std::env::temp_dir().join(format!("om-queue-ca-{}", Uuid::new_v4()));
+    Ca {
+        ca: StationCa::init(&dir).unwrap(),
+        dir,
+    }
+}
+
+/// Register and approve a Station (or new hardware for an existing one).
+async fn approve(pool: &PgPool, ca: &StationCa, call_sign: &str) -> Uuid {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let r = stations::request(pool, call_sign, &csr).await.unwrap();
+    stations::approve(pool, ca, r.id).await.unwrap().station_id
+}
+
+/// Joined and confirmed: an active grant.
+async fn grant(pool: &PgPool, station_id: Uuid, account: &str, account_id: Uuid, call_sign: &str) {
+    let at = OffsetDateTime::now_utc();
+    home::station_event(
+        pool,
+        station_id,
+        Uuid::new_v4(),
+        account,
+        EventKind::Joined,
+        at,
+    )
+    .await
+    .unwrap();
+    home::confirm(pool, account_id, call_sign).await.unwrap();
+}
+
+async fn deliver(pool: &PgPool, account_id: Uuid, n: usize) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let raw = format!("Subject: {i}\r\n\r\nbody {i}\r\n");
+        ids.push(
+            mail::deliver_inbound(pool, account_id, "a@example.org", "bob@x", raw.as_bytes())
+                .await
+                .unwrap(),
+        );
+    }
+    ids
+}
+
+/// (status, cancel_reason) per message, for one Station, oldest first.
+async fn queue(pool: &PgPool, station_id: Uuid) -> Vec<(Uuid, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT q.message_id, q.status, q.cancel_reason FROM station_delivery_queue q \
+         JOIN mailbox_messages m ON m.id = q.message_id \
+         WHERE q.station_id = $1 ORDER BY m.received_at, m.id",
+    )
+    .bind(station_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn statuses(q: &[(Uuid, String, Option<String>)]) -> Vec<(&str, Option<&str>)> {
+    q.iter()
+        .map(|(_, s, r)| (s.as_str(), r.as_deref()))
+        .collect()
+}
+
+async fn age(pool: &PgPool, id: Uuid, days: i64) {
+    sqlx::query("UPDATE mailbox_messages SET received_at = now() - make_interval(days => $2::int) WHERE id = $1")
+        .bind(id)
+        .bind(days as i32)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn departure_cancels_and_a_new_confirmation_fills_the_window(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let carol = accounts::create(&pool, "carol", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let b = approve(&pool, &ca.ca, "kd7bbb").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    grant(&pool, a, "carol", carol, "kd7aaa").await;
+
+    // Mail before Station B exists for Bob: one old, two recent.
+    let ids = deliver(&pool, bob, 3).await;
+    age(&pool, ids[0], 30).await;
+    deliver(&pool, carol, 1).await;
+    assert_eq!(queue(&pool, a).await.len(), 4);
+    assert!(queue(&pool, b).await.is_empty());
+
+    // Bob joins B: pending queues nothing; confirming fills the 14-day window.
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, b, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+    assert!(
+        queue(&pool, b).await.is_empty(),
+        "pending grant: nothing yet"
+    );
+    home::confirm(&pool, bob, "kd7bbb").await.unwrap();
+    let qb = queue(&pool, b).await;
+    assert_eq!(
+        qb.iter().map(|r| r.0).collect::<Vec<_>>(),
+        ids[1..],
+        "the recent two, not the 30-day-old one"
+    );
+    // Confirming again changes nothing.
+    home::confirm(&pool, bob, "kd7bbb").await.unwrap();
+    assert_eq!(queue(&pool, b).await.len(), 2);
+
+    // Bob departs A (holder): his rows at A are cancelled, Carol's stay.
+    home::holder_depart(&pool, bob, "kd7aaa").await.unwrap();
+    let qa = queue(&pool, a).await;
+    let bob_rows: Vec<_> = qa.iter().filter(|r| ids.contains(&r.0)).collect();
+    assert_eq!(bob_rows.len(), 3);
+    assert!(
+        bob_rows
+            .iter()
+            .all(|r| r.1 == "cancelled" && r.2.as_deref() == Some("departed"))
+    );
+    assert!(
+        qa.iter()
+            .filter(|r| !ids.contains(&r.0))
+            .all(|r| r.1 == "queued")
+    );
+    // New mail goes to B only, the delivery set.
+    assert_eq!(
+        home::delivery_stations(&pool, bob).await.unwrap(),
+        ["kd7bbb"]
+    );
+    deliver(&pool, bob, 1).await;
+    assert_eq!(queue(&pool, a).await.len(), 4);
+    assert_eq!(queue(&pool, b).await.len(), 3);
+
+    // A Station-sent departure from B cancels there too.
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, b, Uuid::new_v4(), "bob", EventKind::Departed, at)
+        .await
+        .unwrap();
+    assert!(
+        statuses(&queue(&pool, b).await)
+            .iter()
+            .all(|s| *s == ("cancelled", Some("departed")))
+    );
+
+    // Rejoining A and confirming queues the window again, reusing the
+    // cancelled rows (the old message stays out).
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, a, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+    home::confirm(&pool, bob, "kd7aaa").await.unwrap();
+    let qa = queue(&pool, a).await;
+    let state = |id: Uuid| {
+        qa.iter()
+            .find(|r| r.0 == id)
+            .map(|r| (r.1.as_str(), r.2.as_deref()))
+    };
+    assert_eq!(
+        state(ids[0]),
+        Some(("cancelled", Some("departed"))),
+        "outside the window"
+    );
+    assert_eq!(state(ids[1]), Some(("queued", None)));
+    assert_eq!(state(ids[2]), Some(("queued", None)));
+    // Those two, the one Bob received while only at B, and Carol's.
+    assert_eq!(qa.iter().filter(|r| r.1 == "queued").count(), 4, "{qa:?}");
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT (detail->>'queued')::bigint FROM audit_events \
+         WHERE action = 'grant.confirmed' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 3);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn revocation_cancels_and_new_hardware_refills(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let b = approve(&pool, &ca.ca, "kd7bbb").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    grant(&pool, b, "bob", bob, "kd7bbb").await;
+    let ids = deliver(&pool, bob, 2).await;
+    age(&pool, ids[0], 30).await;
+
+    assert_eq!(stations::revoke(&pool, "kd7aaa").await.unwrap(), 1);
+    assert_eq!(
+        statuses(&queue(&pool, a).await),
+        [
+            ("cancelled", Some("revoked")),
+            ("cancelled", Some("revoked"))
+        ]
+    );
+    assert!(
+        statuses(&queue(&pool, b).await)
+            .iter()
+            .all(|s| s.0 == "queued")
+    );
+
+    // New hardware for A: the recent message is queued again, the old one not.
+    assert_eq!(approve(&pool, &ca.ca, "kd7aaa").await, a);
+    assert_eq!(
+        statuses(&queue(&pool, a).await),
+        [("cancelled", Some("revoked")), ("queued", None)]
+    );
+
+    // A disabled Station is not filled.
+    sqlx::query("UPDATE stations SET disabled_at = now() WHERE id = $1")
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    home::holder_depart(&pool, bob, "kd7bbb").await.unwrap();
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, b, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+    home::confirm(&pool, bob, "kd7bbb").await.unwrap();
+    assert!(
+        statuses(&queue(&pool, b).await)
+            .iter()
+            .all(|s| s.0 == "cancelled")
+    );
+}

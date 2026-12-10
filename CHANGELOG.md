@@ -9,6 +9,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Added
 
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+- The Station delivery queue follows grant changes. A departure or `station revoke` cancels the queued rows (status `cancelled`, with the reason). A confirmed grant, or new hardware for a known Station, queues the account's mail from the Station's fill window (`stations.fill_window_days`, default 14). Migration 0012.
 
 ### Fixed
 
