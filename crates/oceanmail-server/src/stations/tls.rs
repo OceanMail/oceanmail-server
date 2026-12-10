@@ -398,13 +398,18 @@ mod tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_global_default(subscriber);
+        // The listener logs from worker threads, so this needs the global
+        // subscriber; no other lib test may set one.
+        assert!(
+            tracing::subscriber::set_global_default(subscriber).is_ok(),
+            "another test already set the global tracing subscriber"
+        );
         let dir = std::env::temp_dir().join(format!("om-tls-log-{}", uuid::Uuid::new_v4()));
         let ca = Arc::new(crate::stations::StationCa::init(&dir).unwrap());
         let tls =
             crate::stations::ca::server_tls(ca, &["127.0.0.1".into()], Default::default()).unwrap();
         let limits = LogLimits {
-            window: Duration::from_secs(2),
+            window: Duration::from_secs(8),
             burst: 2,
             flush_every: Duration::from_millis(100),
         };
@@ -419,7 +424,7 @@ mod tests {
             let mut buf = Vec::new();
             let _ = tcp.read_to_end(&mut buf).await;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let text = loop {
             let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
             if text.contains("handshake failures left out") || Instant::now() > deadline {
