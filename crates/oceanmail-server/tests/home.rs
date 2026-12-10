@@ -792,3 +792,135 @@ async fn stored_notice_subject_matches_the_migration_formula(pool: PgPool) {
     .unwrap();
     assert!(same);
 }
+
+/// Send `kind` for `name` from `station` at `at`; the result, or the error
+/// as text.
+async fn notice(
+    pool: &PgPool,
+    station: Uuid,
+    name: &str,
+    kind: EventKind,
+    at: OffsetDateTime,
+) -> Result<EventResult, String> {
+    store::station_event(pool, station, Uuid::new_v4(), name, kind, at)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn notice_sequences_answer_alike_for_unknown_and_real_accounts(pool: PgPool) {
+    let f = fixture();
+    accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::create(&pool, "dave", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::disable(&pool, "dave").await.unwrap();
+    let t0 = now() - time::Duration::hours(2);
+    let mins = |m: i64| t0 + time::Duration::minutes(m);
+    use EventKind::{Departed, Joined};
+    // Each step: (kind, minutes after t0), applied in this order.
+    let steps = [
+        (Joined, 10),
+        (Departed, 5), // older than the join: stale
+        (Departed, 20),
+        (Departed, 25), // departed again
+        (Joined, 15),   // older than the departure: stale
+        (Joined, 30),
+        (Joined, 35), // join again while pending
+    ];
+
+    let mut answers = Vec::new();
+    for (i, name) in ["bob", "nobody", "dave", "Not A Name!"].iter().enumerate() {
+        let (st, _) = station(&pool, &f.ca, &format!("kd{i}abc")).await;
+        let mut got = Vec::new();
+        for (kind, m) in steps {
+            got.push(notice(&pool, st, name, kind, mins(m)).await);
+        }
+        answers.push((name, got));
+    }
+    let expected: Vec<Result<EventResult, String>> = vec![
+        Ok(EventResult::PendingConfirmation),
+        Ok(EventResult::Stale),
+        Ok(EventResult::Departed),
+        Ok(EventResult::Departed),
+        Ok(EventResult::Stale),
+        Ok(EventResult::PendingConfirmation),
+        Ok(EventResult::PendingConfirmation),
+    ];
+    for (name, got) in answers {
+        assert_eq!(got, expected, "{name}");
+    }
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn the_pending_cap_counts_unknown_and_real_names_alike(pool: PgPool) {
+    let f = fixture();
+    let max = store::MAX_PENDING_GRANTS_PER_STATION;
+    accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+
+    // Fill a Station to one below the cap with unknown names, join a
+    // candidate, then try one more. The answer is the same whether the
+    // candidate is an account or not.
+    for (i, candidate) in ["bob", "nobody"].iter().enumerate() {
+        let (st, _) = station(&pool, &f.ca, &format!("kd{i}abc")).await;
+        for n in 1..max {
+            let r = notice(&pool, st, &format!("ghost{n}"), EventKind::Joined, now()).await;
+            assert_eq!(r, Ok(EventResult::PendingConfirmation));
+        }
+        assert_eq!(
+            notice(&pool, st, candidate, EventKind::Joined, now()).await,
+            Ok(EventResult::PendingConfirmation),
+            "{candidate}"
+        );
+        // A repeat join for a name already pending does not count it twice.
+        assert_eq!(
+            notice(&pool, st, candidate, EventKind::Joined, now()).await,
+            Ok(EventResult::PendingConfirmation),
+            "{candidate} again"
+        );
+        assert!(
+            matches!(
+                store::station_event(&pool, st, Uuid::new_v4(), "extra", EventKind::Joined, now())
+                    .await,
+                Err(HomeError::TooManyPending)
+            ),
+            "{candidate}"
+        );
+        // A departure of an unknown name frees a place, as for a real one.
+        assert_eq!(
+            notice(&pool, st, "ghost1", EventKind::Departed, now()).await,
+            Ok(EventResult::Departed)
+        );
+        assert_eq!(
+            notice(&pool, st, "extra", EventKind::Joined, now()).await,
+            Ok(EventResult::PendingConfirmation)
+        );
+    }
+
+    // Expired unknown-name claims stop counting, as for real ones.
+    let (st, _) = station(&pool, &f.ca, "w1aw").await;
+    for n in 1..=max {
+        notice(&pool, st, &format!("ghost{n}"), EventKind::Joined, now())
+            .await
+            .unwrap();
+    }
+    assert!(
+        notice(&pool, st, "bob", EventKind::Joined, now())
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE station_unmatched_claims SET claimed_at = $1 WHERE station_id = $2")
+        .bind(now() - store::PENDING_GRANT_TTL - time::Duration::minutes(1))
+        .bind(st)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        notice(&pool, st, "bob", EventKind::Joined, now()).await,
+        Ok(EventResult::PendingConfirmation)
+    );
+}

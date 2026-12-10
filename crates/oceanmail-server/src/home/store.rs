@@ -124,21 +124,32 @@ fn subject_key(name: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Refuse a new pending grant when the Station already has the maximum
-/// number of unexpired ones for other accounts.
+/// Refuse a new pending claim when the Station already has the maximum
+/// number of unexpired ones for other names. Claims for names that match no
+/// account count the same as grants for real accounts, so the cap answers
+/// alike whichever names exist.
 async fn check_pending_cap(
     tx: &mut Transaction<'_, Postgres>,
     station_id: Uuid,
-    account_id: Option<Uuid>,
+    subject: Subject,
+    subject_sha256: &[u8; 32],
 ) -> Result<(), HomeError> {
+    let own_account = match subject {
+        Subject::Account(id) => Some(id),
+        Subject::Unmatched => None,
+    };
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM account_station_grants \
-         WHERE station_id = $1 AND status = 'pending' AND claimed_at > $2 \
-           AND account_id IS DISTINCT FROM $3",
+        "SELECT (SELECT count(*) FROM account_station_grants \
+                 WHERE station_id = $1 AND status = 'pending' AND claimed_at > $2 \
+                   AND account_id IS DISTINCT FROM $3) \
+              + (SELECT count(*) FROM station_unmatched_claims \
+                 WHERE station_id = $1 AND status = 'pending' AND claimed_at > $2 \
+                   AND subject_sha256 <> $4)",
     )
     .bind(station_id)
     .bind(pending_cutoff())
-    .bind(account_id)
+    .bind(own_account)
+    .bind(&subject_sha256[..])
     .fetch_one(&mut **tx)
     .await?;
     if open >= MAX_PENDING_GRANTS_PER_STATION {
@@ -147,15 +158,24 @@ async fn check_pending_cap(
     Ok(())
 }
 
+/// What a notice names: an enabled account, or a name that matches none
+/// (unknown, disabled or invalid).
+#[derive(Debug, Clone, Copy)]
+enum Subject {
+    Account(Uuid),
+    Unmatched,
+}
+
 /// Apply a join/departure notice from an authenticated Station. Idempotent
 /// by `event_id`; out-of-order events older than the last applied one are
 /// ignored.
 ///
-/// A notice naming an unknown, disabled or invalid account gets the answer a
-/// real account with nothing on this Station would get (`pending_confirmation`
-/// for a join, `not_on_station` for a departure), so a Station cannot use
-/// this route to learn which accounts exist. Its event id is recorded like
-/// any other, so a replay of that id is answered the same way too.
+/// A notice naming an unknown, disabled or invalid account follows the same
+/// rules as one naming a real account (pending claim, departure, stale
+/// ordering, expiry, the per-Station cap, event-id replay), with its state
+/// kept in `station_unmatched_claims` instead of a grant. A Station therefore
+/// gets the same answers whether or not a name is an account. Only the
+/// holder's own actions (confirming, or leaving from their side) differ.
 pub async fn station_event(
     db: &PgPool,
     station_id: Uuid,
@@ -173,8 +193,11 @@ pub async fn station_event(
         .bind(station_id)
         .execute(&mut *tx)
         .await?;
-    let account_id = account_id(&mut tx, account).await?;
-    let subject = subject_key(account);
+    let subject = match account_id(&mut tx, account).await? {
+        Some(id) => Subject::Account(id),
+        None => Subject::Unmatched,
+    };
+    let subject_sha256 = subject_key(account);
 
     // Replay of an event already applied: same answer, no change. The
     // comparison is by the name the notice gave, so it does not depend on
@@ -187,106 +210,147 @@ pub async fn station_event(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((s, subj, k, result)) = prior {
-        if s != station_id || subj != subject || k != kind.as_str() {
+        if s != station_id || subj != subject_sha256 || k != kind.as_str() {
             return Err(HomeError::EventIdReused);
         }
         return EventResult::parse(&result).ok_or(HomeError::EventIdReused);
     }
 
-    let Some(account_id) = account_id else {
-        let result = match kind {
-            EventKind::Joined => {
-                check_pending_cap(&mut tx, station_id, None).await?;
-                EventResult::PendingConfirmation
-            }
-            EventKind::Departed => EventResult::NotOnStation,
-        };
-        record_event(
-            &mut tx,
-            event_id,
-            station_id,
-            None,
-            &subject,
-            kind,
-            occurred_at,
-            result,
-        )
-        .await?;
-        audit::record(
-            &mut *tx,
-            "home",
-            "station_event.unknown_account",
-            None,
-            serde_json::json!({ "station_id": station_id, "kind": kind.as_str() }),
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(result);
+    let current: Option<(String, OffsetDateTime)> = match subject {
+        Subject::Account(account_id) => {
+            sqlx::query_as(
+                "SELECT status, last_event_at FROM account_station_grants \
+                 WHERE account_id = $1 AND station_id = $2 FOR UPDATE",
+            )
+            .bind(account_id)
+            .bind(station_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        Subject::Unmatched => {
+            sqlx::query_as(
+                "SELECT status, last_event_at FROM station_unmatched_claims \
+                 WHERE station_id = $1 AND subject_sha256 = $2 FOR UPDATE",
+            )
+            .bind(station_id)
+            .bind(&subject_sha256[..])
+            .fetch_optional(&mut *tx)
+            .await?
+        }
     };
-
-    let current: Option<(String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT status, last_event_at FROM account_station_grants \
-         WHERE account_id = $1 AND station_id = $2 FOR UPDATE",
-    )
-    .bind(account_id)
-    .bind(station_id)
-    .fetch_optional(&mut *tx)
-    .await?;
 
     let result = match (kind, &current) {
         (_, Some((_, last))) if occurred_at < *last => EventResult::Stale,
         (EventKind::Joined, Some((status, _))) if status == "active" => {
-            touch(&mut tx, account_id, station_id, occurred_at).await?;
+            // Only a real account's grant can be active.
+            if let Subject::Account(account_id) = subject {
+                touch(&mut tx, account_id, station_id, occurred_at).await?;
+            }
             EventResult::AlreadyActive
         }
         (EventKind::Joined, _) => {
-            check_pending_cap(&mut tx, station_id, Some(account_id)).await?;
-            // `claimed_at` is the Server's receive time: it is what the holder
-            // is shown and what expiry counts from, so the Station's clock
-            // cannot extend a claim.
-            sqlx::query(
-                "INSERT INTO account_station_grants \
-                   (account_id, station_id, status, claimed_at, last_event_at) \
-                 VALUES ($1, $2, 'pending', now(), $3) \
-                 ON CONFLICT (account_id, station_id) DO UPDATE SET \
-                   status = 'pending', claimed_at = now(), confirmed_at = NULL, \
-                   departed_at = NULL, last_event_at = $3, updated_at = now()",
-            )
-            .bind(account_id)
-            .bind(station_id)
-            .bind(occurred_at)
-            .execute(&mut *tx)
-            .await?;
+            check_pending_cap(&mut tx, station_id, subject, &subject_sha256).await?;
+            claim(&mut tx, station_id, subject, &subject_sha256, occurred_at).await?;
             EventResult::PendingConfirmation
         }
         (EventKind::Departed, None) => EventResult::NotOnStation,
         (EventKind::Departed, Some(_)) => {
-            depart(&mut tx, account_id, station_id, occurred_at).await?;
+            match subject {
+                Subject::Account(account_id) => {
+                    depart(&mut tx, account_id, station_id, occurred_at).await?
+                }
+                Subject::Unmatched => {
+                    sqlx::query(
+                        "UPDATE station_unmatched_claims SET status = 'departed', \
+                           last_event_at = GREATEST(last_event_at, $3), updated_at = now() \
+                         WHERE station_id = $1 AND subject_sha256 = $2",
+                    )
+                    .bind(station_id)
+                    .bind(&subject_sha256[..])
+                    .bind(occurred_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
             EventResult::Departed
         }
     };
 
+    let account_id = match subject {
+        Subject::Account(id) => Some(id),
+        Subject::Unmatched => None,
+    };
     record_event(
         &mut tx,
         event_id,
         station_id,
-        Some(account_id),
-        &subject,
+        account_id,
+        &subject_sha256,
         kind,
         occurred_at,
         result,
     )
     .await?;
+    let (action, account_ref) = match account_id {
+        Some(id) => (
+            format!("station_event.{}", kind.as_str()),
+            Some(id.to_string()),
+        ),
+        None => ("station_event.unknown_account".to_owned(), None),
+    };
     audit::record(
         &mut *tx,
         "home",
-        &format!("station_event.{}", kind.as_str()),
-        Some(&account_id.to_string()),
-        serde_json::json!({ "station_id": station_id, "result": result.as_str() }),
+        &action,
+        account_ref.as_deref(),
+        serde_json::json!({
+            "station_id": station_id,
+            "kind": kind.as_str(),
+            "result": result.as_str(),
+        }),
     )
     .await?;
     tx.commit().await?;
     Ok(result)
+}
+
+/// Open (or reopen) a pending claim. `claimed_at` is the Server's receive
+/// time: it is what the holder is shown and what expiry counts from, so the
+/// Station's clock cannot extend a claim.
+async fn claim(
+    tx: &mut Transaction<'_, Postgres>,
+    station_id: Uuid,
+    subject: Subject,
+    subject_sha256: &[u8; 32],
+    occurred_at: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    match subject {
+        Subject::Account(account_id) => sqlx::query(
+            "INSERT INTO account_station_grants \
+               (account_id, station_id, status, claimed_at, last_event_at) \
+             VALUES ($1, $2, 'pending', now(), $3) \
+             ON CONFLICT (account_id, station_id) DO UPDATE SET \
+               status = 'pending', claimed_at = now(), confirmed_at = NULL, \
+               departed_at = NULL, last_event_at = $3, updated_at = now()",
+        )
+        .bind(account_id)
+        .bind(station_id)
+        .bind(occurred_at),
+        Subject::Unmatched => sqlx::query(
+            "INSERT INTO station_unmatched_claims \
+               (station_id, subject_sha256, status, claimed_at, last_event_at) \
+             VALUES ($1, $2, 'pending', now(), $3) \
+             ON CONFLICT (station_id, subject_sha256) DO UPDATE SET \
+               status = 'pending', claimed_at = now(), last_event_at = $3, \
+               updated_at = now()",
+        )
+        .bind(station_id)
+        .bind(&subject_sha256[..])
+        .bind(occurred_at),
+    }
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
 }
 
 /// Keep a notice for event-id idempotency.
@@ -491,10 +555,10 @@ pub async fn grants_for_account(db: &PgPool, account_id: Uuid) -> Result<Vec<Gra
 }
 
 /// A Station's grants, for reconciliation. Only grants the holder has
-/// confirmed are listed (active, or departed after confirmation): an
-/// unconfirmed join is stored only for a real account, so listing it would
-/// tell the Station which names exist. The Station already knows which joins
-/// it sent.
+/// confirmed are listed (active, or departed after confirmation): unconfirmed
+/// joins become grants only for real accounts, so listing them would tell the
+/// Station which names are accounts. The Station already knows which joins it
+/// sent.
 pub async fn grants_for_station(db: &PgPool, station_id: Uuid) -> Result<Vec<Grant>, sqlx::Error> {
     let rows: Vec<GrantRow> = sqlx::query_as(concat!(
         grant_select!(),

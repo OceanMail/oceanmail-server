@@ -173,13 +173,14 @@ login (provisional rule, option A of #11).
 
 - Notices are idempotent by `event_id`, and a notice older than the last one applied is `stale`.
   Event times more than 10 minutes ahead of the Server clock are refused (`422`).
-- A notice naming an unknown, disabled or invalid account gets the same answer as a real
-  account with nothing on that Station: `pending_confirmation` for a join, `not_on_station`
-  for a departure. Its event id is kept like any other, so reusing that id for a different
-  notice gets `409` whether or not the name is an account. Event ids are matched to the name
-  as given (in lookup form), not to the account.
-- A Station may have at most 50 unconfirmed joins open; further joins get `429` until holders
-  confirm, the Station reports departures, or claims expire.
+- A notice naming an unknown, disabled or invalid account follows the same rules as one naming
+  a real account: `pending_confirmation` for a join, `departed` or `not_on_station` for a
+  departure, `stale` ordering, expiry and the cap below. Its state is kept as an unmatched claim,
+  keyed by a hash of the name, so the answers do not depend on whether the name is an account.
+- Event ids are kept for every notice and matched to the name as given (in lookup form), not
+  to the account, so reusing an id for a different notice gets `409` for any name.
+- A Station may have at most 50 unconfirmed joins open, unmatched claims included; further
+  joins get `429` until holders confirm, the Station reports departures, or claims expire.
 - An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer
   counts against the Station. A new notice starts a new claim.
 - `GET /v0/station/grants` lists only grants the holder has confirmed (`active`, or `departed`
