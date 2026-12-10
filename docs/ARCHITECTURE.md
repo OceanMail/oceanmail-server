@@ -133,8 +133,15 @@ Station                                   Server (Station listener, TLS 1.3)
 - **The Station CA** (`station-ca init`) is an ECDSA P-256 CA kept as two owner-only files.
   It signs Station client certificates (1 year, `ClientAuth`, random 128-bit serial, subject
   CN = call sign) and the Server's own certificate for this listener (issued in memory at
-  each start for `OCEANMAIL_STATION_TLS_NAMES`). Stations pin its SHA-256 fingerprint.
+  start for `OCEANMAIL_STATION_TLS_NAMES`). Stations pin its SHA-256 fingerprint.
   Production custody of this key is open (oceanmail-server #5).
+- **The Server certificate** lasts 90 days and is reissued in memory 30 days before it
+  expires, without a restart: new handshakes get the new certificate, open connections keep
+  the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
+  expiry; a failed rotation is logged at `error` and retried every minute.
+- **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
+  `warn` with the peer address and reason, at most 10 lines a minute; the next line logged
+  says how many were left out (`suppressed`).
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
   public key is used. At most 1000 requests may be pending. The poll token is stored hashed;

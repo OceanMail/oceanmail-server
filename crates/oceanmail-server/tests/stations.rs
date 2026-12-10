@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use oceanmail_server::stations::StationCa;
 use oceanmail_server::stations::api::{StationState, router};
+use oceanmail_server::stations::ca::{ServerCertLifetime, server_tls};
 use oceanmail_server::stations::store::{self, StationsError};
-use oceanmail_server::stations::tls::{StationPeer, StationTlsListener};
+use oceanmail_server::stations::tls::{LOG_BURST, StationPeer, StationTlsListener};
 use rcgen::{CertificateParams, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde_json::{Value, json};
@@ -29,8 +30,8 @@ fn station_key_and_csr() -> (KeyPair, String) {
 }
 
 async fn start(pool: PgPool, ca: Arc<StationCa>) -> SocketAddr {
-    let tls = ca.server_config(&["127.0.0.1".into()]).unwrap();
-    let listener = StationTlsListener::bind("127.0.0.1:0".parse().unwrap(), tls)
+    let tls = server_tls(ca.clone(), &["127.0.0.1".into()], Default::default()).unwrap();
+    let listener = StationTlsListener::bind("127.0.0.1:0".parse().unwrap(), tls.config)
         .await
         .unwrap();
     let addr = axum::serve::Listener::local_addr(&listener).unwrap().addr;
@@ -320,5 +321,145 @@ async fn registration_input_and_decision_rules(pool: PgPool) {
             "registration.rejected"
         ]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Complete a TLS handshake as a client without a certificate and return the
+/// SHA-256 of the Server certificate presented.
+async fn server_cert_sha256(addr: SocketAddr, ca: &StationCa) -> [u8; 32] {
+    use sha2::Digest;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_der.clone())).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // The handshake verifies the chain and validity period.
+    let tls = connector
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+        .await
+        .unwrap();
+    let leaf = &tls.get_ref().1.peer_certificates().unwrap()[0];
+    sha2::Sha256::digest(leaf.as_ref()).into()
+}
+
+#[tokio::test]
+async fn the_server_certificate_is_reissued_before_it_expires() {
+    let dir = tmp_ca_dir();
+    let ca = Arc::new(StationCa::init(&dir).unwrap());
+    // A 6-second certificate renewed 5 seconds before expiry: the first
+    // rotation is due about a second after start.
+    let lifetime = ServerCertLifetime {
+        valid_for: time::Duration::seconds(6),
+        renew_before: time::Duration::seconds(5),
+    };
+    let tls = server_tls(ca.clone(), &["127.0.0.1".into()], lifetime).unwrap();
+    let certs = tls.certs.clone();
+    let listener = StationTlsListener::bind("127.0.0.1:0".parse().unwrap(), tls.config)
+        .await
+        .unwrap();
+    let addr = axum::serve::Listener::local_addr(&listener).unwrap().addr;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let rotation = tokio::spawn(certs.clone().run(stop_rx));
+
+    let first = server_cert_sha256(addr, &ca).await;
+    assert_eq!(first, certs.current_sha256());
+
+    // Over 8 seconds, longer than one lifetime, every handshake succeeds and
+    // the certificate changes more than once.
+    let mut seen = vec![first];
+    for _ in 0..16 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now = server_cert_sha256(addr, &ca).await;
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+    }
+    assert!(
+        seen.len() >= 3,
+        "expected at least two rotations, saw {}",
+        seen.len() - 1
+    );
+    assert_eq!(seen.last(), Some(&certs.current_sha256()));
+
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rotation)
+        .await
+        .expect("rotation task stops")
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[tokio::test]
+async fn failed_handshakes_are_logged_with_peer_and_reason_and_rate_limited() {
+    let logs = Captured::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    // The test runtime is single-threaded, so the listener's tasks log here.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let dir = tmp_ca_dir();
+    let ca = Arc::new(StationCa::init(&dir).unwrap());
+    let tls = server_tls(ca.clone(), &["127.0.0.1".into()], Default::default()).unwrap();
+    let listener = StationTlsListener::bind("127.0.0.1:0".parse().unwrap(), tls.config)
+        .await
+        .unwrap();
+    let addr = axum::serve::Listener::local_addr(&listener).unwrap().addr;
+
+    // Plain text instead of a TLS ClientHello, more times than the burst.
+    let attempts = LOG_BURST as usize + 5;
+    let mut ports = Vec::new();
+    for _ in 0..attempts {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ports.push(tcp.local_addr().unwrap().port());
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = tcp.read_to_end(&mut buf).await;
+    }
+    // A valid handshake is not logged.
+    server_cert_sha256(addr, &ca).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let text = logs.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("TLS handshake failed"))
+        .collect();
+    assert_eq!(lines.len(), LOG_BURST as usize, "rate-limited:\n{text}");
+    assert!(lines.iter().all(|l| l.contains("WARN")));
+    assert!(
+        lines[0].contains(&format!("peer=127.0.0.1:{}", ports[0])),
+        "{text}"
+    );
+    assert!(lines[0].contains("reason="), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

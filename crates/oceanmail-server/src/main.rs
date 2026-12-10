@@ -165,13 +165,21 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         Some(sc) => {
             // Fail closed: no CA, no Station listener, no start.
             let ca = Arc::new(StationCa::load(&sc.ca_dir)?);
-            let tls = ca.server_config(&sc.tls_names)?;
-            let listener = StationTlsListener::bind(sc.listen, tls).await?;
+            let tls = stations::ca::server_tls(
+                ca.clone(),
+                &sc.tls_names,
+                stations::ca::ServerCertLifetime::default(),
+            )?;
+            let listener = StationTlsListener::bind(sc.listen, tls.config).await?;
             tracing::info!(
                 listen = %sc.listen,
                 ca_sha256 = %ca.fingerprint(),
+                server_cert_sha256 = %stations::ca::hex(&tls.certs.current_sha256()),
+                server_cert_not_after = %tls.certs.not_after(),
                 "Station mutual-TLS listener started"
             );
+            // Reissue the in-memory Server certificate before it expires.
+            tokio::spawn(tls.certs.run(stop_rx.clone()));
             let app = stations::api::router(StationState {
                 db: pool.clone(),
                 ca,
