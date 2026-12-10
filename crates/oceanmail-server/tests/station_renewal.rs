@@ -364,3 +364,82 @@ async fn renewal_needs_a_certificate_and_a_valid_csr(pool: PgPool) {
     assert_eq!(s, 422, "{body}");
     assert!(lab.audit_actions().await.is_empty());
 }
+
+/// Wait until another session is blocked on a row lock.
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session started waiting on a lock");
+}
+
+/// `station revoke` while a renewal is between its lock and its commit must
+/// revoke the certificate that renewal issues too.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn revoke_during_a_renewal_also_revokes_the_new_certificate(pool: PgPool) {
+    let lab = lab(pool).await;
+    let held = lab.registered("kd7abc").await;
+    let serial = lab.serial(&held).await;
+    lab.set_not_after(&serial, 30 * 24 * 60).await;
+
+    // A renewal in progress: the same locks `renew` takes, then the insert
+    // of the new certificate, with the commit held back.
+    let mut renewal = lab.pool.begin().await.unwrap();
+    let (station_id, old_sha): (Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT c.station_id, c.sha256 FROM station_certificates c WHERE c.serial_hex = $1",
+    )
+    .bind(&serial)
+    .fetch_one(&mut *renewal)
+    .await
+    .unwrap();
+    sqlx::query("SELECT id FROM stations WHERE id = $1 FOR UPDATE")
+        .bind(station_id)
+        .execute(&mut *renewal)
+        .await
+        .unwrap();
+    sqlx::query("SELECT sha256 FROM station_certificates WHERE sha256 = $1 FOR UPDATE")
+        .bind(&old_sha)
+        .execute(&mut *renewal)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO station_certificates \
+           (sha256, station_id, registration_id, serial_hex, not_before, not_after, renewed_from) \
+         SELECT sha256(sha256), station_id, registration_id, 'renewed-' || serial_hex, \
+                now(), now() + interval '365 days', sha256 \
+         FROM station_certificates WHERE sha256 = $1",
+    )
+    .bind(&old_sha)
+    .execute(&mut *renewal)
+    .await
+    .unwrap();
+
+    // The operator revokes the Station while the renewal is open.
+    let revoke = {
+        let pool = lab.pool.clone();
+        tokio::spawn(async move { store::revoke(&pool, "kd7abc").await })
+    };
+    wait_for_lock_waiter(&lab.pool).await;
+    renewal.commit().await.unwrap();
+    let n = revoke.await.unwrap().unwrap();
+    assert_eq!(n, 2, "the old and the new certificate");
+
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM station_certificates WHERE station_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(station_id)
+    .fetch_one(&lab.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0, "no certificate of a revoked Station stays live");
+}

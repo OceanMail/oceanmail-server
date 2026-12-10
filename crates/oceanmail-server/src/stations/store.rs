@@ -286,8 +286,12 @@ pub async fn reject(db: &PgPool, id: Uuid) -> Result<(), StationsError> {
 pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> {
     let call_sign = station_name(call_sign)?;
     let mut tx = db.begin().await?;
+    // Lock the Station row before revoking, as `renew::renew` does before
+    // issuing. A renewal in progress then commits first and its new
+    // certificate is revoked here too, or it starts after this and finds the
+    // old certificate revoked.
     let station_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1")
+        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1 FOR UPDATE")
             .bind(&call_sign)
             .fetch_optional(&mut *tx)
             .await?;

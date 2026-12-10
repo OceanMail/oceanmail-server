@@ -75,8 +75,21 @@ pub async fn renew(
     csr_pem: &str,
 ) -> Result<Renewed, RenewError> {
     let mut tx = db.begin().await?;
-    // Lock the Station so renewals of one Station run one at a time, and
-    // re-check the certificate inside the transaction.
+    // Lock the Station row first, in the same order as `store::revoke` and
+    // registration approval (Station, then its certificates), so renewals of
+    // one Station run one at a time and a concurrent revoke either sees the
+    // new certificate or makes this renewal find the old one revoked.
+    let station_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT s.id FROM station_certificates c JOIN stations s ON s.id = c.station_id \
+         WHERE c.sha256 = $1 FOR UPDATE OF s",
+    )
+    .bind(&current[..])
+    .fetch_optional(&mut *tx)
+    .await?;
+    if station_id.is_none() {
+        return Err(RenewError::NotCurrent);
+    }
+    // Then re-check the certificate inside the transaction.
     let row: Option<CurrentRow> = sqlx::query_as(
         "SELECT s.id, s.call_sign, c.registration_id, c.serial_hex, c.not_after \
          FROM station_certificates c JOIN stations s ON s.id = c.station_id \
