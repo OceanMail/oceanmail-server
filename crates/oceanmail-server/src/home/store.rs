@@ -208,20 +208,15 @@ async fn touch(
 }
 
 /// End the grant and cancel the mail still queued for the account at that
-/// Station (ADR-015 section 5).
+/// Station (ADR-015 section 5). The grant is updated first: a delivery
+/// holds `FOR SHARE` on the grant, so this waits for one in flight, and the
+/// cancel that follows sees its queued row.
 async fn depart(
     tx: &mut Transaction<'_, Postgres>,
     account_id: Uuid,
     station_id: Uuid,
     at: OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
-    crate::mail::queue::cancel(
-        tx,
-        station_id,
-        Some(account_id),
-        crate::mail::queue::CancelReason::Departed,
-    )
-    .await?;
     sqlx::query(
         "UPDATE account_station_grants SET status = 'departed', departed_at = $3, \
            last_event_at = GREATEST(last_event_at, $3), updated_at = now() \
@@ -231,6 +226,13 @@ async fn depart(
     .bind(station_id)
     .bind(at)
     .execute(&mut **tx)
+    .await?;
+    crate::mail::queue::cancel(
+        tx,
+        station_id,
+        Some(account_id),
+        crate::mail::queue::CancelReason::Departed,
+    )
     .await
     .map(|_| ())
 }

@@ -158,6 +158,12 @@ async fn departure_cancels_and_a_new_confirmation_fills_the_window(pool: PgPool)
             .filter(|r| !ids.contains(&r.0))
             .all(|r| r.1 == "queued")
     );
+    // The holder's list no longer names A for those messages.
+    let listed = mail::list(&pool, bob, 10).await.unwrap();
+    for m in &listed {
+        let want: &[&str] = if m.id == ids[0] { &[] } else { &["kd7bbb"] };
+        assert_eq!(m.queued_for, want, "{listed:?}");
+    }
     // New mail goes to B only, the delivery set.
     assert_eq!(
         home::delivery_stations(&pool, bob).await.unwrap(),
