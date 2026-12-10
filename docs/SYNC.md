@@ -16,7 +16,8 @@ else is listed under [Open questions](#open-questions).
    database.
 2. **Stations hold synced replicas** of that mailbox (decision 5).
 3. **The Wharf is the sync conduit** between the mailcow mailbox and the Stations
-   (decision 5). Stations never talk to mailcow; the Wharf never speaks OCP (ADR-025).
+   (decision 5). The Wharf never speaks OCP (ADR-025). ADR-027 does not say in so many
+   words that Stations never talk to mailcow; this note reads that from decisions 2 and 5.
 4. **The Wharf reads mailcow over IMAP as a Dovecot master user** (decision 6), with TLS
    whenever the connection leaves the host. mailcow runs unmodified; OceanMail settings go
    only in update-safe override files. The credential is a Server key under Q25 (lab only
@@ -83,8 +84,9 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 **State only, not a second mail copy.** Under decision 5 the Wharf keeps what it needs to
 run the sync, for example:
 
-- per account and folder: the mailcow `UIDVALIDITY` and the highest UID (or `MODSEQ`)
-  seen;
+- per account and folder: the mailcow `UIDVALIDITY` and the highest UID seen, which only
+  finds new mail; and the highest `MODSEQ` seen if flags sync, since detecting flag
+  changes made in mailcow needs CONDSTORE/QRESYNC on Dovecot (open question 4);
 - per Station: the delivery queue (#55) and, if flag sync needs one, a sync cursor;
 - audit rows with size and SHA-256 only, as today.
 
@@ -103,7 +105,7 @@ being the never-deleted copy:
   straight from mailcow;
 - #25 (protect the copy; delete only user-flagged items) moves to the mailcow mailbox,
   as #49 already notes;
-- #45 (encrypt stored mail at rest) then protects a short-lived cache. Whether the
+- #45 (PR; encrypt stored mail at rest) then protects a short-lived cache. Whether the
   copy in mailcow is encrypted, and how, is still open under #22;
 - the client API `GET /v0/me/messages` reads from here today. Where clients read mail
   under ADR-027 is the open **client access** point in ADR-027 (options A and B from
@@ -115,10 +117,15 @@ being the never-deleted copy:
 2. Which mailcow folders are synced to Stations.
 3. Whether new mail reaches the Wharf through the LMTP intake, through IMAP, or both, and
    how the two are kept from disagreeing.
-4. How flag changes travel to Stations: queue rows or a sync cursor.
+4. How flag changes travel to Stations: queue rows or a sync cursor. Either way, finding
+   them in mailcow needs `MODSEQ` (CONDSTORE/QRESYNC), not only the highest UID.
 5. The write path for Station-side changes back to mailcow, and the conflict rule.
 6. Whether Station-sent mail is filed in the user's mailcow Sent folder.
-7. Whether `mailbox_messages` stays as the transient copy (#49) or is removed.
+7. Whether `mailbox_messages` stays as the transient copy (#49) or is removed. Either
+   way, `station_delivery_queue.message_id` references `mailbox_messages (id)` with
+   `ON DELETE CASCADE` (migration 0005). If the table goes, or #55's fill reads mailcow
+   directly, queue rows need a reference to the mailcow message instead (account,
+   folder, `UIDVALIDITY`, UID).
 8. Client access (ADR-027 open point) and per-user IMAP auth near Wharf 1.0.
 
 ## Follow-up code issues
@@ -132,6 +139,7 @@ Existing, covering part of this note:
 | #39 | Internet-bound mail to mailcow by SMTP submission |
 | #43 | in-process IMAP, SMTP and HTTP fakes for tests |
 | #49 | make the Wharf's stored mail copy transient |
+| #45 (PR) | encrypt stored mail at rest (then a short-lived cache) |
 | #55 (PR) | delivery queue follows grant changes |
 | #56 (PR) | delete and tombstone rules (docs) |
 | #25, #22 | protect and encrypt the never-deleted copy, now in mailcow |
@@ -140,8 +148,9 @@ Proposed, to be opened once ADR-027 is accepted and the open questions above are
 answered:
 
 - **Sync state:** tables for per-account, per-folder IMAP sync state (`UIDVALIDITY`,
-  highest UID or `MODSEQ`) and the change-detection loop that fills the delivery queue
-  from mailcow.
+  highest UID, and `MODSEQ` if flags sync) and the change-detection loop that fills the
+  delivery queue from mailcow. This includes re-keying `station_delivery_queue` (see open
+  question 7).
 - **Flag sync to Stations:** carry mailcow flag changes to each Station (after question 4).
 - **Station changes to mailcow:** an IMAP write path for flags, delete flags and moves,
   with the conflict rule (after question 5).
