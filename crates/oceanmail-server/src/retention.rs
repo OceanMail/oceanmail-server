@@ -5,6 +5,9 @@
 //! - bearer sessions that expired or were revoked more than `sessions_after` ago;
 //! - failed-login rows older than `login_failures_after` (never shorter than the
 //!   throttle window, so throttling is unaffected);
+//! - Station registration requests still pending after `registrations_after`
+//!   (never approved or rejected), so unanswered requests cannot hold the
+//!   pending queue full;
 //! - Station telemetry older than `telemetry_after`, and only events the Server has
 //!   already acknowledged (`seq <= acked_through`). Off unless configured, because
 //!   telemetry retention is not decided (oceanmail-project #47).
@@ -30,6 +33,9 @@ pub struct RetentionConfig {
     pub sessions_after: Duration,
     /// `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS`.
     pub login_failures_after: Duration,
+    /// `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS`: drop pending Station
+    /// registration requests this old.
+    pub registrations_after: Duration,
     /// `OCEANMAIL_RETENTION_TELEMETRY_DAYS`; `None` keeps telemetry.
     pub telemetry_after: Option<Duration>,
 }
@@ -40,6 +46,7 @@ impl Default for RetentionConfig {
             interval: std::time::Duration::from_secs(3600),
             sessions_after: Duration::days(30),
             login_failures_after: Duration::days(1),
+            registrations_after: Duration::days(7),
             telemetry_after: None,
         }
     }
@@ -49,12 +56,13 @@ impl Default for RetentionConfig {
 pub struct RetentionReport {
     pub sessions: u64,
     pub login_failures: u64,
+    pub registrations: u64,
     pub telemetry: u64,
 }
 
 impl RetentionReport {
     pub fn total(&self) -> u64 {
-        self.sessions + self.login_failures + self.telemetry
+        self.sessions + self.login_failures + self.registrations + self.telemetry
     }
 }
 
@@ -97,6 +105,24 @@ pub async fn run_once(
         .await?
         .rows_affected();
         report.login_failures += n;
+        if n < BATCH as u64 {
+            break;
+        }
+    }
+
+    let cutoff = now - cfg.registrations_after;
+    loop {
+        let n = sqlx::query(
+            "DELETE FROM station_registrations WHERE id IN ( \
+               SELECT id FROM station_registrations \
+               WHERE status = 'pending' AND created_at < $1 LIMIT $2)",
+        )
+        .bind(cutoff)
+        .bind(BATCH)
+        .execute(db)
+        .await?
+        .rows_affected();
+        report.registrations += n;
         if n < BATCH as u64 {
             break;
         }
@@ -154,6 +180,7 @@ pub async fn run_periodically(
             Ok(r) if r.total() > 0 => tracing::info!(
                 sessions = r.sessions,
                 login_failures = r.login_failures,
+                registrations = r.registrations,
                 telemetry = r.telemetry,
                 "retention cleanup"
             ),

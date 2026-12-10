@@ -8,7 +8,12 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `oceanmail-server station reject-all-pending` rejects every pending Station registration in one audited step.
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+
+### Changed
+
+- Station registration: each source address may file at most 10 requests an hour (IPv6 counted per /64); more get `429`. Retention removes requests still pending after `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` (default 7), and `retention run` reports them as `registrations`.
 
 ### Fixed
 
