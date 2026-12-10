@@ -357,6 +357,29 @@ mod tests {
     }
 
     #[test]
+    fn client_listener_refuses_ipv4_mapped_loopback() {
+        // `Ipv6Addr::is_loopback` is true only for `::1`, so the IPv4-mapped
+        // form of 127.0.0.1 is not loopback to the check and is refused.
+        // Pin that: a later change to the check must not let it through
+        // without a decision.
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        for mapped in ["[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080"] {
+            let err =
+                Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", mapped)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_LISTEN",
+                        ..
+                    }
+                ),
+                "{mapped} should be refused"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_bad_values() {
         let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
         assert!(Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", "nope")])).is_err());
