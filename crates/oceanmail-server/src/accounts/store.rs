@@ -222,7 +222,7 @@ pub async fn login(
     };
 
     // Record this attempt as a failure before counting or verifying, and
-    // count it in. Concurrent attempts each see every attempt recorded
+    // count it in. Concurrent attempts each see at least every attempt recorded
     // before their own, so at most `MAX_FAILURES` can be verified per
     // window however many arrive at once. A successful attempt removes its
     // row below; an interrupted one stays counted (fail closed).
