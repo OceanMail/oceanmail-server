@@ -617,3 +617,94 @@ async fn unconfirmed_join_notices_expire(pool: PgPool) {
         ["kd7abc"]
     );
 }
+
+/// The names in a Station's own grant list, in order.
+async fn listed(st: &Router, cert: [u8; 32]) -> Vec<(String, String)> {
+    let (s, g) = call(
+        st,
+        from_station("GET", "/v0/station/grants", Some(cert), json!(null)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    g.as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["account"].as_str().unwrap().to_owned(),
+                g["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn station_grant_list_shows_only_confirmed_grants(pool: PgPool) {
+    let f = fixture();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::create(&pool, "dave", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::disable(&pool, "dave").await.unwrap();
+    let (kd7, cert) = station(&pool, &f.ca, "kd7abc").await;
+    let st = station_router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+
+    // Joins for a real, an unknown, a disabled and an invalid name: none is
+    // listed while unconfirmed, so the list is the same whichever names exist.
+    for name in ["bob", "nobody", "dave", "Not A Name!"] {
+        let r = store::station_event(&pool, kd7, Uuid::new_v4(), name, EventKind::Joined, now())
+            .await
+            .unwrap();
+        assert_eq!(r, EventResult::PendingConfirmation, "{name}");
+    }
+    assert_eq!(listed(&st, cert).await, []);
+
+    // A departure for an unconfirmed join is not listed either.
+    store::station_event(
+        &pool,
+        kd7,
+        Uuid::new_v4(),
+        "bob",
+        EventKind::Departed,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed(&st, cert).await, []);
+
+    // Once the holder confirms, the grant is listed, and it stays listed
+    // after a departure.
+    store::station_event(&pool, kd7, Uuid::new_v4(), "bob", EventKind::Joined, now())
+        .await
+        .unwrap();
+    store::confirm(&pool, bob.id, "kd7abc").await.unwrap();
+    assert_eq!(listed(&st, cert).await, [("bob".into(), "active".into())]);
+    store::station_event(
+        &pool,
+        kd7,
+        Uuid::new_v4(),
+        "bob",
+        EventKind::Departed,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed(&st, cert).await, [("bob".into(), "departed".into())]);
+
+    // A new join needs confirming again and is not listed until it is.
+    store::station_event(&pool, kd7, Uuid::new_v4(), "bob", EventKind::Joined, now())
+        .await
+        .unwrap();
+    assert_eq!(listed(&st, cert).await, []);
+
+    // The holder still sees the unconfirmed join, so they can confirm it.
+    let token = session(&pool, "bob").await;
+    let cl = client_router(AppState { db: pool.clone() });
+    let (_, mine) = call(&cl, client("GET", "/v0/me/stations", &token)).await;
+    assert_eq!(mine[0]["status"], "pending");
+}

@@ -180,13 +180,15 @@ login (provisional rule, option A of #11).
   confirm, the Station reports departures, or claims expire.
 - An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer
   counts against the Station. A new notice starts a new claim.
+- `GET /v0/station/grants` lists only grants the holder has confirmed (`active`, or `departed`
+  after confirmation). Unconfirmed joins are listed to the holder, not to the Station.
 - `claimed_at` is the time the Server received the join, shown to the holder with the
   Station's call sign in `GET /v0/me/stations`.
 
 | Path | Auth | Purpose |
 |---|---|---|
 | `POST /v0/station/grant-events` | Station certificate | join or departure notice |
-| `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
+| `GET /v0/station/grants` | Station certificate | grants confirmed by their holders on this Station |
 | `GET /v0/me/stations` | account session | the holder's grants |
 | `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
 | `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |

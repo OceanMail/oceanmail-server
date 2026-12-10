@@ -2,7 +2,7 @@
 //!
 //! Station listener (Station certificate required):
 //! - `POST /v0/station/grant-events` — a join or departure notice
-//! - `GET  /v0/station/grants` — this Station's grants, for reconciliation
+//! - `GET  /v0/station/grants` — this Station's confirmed grants, for reconciliation
 //!
 //! Client API (account session required):
 //! - `GET  /v0/me/stations`

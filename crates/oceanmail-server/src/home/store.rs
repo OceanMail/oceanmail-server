@@ -436,10 +436,15 @@ pub async fn grants_for_account(db: &PgPool, account_id: Uuid) -> Result<Vec<Gra
     Ok(rows.into_iter().map(grant).collect())
 }
 
+/// A Station's grants, for reconciliation. Only grants the holder has
+/// confirmed are listed (active, or departed after confirmation): an
+/// unconfirmed join is stored only for a real account, so listing it would
+/// tell the Station which names exist. The Station already knows which joins
+/// it sent.
 pub async fn grants_for_station(db: &PgPool, station_id: Uuid) -> Result<Vec<Grant>, sqlx::Error> {
     let rows: Vec<GrantRow> = sqlx::query_as(concat!(
         grant_select!(),
-        " AND g.station_id = $1 ORDER BY a.name"
+        " AND g.station_id = $1 AND g.confirmed_at IS NOT NULL ORDER BY a.name"
     ))
     .bind(station_id)
     .bind(pending_cutoff())
