@@ -151,6 +151,17 @@ Station                                   Server (Station listener, TLS 1.3)
   (checked in the TLS handshake) and is registered, unrevoked, unexpired and belongs to an
   enabled Station (checked in the database). Revocation therefore takes effect on the next
   request; no CRL is published yet.
+- **Renewal** needs no operator. A Station with a current certificate (registered,
+  unrevoked, unexpired, Station enabled) sends a new CSR to `POST /v0/station/certificate/renew`
+  within 90 days of that certificate's expiry and gets a new 365-day certificate for the same
+  Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
+  working until the Station first connects with the new one, when it is revoked, or until it
+  expires, so a lost response does not lock the Station out. Renewing again from the old
+  certificate revokes an earlier renewal that was never used; at most 5 renewals per
+  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  Station registers again. Both steps are audited (`certificate.renewed`,
+  `certificate.renewal_completed`). During the overlap `station status` counts two live
+  certificates.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
   `station revoke CALL_SIGN`. All decisions are audited.
 
@@ -160,9 +171,10 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/stations/registrations` | none | request registration |
 | `GET /v0/stations/registrations/{id}` | poll token | status and certificate |
 | `GET /v0/station/whoami` | Station certificate | the Station's identity |
+| `POST /v0/station/certificate/renew` | Station certificate | renew that certificate (new CSR) |
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
 
-Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
+Not implemented: Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
 
 ## Inbound Internet mail (lab only)
