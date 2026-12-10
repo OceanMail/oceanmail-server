@@ -382,19 +382,13 @@ async fn event_ordering_idempotency_and_input_rules(pool: PgPool) {
         Err(HomeError::EventIdReused)
     ));
 
-    // Unknown or disabled accounts, clocks far ahead.
+    // A reused event id is refused even when the new account name is unknown.
     assert!(matches!(
-        store::station_event(
-            &pool,
-            w1,
-            Uuid::new_v4(),
-            "nobody",
-            EventKind::Joined,
-            now()
-        )
-        .await,
-        Err(HomeError::NoAccount)
+        store::station_event(&pool, w1, id, "nobody", EventKind::Joined, now()).await,
+        Err(HomeError::EventIdReused)
     ));
+
+    // Clocks far ahead.
     assert!(matches!(
         store::station_event(
             &pool,
@@ -407,13 +401,219 @@ async fn event_ordering_idempotency_and_input_rules(pool: PgPool) {
         .await,
         Err(HomeError::FutureEvent)
     ));
-    accounts::disable(&pool, "bob").await.unwrap();
-    assert!(matches!(
-        store::station_event(&pool, w1, Uuid::new_v4(), "bob", EventKind::Joined, now()).await,
-        Err(HomeError::NoAccount)
-    ));
     assert!(matches!(
         store::confirm(&pool, bob.id, "nope!").await,
         Err(HomeError::NoStation)
     ));
+}
+
+/// Add plain accounts straight to the table (no password; these tests only
+/// need names a Station can name).
+async fn bare_accounts(pool: &PgPool, prefix: &str, n: i64) {
+    sqlx::query(
+        "INSERT INTO accounts (id, name, kind) \
+         SELECT gen_random_uuid(), $1 || i, 'person' FROM generate_series(1, $2) AS i",
+    )
+    .bind(prefix)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn pending_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM account_station_grants WHERE status = 'pending'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn join_notices_answer_alike_for_unknown_disabled_and_real_accounts(pool: PgPool) {
+    let f = fixture();
+    accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::create(&pool, "dave", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    accounts::disable(&pool, "dave").await.unwrap();
+    let (_, cert) = station(&pool, &f.ca, "kd7abc").await;
+    let st = station_router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let send = |account: &str, kind: &str| {
+        from_station(
+            "POST",
+            "/v0/station/grant-events",
+            Some(cert),
+            json!({"event_id": Uuid::new_v4(), "account": account, "kind": kind,
+                   "occurred_at": OffsetDateTime::now_utc()
+                       .format(&time::format_description::well_known::Rfc3339)
+                       .unwrap()}),
+        )
+    };
+
+    // A real account, an unknown name, a disabled account and a name that is
+    // not even valid all get the same status and result.
+    for name in ["bob", "nobody", "dave", "Not A Name!"] {
+        let (s, v) = call(&st, send(name, "departed")).await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("not_on_station")),
+            "departed for {name}"
+        );
+        let (s, v) = call(&st, send(name, "joined")).await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("pending_confirmation")),
+            "joined for {name}"
+        );
+    }
+    // Only the real, enabled account got a pending grant.
+    assert_eq!(pending_rows(&pool).await, 1);
+    let unknown: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'station_event.unknown_account'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unknown, 6);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn unconfirmed_join_notices_per_station_are_capped(pool: PgPool) {
+    let f = fixture();
+    let max = store::MAX_PENDING_GRANTS_PER_STATION;
+    bare_accounts(&pool, "crew", max + 1).await;
+    let (kd7, cert) = station(&pool, &f.ca, "kd7abc").await;
+    let (w1, _) = station(&pool, &f.ca, "w1aw").await;
+
+    for i in 1..=max {
+        let r = store::station_event(
+            &pool,
+            kd7,
+            Uuid::new_v4(),
+            &format!("crew{i}"),
+            EventKind::Joined,
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, EventResult::PendingConfirmation);
+    }
+    // One more is refused, for a real account and an unknown name alike.
+    let over = format!("crew{}", max + 1);
+    for name in [over.as_str(), "nobody"] {
+        assert!(
+            matches!(
+                store::station_event(&pool, kd7, Uuid::new_v4(), name, EventKind::Joined, now())
+                    .await,
+                Err(HomeError::TooManyPending)
+            ),
+            "{name}"
+        );
+    }
+    let st = station_router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let ev = json!({"event_id": Uuid::new_v4(), "account": over, "kind": "joined",
+                    "occurred_at": "2026-12-07T05:00:00Z"});
+    let (s, _) = call(
+        &st,
+        from_station("POST", "/v0/station/grant-events", Some(cert), ev),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(pending_rows(&pool).await, max);
+
+    // The cap is per Station.
+    let r = store::station_event(&pool, w1, Uuid::new_v4(), &over, EventKind::Joined, now())
+        .await
+        .unwrap();
+    assert_eq!(r, EventResult::PendingConfirmation);
+
+    // A departure frees a place.
+    store::station_event(
+        &pool,
+        kd7,
+        Uuid::new_v4(),
+        "crew1",
+        EventKind::Departed,
+        now(),
+    )
+    .await
+    .unwrap();
+    let r = store::station_event(&pool, kd7, Uuid::new_v4(), &over, EventKind::Joined, now())
+        .await
+        .unwrap();
+    assert_eq!(r, EventResult::PendingConfirmation);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn unconfirmed_join_notices_expire(pool: PgPool) {
+    let f = fixture();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let (kd7, _) = station(&pool, &f.ca, "kd7abc").await;
+    let cl = client_router(AppState { db: pool.clone() });
+    let token = session(&pool, "bob").await;
+
+    // The claim time shown to the holder is when the Server received the
+    // notice, not the Station's clock.
+    let before = now();
+    store::station_event(
+        &pool,
+        kd7,
+        Uuid::new_v4(),
+        "bob",
+        EventKind::Joined,
+        now() - time::Duration::days(30),
+    )
+    .await
+    .unwrap();
+    let (_, mine) = call(&cl, client("GET", "/v0/me/stations", &token)).await;
+    assert_eq!(mine[0]["status"], "pending");
+    assert_eq!(mine[0]["call_sign"], "kd7abc");
+    let claimed = OffsetDateTime::parse(
+        mine[0]["claimed_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(claimed >= before - time::Duration::seconds(1));
+
+    // Once the claim is older than the limit it is gone: not listed, not
+    // confirmable, not counted against the Station.
+    sqlx::query("UPDATE account_station_grants SET claimed_at = $1")
+        .bind(now() - store::PENDING_GRANT_TTL - time::Duration::minutes(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, mine) = call(&cl, client("GET", "/v0/me/stations", &token)).await;
+    assert_eq!(mine, json!([]));
+    let (s, _) = call(
+        &cl,
+        client("POST", "/v0/me/stations/kd7abc/confirm", &token),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(
+        store::delivery_stations(&pool, bob.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A fresh notice from the Station starts a new claim the holder can confirm.
+    store::station_event(&pool, kd7, Uuid::new_v4(), "bob", EventKind::Joined, now())
+        .await
+        .unwrap();
+    store::confirm(&pool, bob.id, "kd7abc").await.unwrap();
+    assert_eq!(
+        store::delivery_stations(&pool, bob.id).await.unwrap(),
+        ["kd7abc"]
+    );
 }

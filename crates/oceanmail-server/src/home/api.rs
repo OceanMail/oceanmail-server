@@ -30,7 +30,8 @@ struct ErrorBody {
 
 fn error_response(e: HomeError) -> Response {
     let status = match e {
-        HomeError::NoAccount | HomeError::NoStation | HomeError::NoGrant => StatusCode::NOT_FOUND,
+        HomeError::NoStation | HomeError::NoGrant => StatusCode::NOT_FOUND,
+        HomeError::TooManyPending => StatusCode::TOO_MANY_REQUESTS,
         HomeError::FutureEvent => StatusCode::UNPROCESSABLE_ENTITY,
         HomeError::EventIdReused => StatusCode::CONFLICT,
         HomeError::Db(ref err) => {

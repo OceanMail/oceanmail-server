@@ -165,6 +165,34 @@ Station                                   Server (Station listener, TLS 1.3)
 Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
 
+## Account-home grant set (provisional)
+
+Which Stations receive an account's inbound mail (ADR-015). A Station reports that an account
+joined or departed; a join stays `pending` until the account holder confirms it with their own
+login (provisional rule, option A of #11).
+
+- Notices are idempotent by `event_id`, and a notice older than the last one applied is `stale`.
+  Event times more than 10 minutes ahead of the Server clock are refused (`422`).
+- A notice naming an unknown, disabled or invalid account gets the same answer as a real
+  account with nothing on that Station: `pending_confirmation` for a join, `not_on_station`
+  for a departure. Nothing is stored for it except an audit row.
+- A Station may have at most 50 unconfirmed joins open; further joins get `429` until holders
+  confirm, the Station reports departures, or claims expire.
+- An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer
+  counts against the Station. A new notice starts a new claim.
+- `claimed_at` is the time the Server received the join, shown to the holder with the
+  Station's call sign in `GET /v0/me/stations`.
+
+| Path | Auth | Purpose |
+|---|---|---|
+| `POST /v0/station/grant-events` | Station certificate | join or departure notice |
+| `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
+| `GET /v0/me/stations` | account session | the holder's grants |
+| `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
+| `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |
+
+Not implemented: holder-signed joins (ADR-023 point 7).
+
 ## Inbound Internet mail (lab only)
 
 ```text

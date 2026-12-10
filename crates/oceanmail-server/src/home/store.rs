@@ -13,6 +13,20 @@ use crate::stations::store::station_name;
 /// refused (boats' clocks drift; GPS usually keeps them close).
 pub const MAX_CLOCK_SKEW: time::Duration = time::Duration::minutes(10);
 
+/// Most unconfirmed join notices one Station may have open at a time. Further
+/// joins are refused until the holders confirm, the Station reports
+/// departures, or the claims expire.
+pub const MAX_PENDING_GRANTS_PER_STATION: i64 = 50;
+
+/// How long an unconfirmed join stays open. After this it is not listed, not
+/// confirmable and not counted against the Station; a new notice starts a new
+/// claim.
+pub const PENDING_GRANT_TTL: time::Duration = time::Duration::days(7);
+
+fn pending_cutoff() -> OffsetDateTime {
+    OffsetDateTime::now_utc() - PENDING_GRANT_TTL
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventKind {
@@ -31,12 +45,12 @@ impl EventKind {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HomeError {
-    #[error("no such account")]
-    NoAccount,
     #[error("no such station")]
     NoStation,
     #[error("no grant for this account on that station")]
     NoGrant,
+    #[error("too many unconfirmed join notices from this station")]
+    TooManyPending,
     #[error("event time is too far in the future")]
     FutureEvent,
     #[error("event id was already used for a different event")]
@@ -83,20 +97,52 @@ impl EventResult {
     }
 }
 
-async fn account_id(tx: &mut Transaction<'_, Postgres>, name: &str) -> Result<Uuid, HomeError> {
+/// The enabled account with this name, if any.
+async fn account_id(
+    tx: &mut Transaction<'_, Postgres>,
+    name: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
     let Ok(name) = AccountName::for_lookup(name) else {
-        return Err(HomeError::NoAccount);
+        return Ok(None);
     };
     sqlx::query_scalar("SELECT id FROM accounts WHERE name = $1 AND disabled_at IS NULL")
         .bind(name.as_str())
         .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(HomeError::NoAccount)
+        .await
+}
+
+/// Refuse a new pending grant when the Station already has the maximum
+/// number of unexpired ones for other accounts.
+async fn check_pending_cap(
+    tx: &mut Transaction<'_, Postgres>,
+    station_id: Uuid,
+    account_id: Option<Uuid>,
+) -> Result<(), HomeError> {
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_station_grants \
+         WHERE station_id = $1 AND status = 'pending' AND claimed_at > $2 \
+           AND account_id IS DISTINCT FROM $3",
+    )
+    .bind(station_id)
+    .bind(pending_cutoff())
+    .bind(account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if open >= MAX_PENDING_GRANTS_PER_STATION {
+        return Err(HomeError::TooManyPending);
+    }
+    Ok(())
 }
 
 /// Apply a join/departure notice from an authenticated Station. Idempotent
 /// by `event_id`; out-of-order events older than the last applied one are
 /// ignored.
+///
+/// A notice naming an unknown, disabled or invalid account gets the answer a
+/// real account with nothing on this Station would get (`pending_confirmation`
+/// for a join, `not_on_station` for a departure), so a Station cannot use
+/// this route to learn which accounts exist. Nothing is stored for it beyond
+/// an audit row.
 pub async fn station_event(
     db: &PgPool,
     station_id: Uuid,
@@ -109,6 +155,11 @@ pub async fn station_event(
         return Err(HomeError::FutureEvent);
     }
     let mut tx = db.begin().await?;
+    // Serialize notices per Station so the pending cap holds under concurrency.
+    sqlx::query("SELECT 1 FROM stations WHERE id = $1 FOR UPDATE")
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
     let account_id = account_id(&mut tx, account).await?;
 
     // Replay of an event already applied: same answer, no change.
@@ -120,11 +171,31 @@ pub async fn station_event(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((s, a, k, result)) = prior {
-        if s != station_id || a != account_id || k != kind.as_str() {
+        if s != station_id || Some(a) != account_id || k != kind.as_str() {
             return Err(HomeError::EventIdReused);
         }
         return EventResult::parse(&result).ok_or(HomeError::EventIdReused);
     }
+
+    let Some(account_id) = account_id else {
+        let result = match kind {
+            EventKind::Joined => {
+                check_pending_cap(&mut tx, station_id, None).await?;
+                EventResult::PendingConfirmation
+            }
+            EventKind::Departed => EventResult::NotOnStation,
+        };
+        audit::record(
+            &mut *tx,
+            "home",
+            "station_event.unknown_account",
+            None,
+            serde_json::json!({ "station_id": station_id, "kind": kind.as_str() }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(result);
+    };
 
     let current: Option<(String, OffsetDateTime)> = sqlx::query_as(
         "SELECT status, last_event_at FROM account_station_grants \
@@ -142,12 +213,16 @@ pub async fn station_event(
             EventResult::AlreadyActive
         }
         (EventKind::Joined, _) => {
+            check_pending_cap(&mut tx, station_id, Some(account_id)).await?;
+            // `claimed_at` is the Server's receive time: it is what the holder
+            // is shown and what expiry counts from, so the Station's clock
+            // cannot extend a claim.
             sqlx::query(
                 "INSERT INTO account_station_grants \
                    (account_id, station_id, status, claimed_at, last_event_at) \
-                 VALUES ($1, $2, 'pending', $3, $3) \
+                 VALUES ($1, $2, 'pending', now(), $3) \
                  ON CONFLICT (account_id, station_id) DO UPDATE SET \
-                   status = 'pending', claimed_at = $3, confirmed_at = NULL, \
+                   status = 'pending', claimed_at = now(), confirmed_at = NULL, \
                    departed_at = NULL, last_event_at = $3, updated_at = now()",
             )
             .bind(account_id)
@@ -240,17 +315,20 @@ async fn station_id(
         .ok_or(HomeError::NoStation)
 }
 
-/// The account holder confirms a pending join (option A of #11).
+/// The account holder confirms a pending join (option A of #11). A pending
+/// join older than [`PENDING_GRANT_TTL`] cannot be confirmed.
 pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
     let station_id = station_id(&mut tx, call_sign).await?;
     let n = sqlx::query(
         "UPDATE account_station_grants SET status = 'active', confirmed_at = now(), \
            updated_at = now() \
-         WHERE account_id = $1 AND station_id = $2 AND status IN ('pending', 'active')",
+         WHERE account_id = $1 AND station_id = $2 \
+           AND (status = 'active' OR (status = 'pending' AND claimed_at > $3))",
     )
     .bind(account_id)
     .bind(station_id)
+    .bind(pending_cutoff())
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -335,20 +413,24 @@ fn grant((account, call_sign, status, claimed_at, confirmed_at, departed_at): Gr
     }
 }
 
+/// Grants as listed to holders and Stations. Expired pending joins
+/// (`$2` is the cutoff) are left out.
 macro_rules! grant_select {
     () => {
         "SELECT a.name, s.call_sign, g.status, g.claimed_at, g.confirmed_at, \
      g.departed_at FROM account_station_grants g \
-     JOIN accounts a ON a.id = g.account_id JOIN stations s ON s.id = g.station_id"
+     JOIN accounts a ON a.id = g.account_id JOIN stations s ON s.id = g.station_id \
+     WHERE NOT (g.status = 'pending' AND g.claimed_at <= $2)"
     };
 }
 
 pub async fn grants_for_account(db: &PgPool, account_id: Uuid) -> Result<Vec<Grant>, sqlx::Error> {
     let rows: Vec<GrantRow> = sqlx::query_as(concat!(
         grant_select!(),
-        " WHERE g.account_id = $1 ORDER BY s.call_sign"
+        " AND g.account_id = $1 ORDER BY s.call_sign"
     ))
     .bind(account_id)
+    .bind(pending_cutoff())
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(grant).collect())
@@ -357,9 +439,10 @@ pub async fn grants_for_account(db: &PgPool, account_id: Uuid) -> Result<Vec<Gra
 pub async fn grants_for_station(db: &PgPool, station_id: Uuid) -> Result<Vec<Grant>, sqlx::Error> {
     let rows: Vec<GrantRow> = sqlx::query_as(concat!(
         grant_select!(),
-        " WHERE g.station_id = $1 ORDER BY a.name"
+        " AND g.station_id = $1 ORDER BY a.name"
     ))
     .bind(station_id)
+    .bind(pending_cutoff())
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(grant).collect())
