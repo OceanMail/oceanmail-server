@@ -86,10 +86,26 @@ impl LogLimiter {
 /// comes at most this long after its window is over.
 const FLUSH_EVERY: Duration = Duration::from_secs(15);
 
+/// The failure log's limits; the listener uses the constants above, tests
+/// use shorter ones.
+#[derive(Clone, Copy)]
+struct LogLimits {
+    window: Duration,
+    burst: u32,
+    flush_every: Duration,
+}
+
+const LOG_LIMITS: LogLimits = LogLimits {
+    window: LOG_WINDOW,
+    burst: LOG_BURST,
+    flush_every: FLUSH_EVERY,
+};
+
 /// The listener's failure log: one limiter for accept errors and one for
 /// handshake failures.
 #[derive(Clone)]
 struct FailureLog {
+    window_secs: u64,
     accept: Arc<Mutex<LogLimiter>>,
     handshake: Arc<Mutex<LogLimiter>>,
 }
@@ -99,9 +115,16 @@ fn lock(m: &Mutex<LogLimiter>) -> std::sync::MutexGuard<'_, LogLimiter> {
 }
 
 impl FailureLog {
-    fn new(now: Instant) -> Self {
-        let limiter = || Arc::new(Mutex::new(LogLimiter::new(LOG_WINDOW, LOG_BURST, now)));
+    fn new(limits: LogLimits, now: Instant) -> Self {
+        let limiter = || {
+            Arc::new(Mutex::new(LogLimiter::new(
+                limits.window,
+                limits.burst,
+                now,
+            )))
+        };
         Self {
+            window_secs: limits.window.as_secs(),
             accept: limiter(),
             handshake: limiter(),
         }
@@ -124,12 +147,14 @@ impl FailureLog {
         if let Some(suppressed) = lock(&self.accept).flush(now) {
             tracing::warn!(
                 suppressed,
+                window_secs = self.window_secs,
                 "Station listener: accept failures left out of the log"
             );
         }
         if let Some(suppressed) = lock(&self.handshake).flush(now) {
             tracing::warn!(
                 suppressed,
+                window_secs = self.window_secs,
                 "Station listener: TLS handshake failures left out of the log"
             );
         }
@@ -151,14 +176,22 @@ pub struct StationTlsListener {
 
 impl StationTlsListener {
     pub async fn bind(address: SocketAddr, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+        Self::bind_with(address, config, LOG_LIMITS).await
+    }
+
+    async fn bind_with(
+        address: SocketAddr,
+        config: Arc<rustls::ServerConfig>,
+        limits: LogLimits,
+    ) -> io::Result<Self> {
         let tcp = TcpListener::bind(address).await?;
         let local = tcp.local_addr()?;
         let acceptor = TlsAcceptor::from(config);
         let (tx, rx) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let permits = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
-        let failures = FailureLog::new(Instant::now());
+        let failures = FailureLog::new(limits, Instant::now());
         tokio::spawn(async move {
-            let mut flush = tokio::time::interval(FLUSH_EVERY);
+            let mut flush = tokio::time::interval(limits.flush_every);
             flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let permit = tokio::select! {
@@ -172,7 +205,9 @@ impl StationTlsListener {
                     }
                 };
                 // Both futures are cancel-safe: a tick drops the pending
-                // accept (and the permit) and starts over.
+                // accept (and the permit) and starts over. A connection
+                // already in the kernel backlog is not lost; the next
+                // accept() takes it.
                 let accepted = tokio::select! {
                     r = tcp.accept() => r,
                     _ = flush.tick() => {
@@ -328,7 +363,7 @@ mod tests {
         let t0 = Instant::now();
         let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let text = captured(|| {
-            let log = FailureLog::new(t0);
+            let log = FailureLog::new(LOG_LIMITS, t0);
             for _ in 0..LOG_BURST * 3 {
                 log.handshake_failed(peer, "not TLS", t0);
             }
@@ -350,5 +385,59 @@ mod tests {
             "{text}"
         );
         assert_eq!(count("accept failures left out"), 0, "{text}");
+        assert!(summary[0].contains("window_secs=60"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_listener_summarises_a_burst_after_it_goes_quiet() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_global_default(subscriber);
+        let dir = std::env::temp_dir().join(format!("om-tls-log-{}", uuid::Uuid::new_v4()));
+        let ca = Arc::new(crate::stations::StationCa::init(&dir).unwrap());
+        let tls =
+            crate::stations::ca::server_tls(ca, &["127.0.0.1".into()], Default::default()).unwrap();
+        let limits = LogLimits {
+            window: Duration::from_secs(2),
+            burst: 2,
+            flush_every: Duration::from_millis(100),
+        };
+        let listener =
+            StationTlsListener::bind_with("127.0.0.1:0".parse().unwrap(), tls.config, limits)
+                .await
+                .unwrap();
+        // Five plain-text connections in one window, then silence.
+        for _ in 0..5 {
+            let mut tcp = TcpStream::connect(listener.local).await.unwrap();
+            tcp.write_all(b"not tls\r\n").await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tcp.read_to_end(&mut buf).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let text = loop {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            if text.contains("handshake failures left out") || Instant::now() > deadline {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let failed = text
+            .lines()
+            .filter(|l| l.contains("TLS handshake failed"))
+            .count();
+        let summary: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("handshake failures left out"))
+            .collect();
+        assert_eq!(failed, 2, "{text}");
+        assert_eq!(summary.len(), 1, "{text}");
+        assert!(summary[0].contains("suppressed=3"), "{text}");
     }
 }
