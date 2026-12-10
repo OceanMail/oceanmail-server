@@ -125,6 +125,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         let _ = rx.wait_for(|v| *v).await;
     };
 
+    let mut station_certs = None;
     let station_task = match &config.station {
         None => None,
         Some(sc) => {
@@ -144,6 +145,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
                 "Station mutual-TLS listener started"
             );
             // Reissue the in-memory Server certificate before it expires.
+            station_certs = Some(tls.certs.clone());
             tokio::spawn(tls.certs.run(stop_rx.clone()));
             let app = stations::api::router(StationState {
                 db: pool.clone(),
@@ -186,7 +188,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         stop_rx.clone(),
     ));
 
-    let app = http::router(http::AppState { db: pool });
+    let app = http::router(http::AppState { db: pool }).merge(http::status_router(station_certs));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
     let mut main_task = tokio::spawn(async move {

@@ -463,3 +463,51 @@ async fn failed_handshakes_are_logged_with_peer_and_reason_and_rate_limited() {
     assert!(lines[0].contains("reason="), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn statusz(app: axum::Router) -> Value {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let resp = app
+        .oneshot(
+            axum::http::Request::get("/statusz")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn statusz_reports_the_listener_certificate() {
+    use oceanmail_server::http::status_router;
+
+    let off = statusz(status_router(None)).await;
+    assert_eq!(off, json!({ "station_listener": null }));
+
+    let dir = tmp_ca_dir();
+    let ca = Arc::new(StationCa::init(&dir).unwrap());
+    let tls = server_tls(ca, &["127.0.0.1".into()], Default::default()).unwrap();
+    let body = statusz(status_router(Some(tls.certs.clone()))).await;
+    let s = &body["station_listener"];
+    assert_eq!(s["state"], "ok");
+    assert_eq!(
+        s["server_cert_sha256"],
+        oceanmail_server::stations::ca::hex(&tls.certs.current_sha256())
+    );
+    let not_after = time::OffsetDateTime::parse(
+        s["not_after"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(not_after, tls.certs.not_after());
+    assert!(s["renew_at"].is_string());
+    assert_eq!(s["consecutive_rotation_failures"], 0);
+    assert_eq!(s["last_rotation_attempt_at"], Value::Null);
+
+    tls.certs.rotate().unwrap();
+    let s = statusz(status_router(Some(tls.certs.clone()))).await["station_listener"].clone();
+    assert!(s["last_rotation_success_at"].is_string(), "{s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

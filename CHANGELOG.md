@@ -9,6 +9,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Added
 
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+- `GET /statusz` (client listener): the Station listener's Server certificate expiry, its last rotation attempt and success, and failures in a row, with a `state` of `ok`, `rotation_failing` or `expired`, so monitoring can alert before Stations refuse the Server.
 
 ### Fixed
 
