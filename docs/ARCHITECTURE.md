@@ -165,6 +165,14 @@ Station                                   Server (Station listener, TLS 1.3)
 Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
 
+## Sync between mailcow and Stations (design note)
+
+Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
+mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync conduit,
+reading mailcow over IMAP as a Dovecot master user. [SYNC.md](SYNC.md) describes that
+design, what is still open and the follow-up code issues. Nothing in it is implemented;
+the section below describes today's lab mailbox.
+
 ## Inbound Internet mail (lab only)
 
 ```text
