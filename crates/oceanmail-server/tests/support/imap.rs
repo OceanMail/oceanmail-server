@@ -102,6 +102,16 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
             .map(|c| c.to_ascii_uppercase())
             .unwrap_or_default();
         let args = rest.get(1..).unwrap_or(&[]);
+        // Literals are not supported: refuse at once rather than leave the
+        // client waiting for a `+` continuation that never comes.
+        if rest.last().is_some_and(|t| is_literal(t)) {
+            let mut out = Vec::new();
+            bad(&mut out, tag, "literals are not supported by this fake");
+            if w.write_all(&out).await.is_err() {
+                return;
+            }
+            continue;
+        }
         let mut out = Vec::new();
         let mut done = false;
         match (cmd.as_str(), user.is_some()) {
@@ -160,7 +170,8 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                     let n = st.inboxes.get(user.as_deref().unwrap()).map_or(0, Vec::len);
                     out.extend_from_slice(
                         format!(
-                            "* {n} EXISTS\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT {}] next\r\n",
+                            "* {n} EXISTS\r\n* FLAGS (\\Seen)\r\n* OK [PERMANENTFLAGS ()] read-only\r\n\
+                             * OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT {}] next\r\n",
                             n + 1
                         )
                         .as_bytes(),
@@ -303,6 +314,15 @@ fn tokens(line: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// `{n}` or `{n+}`: a literal announcement.
+fn is_literal(token: &str) -> bool {
+    token
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .map(|t| t.strip_suffix('+').unwrap_or(t))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Members of an IMAP sequence set (`1`, `2:4`, `3:*`, comma lists) among

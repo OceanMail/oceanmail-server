@@ -20,7 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// Stops the fake when dropped: aborts its accept loop, whose `JoinSet` of
-/// connection tasks is dropped (and so aborted) with it.
+/// connection tasks is dropped (and so aborted) with it. The HTTP fake is
+/// the exception for open connections; see `http.rs`.
 pub struct Running(JoinHandle<()>);
 
 impl Drop for Running {

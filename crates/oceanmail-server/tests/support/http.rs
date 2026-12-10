@@ -1,6 +1,10 @@
 //! HTTP stub for the mailcow provisioning API: canned answers by method and
 //! path, and a record of every request (with its `X-API-Key` header, which
 //! mailcow's API uses for authentication). Unknown routes answer 404.
+//!
+//! Dropping the fake stops it accepting connections. A keep-alive
+//! connection that is already open lives on until the test's runtime ends,
+//! because `axum::serve` owns those tasks; send `Connection: close`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

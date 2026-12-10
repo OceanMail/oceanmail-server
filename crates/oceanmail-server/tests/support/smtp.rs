@@ -77,6 +77,8 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
         let upper = cmd.to_ascii_uppercase();
         let reply: &[u8] = if upper.starts_with("EHLO ") {
             b"250-fake.smtp\r\n250-AUTH PLAIN\r\n250-8BITMIME\r\n250 ENHANCEDSTATUSCODES\r\n"
+        } else if upper.starts_with("AUTH ") && auth.is_some() {
+            b"503 5.5.1 already authenticated\r\n"
         } else if upper.starts_with("AUTH PLAIN") {
             let initial = match cmd.get(10..).map(str::trim).filter(|s| !s.is_empty()) {
                 Some(ir) => ir.to_string(),
@@ -100,7 +102,7 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                 }
             });
             match creds {
-                Some((u, p)) if auth.is_none() && u == st.user && p == st.password.as_bytes() => {
+                Some((u, p)) if u == st.user && p == st.password.as_bytes() => {
                     auth = Some(u);
                     b"235 2.7.0 authenticated\r\n"
                 }

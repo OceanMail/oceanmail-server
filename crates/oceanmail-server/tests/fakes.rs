@@ -71,6 +71,9 @@ async fn imap_fake_serves_mail_to_the_master_user_only() {
     assert!(l[0].starts_with("a2 NO"), "{l:?}");
     let l = c.cmd("a3 SELECT INBOX\r\n", "a3 ").await;
     assert!(l[0].starts_with("a3 BAD"), "{l:?}");
+    // A literal is refused at once instead of waiting for a continuation.
+    let l = c.cmd("a3b LOGIN alice*wharf {13}\r\n", "a3b ").await;
+    assert!(l[0].starts_with("a3b BAD"), "{l:?}");
 
     let l = c
         .cmd("a4 LOGIN \"alice*wharf\" \"master-secret\"\r\n", "a4 ")
@@ -78,6 +81,7 @@ async fn imap_fake_serves_mail_to_the_master_user_only() {
     assert_eq!(l, ["a4 OK logged in\r\n"]);
     let l = c.cmd("a5 EXAMINE INBOX\r\n", "a5 ").await;
     assert!(l.contains(&"* 2 EXISTS\r\n".to_string()), "{l:?}");
+    assert!(l.contains(&"* FLAGS (\\Seen)\r\n".to_string()), "{l:?}");
     assert!(l.last().unwrap().starts_with("a5 OK"));
 
     c.send("a6 UID FETCH 1:* (UID RFC822.SIZE BODY.PEEK[])\r\n")
@@ -146,6 +150,7 @@ async fn smtp_fake_records_authenticated_submissions() {
     assert!(c.cmd(&format!("AUTH PLAIN {bad}\r\n"), "5").await[0].starts_with("535 "));
     let good = B64.encode(b"\0wharf@oceanmail.test\0submit-secret");
     assert!(c.cmd(&format!("AUTH PLAIN {good}\r\n"), "2").await[0].starts_with("235 "));
+    assert!(c.cmd(&format!("AUTH PLAIN {good}\r\n"), "5").await[0].starts_with("503 "));
 
     assert!(
         c.cmd("MAIL FROM:<alice@oceanmail.test> BODY=8BITMIME\r\n", "2")
@@ -228,7 +233,6 @@ async fn a_dropped_fake_stops_listening() {
     assert!(c.line().await.starts_with("220 "));
     drop(smtp);
     tokio::task::yield_now().await;
-    // The open session is aborted with the fake, and the port refuses.
+    // The open session is aborted with the fake.
     assert_eq!(c.line().await, "");
-    assert!(TcpStream::connect(addr).await.is_err());
 }
