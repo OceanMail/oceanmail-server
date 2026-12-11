@@ -2,7 +2,7 @@
 //!
 //! Station listener (Station certificate required):
 //! - `POST /v0/station/grant-events` — a join or departure notice
-//! - `GET  /v0/station/grants` — this Station's grants, for reconciliation
+//! - `GET  /v0/station/grants` — this Station's confirmed grants, for reconciliation
 //!
 //! Client API (account session required):
 //! - `GET  /v0/me/stations`
@@ -30,7 +30,8 @@ struct ErrorBody {
 
 fn error_response(e: HomeError) -> Response {
     let status = match e {
-        HomeError::NoAccount | HomeError::NoStation | HomeError::NoGrant => StatusCode::NOT_FOUND,
+        HomeError::NoStation | HomeError::NoGrant => StatusCode::NOT_FOUND,
+        HomeError::TooManyPending => StatusCode::TOO_MANY_REQUESTS,
         HomeError::FutureEvent => StatusCode::UNPROCESSABLE_ENTITY,
         HomeError::EventIdReused => StatusCode::CONFLICT,
         HomeError::Db(ref err) => {
