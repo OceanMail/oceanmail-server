@@ -10,9 +10,14 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+- Server copy protection (ADR-015, #25): `POST` and `DELETE /v0/me/messages/{id}/delete-flag` flag and unflag a message for deletion; the retention pass purges only flagged messages, after `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` (default 30). Message lists show `delete_flagged_at`.
 - The Station delivery queue follows grant changes. A departure or `station revoke` cancels the queued rows (status `cancelled`, with the reason). A confirmed grant, or new hardware for a known Station, queues the account's mail from the Station's fill window (`stations.fill_window_days`, default 14). Migration 0012.
 - `station disable CALL_SIGN` and `station enable CALL_SIGN` operator commands (audited). A disabled Station cannot identify on the Station listener and gets no new inbound mail.
 - `tests/no_ocp.rs`: `cargo test` (and so CI) fails if `Cargo.lock` contains an OCP crate or a package from the Station repository (project ADR-025).
+
+### Changed
+
+- `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0014), so deleting an account with mail is refused instead of silently deleting the mail.
 
 ### Fixed
 

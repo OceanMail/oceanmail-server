@@ -61,6 +61,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
+| `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 
 The binary applies pending migrations on start.
 
@@ -239,6 +240,22 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.
 
+### Keeping the Server copy (ADR-015)
+
+Nothing is removed from the mailbox until the user flags that message for deletion.
+
+- `POST /v0/me/messages/{id}/delete-flag` flags a message (own messages only, else `404`)
+  and answers `200` with `delete_flagged_at`. Flagging again keeps the first time.
+  `DELETE` on the same path clears the flag (`204`). A flagged message stays readable, and
+  `GET /v0/me/messages` shows `delete_flagged_at`.
+- The retention pass purges messages flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
+  ago, with their Station queue rows. This is the only code that deletes mailbox rows.
+  Delivery, Station departures, certificate revocation and telemetry cleanup never do.
+- `mailbox_messages.account_id` is `ON DELETE RESTRICT`: an account cannot be deleted while
+  it still has mail.
+- Audit events `message.delete_flagged`, `message.delete_unflagged` and `message.purged`
+  carry the message id and account id only.
+
 Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
 ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
 (#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
@@ -261,10 +278,11 @@ active accounts.
 `retention` deletes short-lived operational rows in batches of 5000: ended sessions,
 old failed-login rows and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
 telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
-lost. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
+lost, and mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
+ago. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
 retention run` runs one pass and prints the counts. A pass that deletes anything records
 one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
-#47); the defaults are placeholders. Audit events and mail are never deleted here.
+#47); the defaults are placeholders. Audit events and unflagged mail are never deleted here.
 
 ## Audit events
 
