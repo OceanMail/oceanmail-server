@@ -345,6 +345,50 @@ retention run` runs one pass and prints the counts. A pass that deletes anything
 one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
 #47); the defaults are placeholders. Audit events and unflagged mail are never deleted here.
 
+## Deleting mail and tombstones (owner rules; mostly not implemented)
+
+These are the owner's rules from oceanmail-project #112 (2026-12-09, 06:24Z to 06:36Z);
+sentences that came from Primary rather than the owner are marked. Where an earlier rule there conflicts with a later one, the later one wins. They apply
+under ADR-027 (proposed, oceanmail-project PR #116). There, the never-deleted copy is the
+user's mailcow mailbox (decision 5), and the Wharf, which is this service, is the sync
+conduit between mailcow and the Stations. The rest of the work is in #25.
+
+1. **Only the user changes processed mail.** Once the Wharf has processed a message and
+   readied it for the user, only the user can change or delete it. Delivery, retention and
+   Station departure or purge never delete it.
+2. **Unsend is narrow.** A user can unsend outbound mail only while it is still on their own
+   Station and they are actively synced with it. After it leaves the Station, a delete removes
+   it only from the sender's own Outbox and Sent. Mail in a recipient's inbox cannot be
+   unsent. A delete that reaches the Wharf before the mail does is still only a Sent/Outbox
+   delete: the mail is delivered, and no tombstone is sent.
+3. **Deleting received mail.** Offline, the client flags the message and acts at its next
+   sync with its Station. Online, the client tells the Wharf the message is flagged. The Wharf
+   acknowledges and deletes it from the inbox. The client drops its own copy only after the
+   Wharf's receipt. At its next sync the client tells its Station, which deletes its copy or
+   adds a tombstone to its next grid session.
+4. **Tombstones are grid housekeeping, not recall.** A tombstone tells relays to purge their
+   copies of mail that has already been delivered and confirmed. It never recalls mail that was
+   delivered or sent to the Internet. Evidence must not claim that it does (ADR-005); that
+   sentence is Primary's addition at 06:24Z, consistent with ADR-005.
+5. **Wharf agreement first.** A tombstone exists only after the user and the Wharf agree on
+   the delete, over the Internet. The Wharf then hands the tombstone to the user's Station for
+   the grid (06:25Z, 06:29Z). A Station that cannot reach the Wharf keeps the delete as a pending
+   flag and sends no tombstone (Primary's reconciliation at 06:25Z, implied by 06:29Z).
+   Relays must be able to check that a tombstone carries the Wharf's agreement, so they
+   cannot mint one themselves (Primary's reading; signing is not designed yet).
+6. **Ship-to-ship bodies stay allowed** (Q27 closed). A tombstone stops relays forwarding a
+   copy; it does not stop a copy already in transit.
+
+What this code does today:
+
+| Rule | State in this repository |
+|---|---|
+| 1, no deletion by delivery, retention or Station changes | Enforced. Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
+| 1, user-flagged deletion | Implemented for the Wharf's own copy (ADR-015, #25): `POST /v0/me/messages/{id}/delete-flag` flags, `DELETE` on the same path unflags, and the retention pass purges a message flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` ago (see "Keeping the Server copy"). Under ADR-027 the delete also has to reach the mailcow mailbox over Dovecot master-user IMAP (#36); that part is not implemented. |
+| 2, unsend and Sent/Outbox deletes | Not applicable yet: there is no outbound mail (#39). |
+| 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
+| 4 to 6, tombstones | Not implemented. Tombstones travel over OCP between Stations; the Wharf never speaks OCP (ADR-025). The Wharf's part is recording the agreement and handing the tombstone to the Station. |
+
 ## Audit events
 
 `audit_events` is an append-only table shared by all domains: who did what, when, to
