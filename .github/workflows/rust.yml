@@ -65,6 +65,9 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests (unit and PostgreSQL integration)
         run: cargo test --locked
+      - name: No OCP dependency (ADR-025, server #27)
+        # Already covered by the step above. Named so that a failure says what broke.
+        run: cargo test --locked -p oceanmail-server --test no_ocp
       - name: Install pinned cargo-audit
         run: cargo install --locked cargo-audit --version 0.22.2
       - name: Audit Cargo.lock, warnings denied
