@@ -41,7 +41,7 @@ Environment variables only. Nothing security-relevant has a default.
 | Variable | Default | Meaning |
 |---|---|---|
 | `OCEANMAIL_DATABASE_URL` | none, required | PostgreSQL URL |
-| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address (loopback by default) |
+| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address; loopback only (plaintext HTTP) |
 | `OCEANMAIL_DB_MAX_CONNECTIONS` | `10` | pool size, 1 to 1000 |
 | `OCEANMAIL_LOG` | `info` | `tracing` filter |
 | `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
@@ -75,7 +75,7 @@ The binary applies pending migrations on start.
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
 encrypted (project ADR-009); no non-loopback plaintext listener will be supported for
-those APIs.
+those APIs. Configuration refuses a non-loopback `OCEANMAIL_LISTEN`.
 
 ## Accounts (provisional)
 
