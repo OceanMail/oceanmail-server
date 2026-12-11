@@ -199,6 +199,39 @@ oceanmail-project #36), and the channel that carries mail items over this listen
 channel is a standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen
 (ADR-025 point 4); it is not OCP.
 
+## Account-home grant set (provisional)
+
+Which Stations receive an account's inbound mail (ADR-015). A Station reports that an account
+joined or departed; a join stays `pending` until the account holder confirms it with their own
+login (provisional rule, option A of #11).
+
+- Notices are idempotent by `event_id`, and a notice older than the last one applied is `stale`.
+  Event times more than 10 minutes ahead of the Server clock are refused (`422`).
+- A notice naming an unknown, disabled or invalid account follows the same rules as one naming
+  a real account: `pending_confirmation` for a join, `departed` or `not_on_station` for a
+  departure, `stale` ordering, expiry and the cap below. Its state is kept as an unmatched claim,
+  keyed by a hash of the name, so the answers do not depend on whether the name is an account.
+- Event ids are kept for every notice and matched to the name as given (in lookup form), not
+  to the account, so reusing an id for a different notice gets `409` for any name.
+- A Station may have at most 50 unconfirmed joins open, unmatched claims included; further
+  joins get `429` until holders confirm, the Station reports departures, or claims expire.
+- An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer
+  counts against the Station. A new notice starts a new claim.
+- `GET /v0/station/grants` lists only grants the holder has confirmed (`active`, or `departed`
+  after confirmation). Unconfirmed joins are listed to the holder, not to the Station.
+- `claimed_at` is the time the Server received the join, shown to the holder with the
+  Station's call sign in `GET /v0/me/stations`.
+
+| Path | Auth | Purpose |
+|---|---|---|
+| `POST /v0/station/grant-events` | Station certificate | join or departure notice |
+| `GET /v0/station/grants` | Station certificate | grants confirmed by their holders on this Station |
+| `GET /v0/me/stations` | account session | the holder's grants |
+| `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
+| `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |
+
+Not implemented: holder-signed joins (ADR-023 point 7).
+
 ## Sync between mailcow and Stations (design note)
 
 Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
