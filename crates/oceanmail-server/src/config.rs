@@ -17,7 +17,8 @@ pub enum ConfigError {
 pub struct Config {
     /// PostgreSQL connection URL (`OCEANMAIL_DATABASE_URL`). Required.
     pub database_url: String,
-    /// HTTP listen address (`OCEANMAIL_LISTEN`). Defaults to loopback only.
+    /// HTTP listen address (`OCEANMAIL_LISTEN`). Must be a loopback address:
+    /// the client API is plaintext HTTP. Defaults to `127.0.0.1:8080`.
     pub listen: SocketAddr,
     /// Maximum database connections (`OCEANMAIL_DB_MAX_CONNECTIONS`).
     pub db_max_connections: u32,
@@ -76,13 +77,22 @@ impl Config {
             .ok_or(ConfigError::Missing("OCEANMAIL_DATABASE_URL"))?;
 
         let listen_raw = get("OCEANMAIL_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
-        let listen =
+        let listen: SocketAddr =
             listen_raw
                 .parse()
                 .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
                     name: "OCEANMAIL_LISTEN",
                     reason: e.to_string(),
                 })?;
+        // The client API is plain HTTP: passwords, bearer tokens and mail
+        // would cross the network in clear. Same rule as LMTP; TLS for
+        // clients comes from a front end, not from this listener.
+        if !listen.ip().is_loopback() {
+            return Err(ConfigError::Invalid {
+                name: "OCEANMAIL_LISTEN",
+                reason: "the client API is plaintext HTTP; bind it to loopback".into(),
+            });
+        }
 
         let db_max_connections = match get("OCEANMAIL_DB_MAX_CONNECTIONS") {
             None => DEFAULT_DB_MAX_CONNECTIONS,
@@ -322,6 +332,56 @@ mod tests {
             assert!(
                 Config::from_lookup(lookup(&[base, (k, bad)])).is_err(),
                 "{k}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_listener_is_loopback_only() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        for open in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "10.0.0.5:8080",
+            "203.0.113.7:80",
+        ] {
+            let err = Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", open)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_LISTEN",
+                        ..
+                    }
+                ),
+                "{open} should be refused"
+            );
+        }
+        for lo in ["127.0.0.1:9000", "127.0.0.2:8080", "[::1]:8080"] {
+            let c = Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", lo)])).unwrap();
+            assert_eq!(c.listen, lo.parse::<SocketAddr>().unwrap());
+        }
+    }
+
+    #[test]
+    fn client_listener_refuses_ipv4_mapped_loopback() {
+        // `Ipv6Addr::is_loopback` is true only for `::1`, so the IPv4-mapped
+        // form of 127.0.0.1 is not loopback to the check and is refused.
+        // Pin that: a later change to the check must not let it through
+        // without a decision.
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        for mapped in ["[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080"] {
+            let err =
+                Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", mapped)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_LISTEN",
+                        ..
+                    }
+                ),
+                "{mapped} should be refused"
             );
         }
     }

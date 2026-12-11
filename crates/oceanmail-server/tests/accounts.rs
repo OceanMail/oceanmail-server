@@ -175,6 +175,53 @@ async fn throttles_after_repeated_failures(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn concurrent_logins_cannot_exceed_the_throttle(pool: PgPool) {
+    store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    // One failure short of the limit, then a burst with the right password:
+    // only an attempt counted before the others may get through.
+    for _ in 0..store::MAX_FAILURES - 1 {
+        assert!(
+            store::login(&pool, "bob", "wrong password!!", None)
+                .await
+                .is_err()
+        );
+    }
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let pool = pool.clone();
+        burst.spawn(async move { store::login(&pool, "bob", PW, None).await.is_ok() });
+    }
+    let mut accepted = 0;
+    while let Some(ok) = burst.join_next().await {
+        accepted += usize::from(ok.unwrap());
+    }
+    assert!(accepted <= 1, "{accepted} logins got past the throttle");
+    // Only wrong passwords count as failures, as before.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, store::MAX_FAILURES - 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_successful_login_does_not_count_as_a_failure(pool: PgPool) {
+    store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    for _ in 0..2 * store::MAX_FAILURES {
+        assert!(store::login(&pool, "bob", PW, None).await.is_ok());
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn creation_rules(pool: PgPool) {
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await

@@ -4,7 +4,8 @@
 -- outside the database; lab only under Q25). See src/mail/crypto.rs.
 --
 -- Existing rows were stored in clear. They are lab data only and are
--- dropped rather than converted, so no plaintext copy is kept in the live
+-- dropped rather than converted (owner decision 2026-12-11: lab data only;
+-- the never-delete rule for real user mail is unchanged), so no plaintext copy is kept in the live
 -- tables (deleted rows can remain in table pages until vacuum, in WAL and in
 -- existing backups).
 
