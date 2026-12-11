@@ -565,7 +565,10 @@ async fn unconfirmed_join_notices_expire(pool: PgPool) {
         .await
         .unwrap();
     let (kd7, _) = station(&pool, &f.ca, "kd7abc").await;
-    let cl = client_router(AppState { db: pool.clone() });
+    let cl = client_router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let token = session(&pool, "bob").await;
 
     // The claim time shown to the holder is when the Server received the
@@ -710,7 +713,10 @@ async fn station_grant_list_shows_only_confirmed_grants(pool: PgPool) {
 
     // The holder still sees the unconfirmed join, so they can confirm it.
     let token = session(&pool, "bob").await;
-    let cl = client_router(AppState { db: pool.clone() });
+    let cl = client_router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let (_, mine) = call(&cl, client("GET", "/v0/me/stations", &token)).await;
     assert_eq!(mine[0]["status"], "pending");
 }
