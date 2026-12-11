@@ -3,8 +3,11 @@
 //! and chained to the Station CA.
 //!
 //! Failed accepts and failed handshakes are logged at `warn` with the peer
-//! address and the reason, at most [`LOG_BURST`] lines per [`LOG_WINDOW`];
-//! the next line after a quiet spell reports how many were left out.
+//! address and the reason, each kind at most [`LOG_BURST`] lines per
+//! [`LOG_WINDOW`] on a limiter of its own, so a flood of bad handshakes
+//! cannot hide accept errors. Lines left out are counted: the next line of
+//! that kind reports the count, or, if none comes, a summary line does once
+//! the window is over.
 
 use std::io;
 use std::net::SocketAddr;
@@ -48,10 +51,7 @@ impl LogLimiter {
     /// `Some(n)` if a line may be logged now, `n` being the lines left out
     /// since the last one logged; `None` if this one is to be left out.
     pub fn check(&mut self, now: Instant) -> Option<u64> {
-        if now.saturating_duration_since(self.started) >= self.window {
-            self.started = now;
-            self.logged = 0;
-        }
+        self.roll(now);
         if self.logged < self.burst {
             self.logged += 1;
             Some(std::mem::take(&mut self.suppressed))
@@ -60,36 +60,103 @@ impl LogLimiter {
             None
         }
     }
+
+    /// Once the window in which lines were left out is over, returns how
+    /// many and starts a new window, so a burst followed by silence still
+    /// gets reported. `None` while the window is open or nothing was left out.
+    pub fn flush(&mut self, now: Instant) -> Option<u64> {
+        if self.suppressed > 0 && self.roll(now) {
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            None
+        }
+    }
+
+    fn roll(&mut self, now: Instant) -> bool {
+        let over = now.saturating_duration_since(self.started) >= self.window;
+        if over {
+            self.started = now;
+            self.logged = 0;
+        }
+        over
+    }
 }
 
+/// How often the listener looks for left-out lines to summarise; a summary
+/// comes at most this long after its window is over.
+const FLUSH_EVERY: Duration = Duration::from_secs(15);
+
+/// The failure log's limits; the listener uses the constants above, tests
+/// use shorter ones.
+#[derive(Clone, Copy)]
+struct LogLimits {
+    window: Duration,
+    burst: u32,
+    flush_every: Duration,
+}
+
+const LOG_LIMITS: LogLimits = LogLimits {
+    window: LOG_WINDOW,
+    burst: LOG_BURST,
+    flush_every: FLUSH_EVERY,
+};
+
+/// The listener's failure log: one limiter for accept errors and one for
+/// handshake failures.
 #[derive(Clone)]
-struct FailureLog(Arc<Mutex<LogLimiter>>);
+struct FailureLog {
+    window_secs: u64,
+    accept: Arc<Mutex<LogLimiter>>,
+    handshake: Arc<Mutex<LogLimiter>>,
+}
+
+fn lock(m: &Mutex<LogLimiter>) -> std::sync::MutexGuard<'_, LogLimiter> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl FailureLog {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(LogLimiter::new(
-            LOG_WINDOW,
-            LOG_BURST,
-            Instant::now(),
-        ))))
+    fn new(limits: LogLimits, now: Instant) -> Self {
+        let limiter = || {
+            Arc::new(Mutex::new(LogLimiter::new(
+                limits.window,
+                limits.burst,
+                now,
+            )))
+        };
+        Self {
+            window_secs: limits.window.as_secs(),
+            accept: limiter(),
+            handshake: limiter(),
+        }
     }
 
-    fn allow(&self) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(Instant::now())
-    }
-
-    fn accept_failed(&self, error: &io::Error) {
-        if let Some(suppressed) = self.allow() {
+    fn accept_failed(&self, error: &io::Error, now: Instant) {
+        if let Some(suppressed) = lock(&self.accept).check(now) {
             tracing::warn!(%error, suppressed, "Station listener: accept failed");
         }
     }
 
-    fn handshake_failed(&self, peer: SocketAddr, reason: &str) {
-        if let Some(suppressed) = self.allow() {
+    fn handshake_failed(&self, peer: SocketAddr, reason: &str, now: Instant) {
+        if let Some(suppressed) = lock(&self.handshake).check(now) {
             tracing::warn!(%peer, reason, suppressed, "Station listener: TLS handshake failed");
+        }
+    }
+
+    /// Logs a summary for each kind whose window left lines out and is over.
+    fn flush(&self, now: Instant) {
+        if let Some(suppressed) = lock(&self.accept).flush(now) {
+            tracing::warn!(
+                suppressed,
+                window_secs = self.window_secs,
+                "Station listener: accept failures left out of the log"
+            );
+        }
+        if let Some(suppressed) = lock(&self.handshake).flush(now) {
+            tracing::warn!(
+                suppressed,
+                window_secs = self.window_secs,
+                "Station listener: TLS handshake failures left out of the log"
+            );
         }
     }
 }
@@ -109,21 +176,49 @@ pub struct StationTlsListener {
 
 impl StationTlsListener {
     pub async fn bind(address: SocketAddr, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+        Self::bind_with(address, config, LOG_LIMITS).await
+    }
+
+    async fn bind_with(
+        address: SocketAddr,
+        config: Arc<rustls::ServerConfig>,
+        limits: LogLimits,
+    ) -> io::Result<Self> {
         let tcp = TcpListener::bind(address).await?;
         let local = tcp.local_addr()?;
         let acceptor = TlsAcceptor::from(config);
         let (tx, rx) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let permits = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
-        let failures = FailureLog::new();
+        let failures = FailureLog::new(limits, Instant::now());
         tokio::spawn(async move {
+            let mut flush = tokio::time::interval(limits.flush_every);
+            flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                let Ok(permit) = permits.clone().acquire_owned().await else {
-                    return;
+                let permit = tokio::select! {
+                    p = permits.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                    _ = flush.tick() => {
+                        failures.flush(Instant::now());
+                        continue;
+                    }
                 };
-                let (stream, addr) = match tcp.accept().await {
+                // Both futures are cancel-safe: a tick drops the pending
+                // accept (and the permit) and starts over. A connection
+                // already in the kernel backlog is not lost; the next
+                // accept() takes it.
+                let accepted = tokio::select! {
+                    r = tcp.accept() => r,
+                    _ = flush.tick() => {
+                        failures.flush(Instant::now());
+                        continue;
+                    }
+                };
+                let (stream, addr) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
-                        failures.accept_failed(&e);
+                        failures.accept_failed(&e, Instant::now());
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -137,11 +232,14 @@ impl StationTlsListener {
                         .await
                     {
                         Ok(Ok(tls)) => tls,
-                        Ok(Err(e)) => return failures.handshake_failed(addr, &e.to_string()),
+                        Ok(Err(e)) => {
+                            return failures.handshake_failed(addr, &e.to_string(), Instant::now());
+                        }
                         Err(_) => {
                             return failures.handshake_failed(
                                 addr,
                                 &format!("timed out after {}s", HANDSHAKE_TIMEOUT.as_secs()),
+                                Instant::now(),
                             );
                         }
                     };
@@ -202,5 +300,149 @@ mod tests {
         // A new window: the first line reports the two left out.
         assert_eq!(l.check(t0 + Duration::from_secs(60)), Some(2));
         assert_eq!(l.check(t0 + Duration::from_secs(61)), Some(0));
+    }
+
+    #[test]
+    fn a_burst_followed_by_silence_is_summarised_when_its_window_ends() {
+        let t0 = Instant::now();
+        let mut l = LogLimiter::new(Duration::from_secs(60), 2, t0);
+        assert_eq!(
+            l.flush(t0 + Duration::from_secs(61)),
+            None,
+            "nothing left out"
+        );
+        let t1 = t0 + Duration::from_secs(61);
+        for _ in 0..2 {
+            assert!(l.check(t1).is_some());
+        }
+        for _ in 0..5 {
+            assert_eq!(l.check(t1), None);
+        }
+        assert_eq!(
+            l.flush(t1 + Duration::from_secs(59)),
+            None,
+            "window still open"
+        );
+        assert_eq!(l.flush(t1 + Duration::from_secs(60)), Some(5));
+        assert_eq!(
+            l.flush(t1 + Duration::from_secs(200)),
+            None,
+            "reported once"
+        );
+        // The next line does not report them again, and gets a fresh burst.
+        assert_eq!(l.check(t1 + Duration::from_secs(201)), Some(0));
+        assert_eq!(l.check(t1 + Duration::from_secs(201)), Some(0));
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured(f: impl FnOnce()) -> String {
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn accept_errors_are_logged_during_a_handshake_failure_flood() {
+        let t0 = Instant::now();
+        let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let text = captured(|| {
+            let log = FailureLog::new(LOG_LIMITS, t0);
+            for _ in 0..LOG_BURST * 3 {
+                log.handshake_failed(peer, "not TLS", t0);
+            }
+            log.accept_failed(&io::Error::other("too many open files"), t0);
+            log.flush(t0 + LOG_WINDOW);
+        });
+        let count = |needle: &str| text.lines().filter(|l| l.contains(needle)).count();
+        assert_eq!(count("TLS handshake failed"), LOG_BURST as usize, "{text}");
+        assert_eq!(count("accept failed"), 1, "{text}");
+        assert!(text.contains("too many open files"), "{text}");
+        // The flood's left-out lines are summarised once its window is over.
+        let summary: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("handshake failures left out"))
+            .collect();
+        assert_eq!(summary.len(), 1, "{text}");
+        assert!(
+            summary[0].contains(&format!("suppressed={}", LOG_BURST * 2)),
+            "{text}"
+        );
+        assert_eq!(count("accept failures left out"), 0, "{text}");
+        assert!(summary[0].contains("window_secs=60"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_listener_summarises_a_burst_after_it_goes_quiet() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        // The listener logs from worker threads, so this needs the global
+        // subscriber; no other lib test may set one.
+        assert!(
+            tracing::subscriber::set_global_default(subscriber).is_ok(),
+            "another test already set the global tracing subscriber"
+        );
+        let dir = std::env::temp_dir().join(format!("om-tls-log-{}", uuid::Uuid::new_v4()));
+        let ca = Arc::new(crate::stations::StationCa::init(&dir).unwrap());
+        let tls =
+            crate::stations::ca::server_tls(ca, &["127.0.0.1".into()], Default::default()).unwrap();
+        let limits = LogLimits {
+            window: Duration::from_secs(8),
+            burst: 2,
+            flush_every: Duration::from_millis(100),
+        };
+        let listener =
+            StationTlsListener::bind_with("127.0.0.1:0".parse().unwrap(), tls.config, limits)
+                .await
+                .unwrap();
+        // Five plain-text connections in one window, then silence.
+        for _ in 0..5 {
+            let mut tcp = TcpStream::connect(listener.local).await.unwrap();
+            tcp.write_all(b"not tls\r\n").await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tcp.read_to_end(&mut buf).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let text = loop {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            if text.contains("handshake failures left out") || Instant::now() > deadline {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let failed = text
+            .lines()
+            .filter(|l| l.contains("TLS handshake failed"))
+            .count();
+        let summary: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("handshake failures left out"))
+            .collect();
+        assert_eq!(failed, 2, "{text}");
+        assert_eq!(summary.len(), 1, "{text}");
+        assert!(summary[0].contains("suppressed=3"), "{text}");
     }
 }
