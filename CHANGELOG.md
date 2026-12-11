@@ -11,9 +11,11 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
 - `station disable CALL_SIGN` and `station enable CALL_SIGN` operator commands (audited). A disabled Station cannot identify on the Station listener and gets no new inbound mail.
+- `tests/no_ocp.rs`: `cargo test` (and so CI) fails if `Cargo.lock` contains an OCP crate or a package from the Station repository (project ADR-025).
 
 ### Fixed
 
+- Docs: `docs/ARCHITECTURE.md` and `docs/SYNC.md` no longer say transfer to Stations waits on OCP (ADR-025: the Server never speaks OCP); the route tables list the grant and message routes; the domain table shows Station telemetry ingest as provisional; ADR-027's Wharf framing is noted.
 - `POST /v0/me/mfa/totp/confirm` switches TOTP on with a compare-and-set in one transaction with the recovery codes, so concurrent confirmations enable it once and leave one set of codes.
 - A panic in the retention task is now logged at `error` when it happens instead of being discarded at shutdown.
 - Station listener: the Server certificate (90 days) is now reissued in memory 30 days before it expires instead of only at start, so a long-running Server no longer serves an expired certificate. Failed accepts and TLS handshakes are logged at `warn` with peer address and reason, rate-limited to 10 lines a minute.
