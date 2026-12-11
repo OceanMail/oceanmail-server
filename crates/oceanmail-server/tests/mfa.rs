@@ -247,6 +247,24 @@ async fn bob_with_totp(pool: &PgPool, app: &Router) -> (String, Vec<u8>, Vec<Str
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_missing_second_factor_is_audited(pool: PgPool) {
+    let app = router(AppState { db: pool.clone() });
+    bob_with_totp(&pool, &app).await;
+    assert!(matches!(
+        store::login(&pool, "bob", PW, None).await,
+        Err(AccountsError::MfaRequired)
+    ));
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE domain = 'accounts' \
+         AND action = 'login.mfa_required'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn recovery_codes_are_single_use_and_regenerate(pool: PgPool) {
     let app = router(AppState { db: pool.clone() });
     let (token, secret, codes) = bob_with_totp(&pool, &app).await;
