@@ -24,6 +24,8 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station registration: each source address may file at most 10 requests an hour (IPv6 counted per /64); more get `429`. Retention removes requests still pending after `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` (default 7), and `retention run` reports them as `registrations`.
 
+- Account re-checks share the login failure limit: wrong codes on `DELETE /v0/me/mfa/totp` and `POST /v0/me/mfa/recovery-codes`, and wrong current passwords on `POST /v0/me/password`, count as failures; while throttled these routes answer `429 {"error":"too many failed attempts"}`. Refusals are audited as `reauth.refused`.
+
 ### Fixed
 
 - Docs: `docs/ARCHITECTURE.md` and `docs/SYNC.md` no longer say transfer to Stations waits on OCP (ADR-025: the Server never speaks OCP); the route tables list the grant and message routes; the domain table shows Station telemetry ingest as provisional; ADR-027's Wharf framing is noted.
