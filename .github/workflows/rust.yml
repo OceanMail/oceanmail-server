@@ -66,7 +66,7 @@ jobs:
       - name: Tests (unit and PostgreSQL integration)
         run: cargo test --locked
       - name: No OCP dependency (ADR-025, server #27)
-        # Also part of the step above; named here so a failure says what it is.
+        # Already covered by the step above. Named so that a failure says what broke.
         run: cargo test --locked -p oceanmail-server --test no_ocp
       - name: Install pinned cargo-audit
         run: cargo install --locked cargo-audit --version 0.22.2
