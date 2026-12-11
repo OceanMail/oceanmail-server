@@ -73,6 +73,7 @@ The binary applies pending migrations on start.
 |---|---|
 | `GET /healthz` | liveness; never touches the database |
 | `GET /readyz` | readiness; 503 when the database does not answer within 2 s |
+| `GET /statusz` | operator status: the Station listener's Server certificate and its rotations (`null` when that listener is off) |
 | `GET /v0/version` | name, version, API generation |
 | `POST /v0/sessions` | password login; returns a 1-hour bearer token |
 | `DELETE /v0/sessions/current` | log out the presented token |
@@ -160,7 +161,13 @@ Station                                   Server (Station listener, TLS 1.3)
 - **The Server certificate** lasts 90 days and is reissued in memory 30 days before it
   expires, without a restart: new handshakes get the new certificate, open connections keep
   the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
-  expiry; a failed rotation is logged at `error` and retried every minute.
+  expiry; a failed rotation is logged at `error` and retried every minute. `GET /statusz` on
+  the client listener shows the served certificate's SHA-256, `not_after` and `renew_at`, the
+  last rotation attempt and success, failures in a row and since when, and a `state` of `ok`,
+  `rotation_failing` (the old certificate is still served) or `expired`. Alert on `state`, or
+  on `renew_at` passing without a new success, well before `not_after`; Stations refuse an
+  expired certificate. `/statusz` has no authentication: it shows only the public certificate
+  fingerprint and timestamps, and the client listener stays on loopback (`OCEANMAIL_LISTEN`).
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
   `warn` with the peer address and reason, at most 10 lines a minute for each of the two
   kinds, so a flood of bad handshakes cannot hide accept errors (such as running out of file
