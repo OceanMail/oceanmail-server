@@ -9,6 +9,11 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Added
 
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
+- Server copy protection (ADR-015, #25): `POST` and `DELETE /v0/me/messages/{id}/delete-flag` flag and unflag a message for deletion; the retention pass purges only flagged messages, after `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` (default 30). Message lists show `delete_flagged_at`.
+
+### Changed
+
+- `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0009), so deleting an account with mail is refused instead of silently deleting the mail.
 
 ### Fixed
 
