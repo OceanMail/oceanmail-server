@@ -37,7 +37,9 @@ const USAGE: &str = "usage:
   oceanmail-server station approve REGISTRATION_ID
   oceanmail-server station reject REGISTRATION_ID
   oceanmail-server station reject-all-pending
-  oceanmail-server station revoke CALL_SIGN";
+  oceanmail-server station revoke CALL_SIGN
+  oceanmail-server station disable CALL_SIGN
+  oceanmail-server station enable CALL_SIGN";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -114,6 +116,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{n} certificate(s) revoked");
             Ok(())
         }
+        ["station", action @ ("disable" | "enable"), call_sign] => {
+            let disable = *action == "disable";
+            let changed = stations::store::set_disabled(&pool, call_sign, disable).await?;
+            let state = if disable { "disabled" } else { "enabled" };
+            if changed {
+                println!("{call_sign} {state}");
+            } else {
+                println!("{call_sign} was already {state}");
+            }
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -186,11 +199,18 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     };
 
-    let retention_task = tokio::spawn(oceanmail_server::retention::run_periodically(
+    let retention = tokio::spawn(oceanmail_server::retention::run_periodically(
         pool.clone(),
         config.retention.clone(),
         stop_rx.clone(),
     ));
+    // The retention task returns only at shutdown; a join error means it
+    // panicked. Log that when it happens instead of discarding it at exit.
+    let retention_task = tokio::spawn(async move {
+        if let Err(e) = retention.await {
+            tracing::error!(error = %e, "retention task stopped: cleanup is no longer running");
+        }
+    });
 
     let app = http::router(http::AppState { db: pool });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
