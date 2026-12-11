@@ -17,7 +17,8 @@ pub enum ConfigError {
 pub struct Config {
     /// PostgreSQL connection URL (`OCEANMAIL_DATABASE_URL`). Required.
     pub database_url: String,
-    /// HTTP listen address (`OCEANMAIL_LISTEN`). Defaults to loopback only.
+    /// HTTP listen address (`OCEANMAIL_LISTEN`). Must be a loopback address:
+    /// the client API is plaintext HTTP. Defaults to `127.0.0.1:8080`.
     pub listen: SocketAddr,
     /// Maximum database connections (`OCEANMAIL_DB_MAX_CONNECTIONS`).
     pub db_max_connections: u32,
@@ -35,6 +36,9 @@ pub struct Config {
     /// (`OCEANMAIL_KEY_DIRECTORY_DIR`), used only by the operator `keys` and
     /// `key-directory` commands. Lab only (Q25).
     pub key_directory_dir: Option<std::path::PathBuf>,
+    /// Wharf mail key file (`OCEANMAIL_MAIL_KEY_FILE`): owner-only, 64 hex
+    /// digits. Required to serve; see `crate::mail::crypto`.
+    pub mail_key_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,13 +81,22 @@ impl Config {
             .ok_or(ConfigError::Missing("OCEANMAIL_DATABASE_URL"))?;
 
         let listen_raw = get("OCEANMAIL_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
-        let listen =
+        let listen: SocketAddr =
             listen_raw
                 .parse()
                 .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
                     name: "OCEANMAIL_LISTEN",
                     reason: e.to_string(),
                 })?;
+        // The client API is plain HTTP: passwords, bearer tokens and mail
+        // would cross the network in clear. Same rule as LMTP; TLS for
+        // clients comes from a front end, not from this listener.
+        if !listen.ip().is_loopback() {
+            return Err(ConfigError::Invalid {
+                name: "OCEANMAIL_LISTEN",
+                reason: "the client API is plaintext HTTP; bind it to loopback".into(),
+            });
+        }
 
         let db_max_connections = match get("OCEANMAIL_DB_MAX_CONNECTIONS") {
             None => DEFAULT_DB_MAX_CONNECTIONS,
@@ -174,9 +187,13 @@ impl Config {
         let key_directory_dir = get("OCEANMAIL_KEY_DIRECTORY_DIR")
             .filter(|v| !v.trim().is_empty())
             .map(std::path::PathBuf::from);
+        let mail_key_file = get("OCEANMAIL_MAIL_KEY_FILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from);
 
         Ok(Self {
             retention,
+            mail_key_file,
             database_url,
             listen,
             db_max_connections,
@@ -219,9 +236,16 @@ fn retention_from(
     if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", 1..=3650)? {
         r.login_failures_after = Duration::days(d);
     }
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", 1..=365)? {
+        r.registrations_after = Duration::days(d);
+    }
     // 0 or unset keeps telemetry: its retention is not decided.
     if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_TELEMETRY_DAYS", 0..=3650)? {
         r.telemetry_after = (d > 0).then(|| Duration::days(d));
+    }
+    // At least one day, so a flag set by mistake can still be cleared.
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", 1..=3650)? {
+        r.flagged_mail_after = Duration::days(d);
     }
     Ok(r)
 }
@@ -306,23 +330,80 @@ mod tests {
             ("OCEANMAIL_RETENTION_INTERVAL_SECS", "600"),
             ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "7"),
             ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "2"),
+            ("OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", "3"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "90"),
+            ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "14"),
         ]))
         .unwrap()
         .retention;
         assert_eq!(r.interval.as_secs(), 600);
         assert_eq!(r.sessions_after, time::Duration::days(7));
         assert_eq!(r.login_failures_after, time::Duration::days(2));
+        assert_eq!(r.registrations_after, time::Duration::days(3));
         assert_eq!(r.telemetry_after, Some(time::Duration::days(90)));
+        assert_eq!(r.flagged_mail_after, time::Duration::days(14));
         for (k, bad) in [
             ("OCEANMAIL_RETENTION_INTERVAL_SECS", "59"),
             ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "0"),
             ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "x"),
+            ("OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", "0"),
+            ("OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", "366"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "-1"),
+            ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "0"),
         ] {
             assert!(
                 Config::from_lookup(lookup(&[base, (k, bad)])).is_err(),
                 "{k}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_listener_is_loopback_only() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        for open in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "10.0.0.5:8080",
+            "203.0.113.7:80",
+        ] {
+            let err = Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", open)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_LISTEN",
+                        ..
+                    }
+                ),
+                "{open} should be refused"
+            );
+        }
+        for lo in ["127.0.0.1:9000", "127.0.0.2:8080", "[::1]:8080"] {
+            let c = Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", lo)])).unwrap();
+            assert_eq!(c.listen, lo.parse::<SocketAddr>().unwrap());
+        }
+    }
+
+    #[test]
+    fn client_listener_refuses_ipv4_mapped_loopback() {
+        // `Ipv6Addr::is_loopback` is true only for `::1`, so the IPv4-mapped
+        // form of 127.0.0.1 is not loopback to the check and is refused.
+        // Pin that: a later change to the check must not let it through
+        // without a decision.
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        for mapped in ["[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080"] {
+            let err =
+                Config::from_lookup(lookup(&[base, ("OCEANMAIL_LISTEN", mapped)])).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_LISTEN",
+                        ..
+                    }
+                ),
+                "{mapped} should be refused"
             );
         }
     }

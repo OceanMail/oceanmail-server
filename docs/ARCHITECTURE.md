@@ -4,6 +4,12 @@ Status: bootstrap. Organization-level authority is in
 [`OceanMail/oceanmail-project`](https://github.com/OceanMail/oceanmail-project);
 this file describes how this repository implements it and must not redefine it.
 
+Under project ADR-027 (proposed), the Server is split into mailcow (the Internet mailbox),
+the Wharf (the service gateway Stations talk to), a web server and a database. This
+repository is the Wharf. Under ADR-025 (accepted) it never speaks OCP: OCP is
+Station-to-Station over radio and stops at the gateway Station. `cargo test` fails if
+`Cargo.lock` contains an OCP crate (`tests/no_ocp.rs`).
+
 ## Stack
 
 Rust, axum and PostgreSQL (owner decision 2026-12-07, oceanmail-project issue #34).
@@ -26,8 +32,8 @@ into its own crate and process without a rewrite.
 | Logical domain (project spine) | Module | State |
 |---|---|---|
 | Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue |
-| Accounts, identity, authentication | `accounts` | provisional: names, passwords, sessions |
-| Telemetry, reputation, abuse | `telemetry` | not started |
+| Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
+| Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
 | Grid coordination and publishing | `grid` | not started |
 | Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
@@ -42,12 +48,13 @@ Environment variables only. Nothing security-relevant has a default.
 | Variable | Default | Meaning |
 |---|---|---|
 | `OCEANMAIL_DATABASE_URL` | none, required | PostgreSQL URL |
-| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address (loopback by default) |
+| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address; loopback only (plaintext HTTP) |
 | `OCEANMAIL_DB_MAX_CONNECTIONS` | `10` | pool size, 1 to 1000 |
 | `OCEANMAIL_LOG` | `info` | `tracing` filter |
 | `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
+| `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
 | `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP listener for the Postfix edge; loopback only |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
@@ -55,8 +62,10 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
+| `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` | `7` | remove Station registration requests still pending after this many days, 1 to 365 |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
+| `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 
 The binary applies pending migrations on start.
 
@@ -73,11 +82,24 @@ The binary applies pending migrations on start.
 | `POST /v0/me/password` | change password (revokes the account's other sessions) |
 | `POST /v0/me/mfa/totp`, `POST /v0/me/mfa/totp/confirm`, `DELETE /v0/me/mfa/totp` | TOTP enroll, confirm (returns recovery codes), disable |
 | `POST /v0/me/mfa/recovery-codes` | replace recovery codes (needs a TOTP or recovery code) |
+| `GET /v0/me/stations` | the account's Station grants |
+| `POST /v0/me/stations/{call_sign}/confirm` | confirm a pending grant from a Station's join notice |
+| `POST /v0/me/stations/{call_sign}/depart` | leave that Station; takes effect at once |
+| `GET /v0/me/messages` | the account's own inbound messages (lab mailbox) |
+| `GET /v0/me/messages/{id}/raw` | one message as `message/rfc822` |
 
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
 encrypted (project ADR-009); no non-loopback plaintext listener will be supported for
-those APIs.
+those APIs. Configuration refuses a non-loopback `OCEANMAIL_LISTEN`.
+
+Operator notes for `OCEANMAIL_LISTEN` (the loopback-only client API):
+- Only `127.0.0.0/8` and `[::1]` are accepted. An IPv4-mapped loopback address
+  (`[::ffff:127.0.0.1]`) is refused on purpose: one rule, no special cases.
+- A reverse proxy in a separate container reaches the Server through a bridge address,
+  which is not loopback, so that setup is refused. How the Wharf is fronted (proxy on the
+  same host or network namespace, or the web/TLS front end) is a deployment choice under
+  project ADR-027.
 
 ## Accounts (provisional)
 
@@ -93,10 +115,12 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   They expire after one hour (the ADR-013 Station token lifetime) and are revoked on logout
   or when the account is disabled.
 - **Throttling**: 10 failed logins in 15 minutes refuses further logins for that account,
-  including with the right password, until failures age out.
+  including with the right password, until failures age out. Each attempt is recorded before
+  the password is checked, so concurrent attempts count against the same limit.
 - Every login failure returns the same `401 {"error":"login refused"}`, except that a right
   password on an account with TOTP and no code returns `401 {"error":"totp required"}` so the
-  client can ask for one. A wrong code counts as a failed login.
+  client can ask for one (audited as `login.mfa_required`). A wrong code counts as a failed
+  login.
 - **TOTP** (RFC 6238: HMAC-SHA1, 6 digits, 30 s, ±1 step) is optional per account. Enrollment
   returns an `otpauth://` URI and needs one valid code to activate; a used time step cannot be
   replayed (compare-and-set); disabling needs a fresh code. The shared secret is stored as-is
@@ -140,12 +164,20 @@ Station                                   Server (Station listener, TLS 1.3)
   the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
   expiry; a failed rotation is logged at `error` and retried every minute.
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
-  `warn` with the peer address and reason, at most 10 lines a minute; the next line logged
-  says how many were left out (`suppressed`).
+  `warn` with the peer address and reason, at most 10 lines a minute for each of the two
+  kinds, so a flood of bad handshakes cannot hide accept errors (such as running out of file
+  descriptors). The next line of a kind says how many were left out (`suppressed`); if none
+  comes, a summary line gives the count within 15 seconds of the minute ending.
+  A TCP-only probe (a load balancer or port check that connects and closes) is one of these:
+  it logs `TLS handshake failed` with `reason="tls handshake eof"`. Point health checks at
+  `GET /healthz` over TLS instead, or expect these lines.
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
-  public key is used. At most 1000 requests may be pending. The poll token is stored hashed;
-  an unknown id and a wrong token both return 404.
+  public key is used. At most 1000 requests may be pending (then `503`). Each source address
+  may file at most 10 requests an hour (IPv6 counted per /64), then `429`; the count is kept
+  in memory and starts over when `serve` restarts. Requests still pending after
+  `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` are removed by retention, and their poll returns
+  404. The poll token is stored hashed; an unknown id and a wrong token both return 404.
 - **Approval** is an operator command. Approving a call sign that already has a Station
   (replaced hardware) keeps the Station and revokes its old certificates; `station pending`
   warns about this.
@@ -153,8 +185,22 @@ Station                                   Server (Station listener, TLS 1.3)
   (checked in the TLS handshake) and is registered, unrevoked, unexpired and belongs to an
   enabled Station (checked in the database). Revocation therefore takes effect on the next
   request; no CRL is published yet.
+- **Renewal** needs no operator. A Station with a current certificate (registered,
+  unrevoked, unexpired, Station enabled) sends a new CSR to `POST /v0/station/certificate/renew`
+  within 90 days of that certificate's expiry and gets a new 365-day certificate for the same
+  Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
+  working until the Station first connects with the new one, when it is revoked, or until it
+  expires, so a lost response does not lock the Station out. Renewing again from the old
+  certificate revokes an earlier renewal that was never used; at most 5 renewals per
+  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  Station registers again. Both steps are audited (`certificate.renewed`,
+  `certificate.renewal_completed`). During the overlap `station status` counts two live
+  certificates.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
-  `station revoke CALL_SIGN`. All decisions are audited.
+  `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
+  `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its
+  certificates and grants, but cannot identify on this listener and is skipped when inbound
+  mail is queued, until it is enabled.
 
 | Path (Station listener) | Auth | Purpose |
 |---|---|---|
@@ -162,10 +208,56 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/stations/registrations` | none | request registration |
 | `GET /v0/stations/registrations/{id}` | poll token | status and certificate |
 | `GET /v0/station/whoami` | Station certificate | the Station's identity |
+| `POST /v0/station/certificate/renew` | Station certificate | renew that certificate (new CSR) |
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
+| `POST /v0/station/grant-events` | Station certificate | a crew join or departure notice (ADR-015) |
+| `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 
-Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
-oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
+Not implemented: Station key records (ADR-016, waits on
+oceanmail-project #36), and the channel that carries mail items over this listener. That
+channel is a standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen
+(ADR-025 point 4); it is not OCP.
+
+## Account-home grant set (provisional)
+
+Which Stations receive an account's inbound mail (ADR-015). A Station reports that an account
+joined or departed; a join stays `pending` until the account holder confirms it with their own
+login (provisional rule, option A of #11).
+
+- Notices are idempotent by `event_id`, and a notice older than the last one applied is `stale`.
+  Event times more than 10 minutes ahead of the Server clock are refused (`422`).
+- A notice naming an unknown, disabled or invalid account follows the same rules as one naming
+  a real account: `pending_confirmation` for a join, `departed` or `not_on_station` for a
+  departure, `stale` ordering, expiry and the cap below. Its state is kept as an unmatched claim,
+  keyed by a hash of the name, so the answers do not depend on whether the name is an account.
+- Event ids are kept for every notice and matched to the name as given (in lookup form), not
+  to the account, so reusing an id for a different notice gets `409` for any name.
+- A Station may have at most 50 unconfirmed joins open, unmatched claims included; further
+  joins get `429` until holders confirm, the Station reports departures, or claims expire.
+- An unconfirmed join expires after 7 days: it is no longer listed or confirmable and no longer
+  counts against the Station. A new notice starts a new claim.
+- `GET /v0/station/grants` lists only grants the holder has confirmed (`active`, or `departed`
+  after confirmation). Unconfirmed joins are listed to the holder, not to the Station.
+- `claimed_at` is the time the Server received the join, shown to the holder with the
+  Station's call sign in `GET /v0/me/stations`.
+
+| Path | Auth | Purpose |
+|---|---|---|
+| `POST /v0/station/grant-events` | Station certificate | join or departure notice |
+| `GET /v0/station/grants` | Station certificate | grants confirmed by their holders on this Station |
+| `GET /v0/me/stations` | account session | the holder's grants |
+| `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
+| `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |
+
+Not implemented: holder-signed joins (ADR-023 point 7).
+
+## Sync between mailcow and Stations (design note)
+
+Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
+mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync conduit,
+reading mailcow over IMAP as a Dovecot master user. [SYNC.md](SYNC.md) describes that
+design, what is still open and the follow-up code issues. Nothing in it is implemented;
+the section below describes today's lab mailbox.
 
 ## Inbound Internet mail (lab only)
 
@@ -187,11 +279,47 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
   `451` and Postfix retries; nothing half-delivered is acknowledged.
-- **Bodies are stored unencrypted.** This is lab storage, not production security readiness.
+- The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
+  holder, cancels that account's queued rows at that Station. `station revoke` cancels the
+  Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and
+  `cancelled_at`. A grant that becomes active (holder confirmation) queues the account's mail
+  received within the Station's fill window, and so does approving new hardware for a known
+  Station, for each account active on it. Rows cancelled earlier are queued again. A disabled
+  Station is never filled. The window is `stations.fill_window_days`: 14 days by default, a
+  lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
+  ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.
+- Stored mail is sealed at rest (#22). Each account has its own random 256-bit content key,
+  stored in `account_mail_keys` only wrapped (AES-256-GCM) by the mail key in
+  `OCEANMAIL_MAIL_KEY_FILE`. The raw message and both envelope addresses are sealed with
+  AES-256-GCM under the account key; the additional data binds each value to its field,
+  account and message, so a sealed value moved to another row does not open. Size and
+  SHA-256 stay in clear for audit and quotas. `serve` refuses to start without the key file,
+  and the file must be owner-only. `oceanmail-server mail-key init` writes a new key and never
+  overwrites one. Losing the key loses the stored mail.
+- **The mail key on disk is lab-only key custody** (Q25, ADR-027 decision 3). It is not
+  production security readiness; production custody waits on the key-management decision.
+  Migration 0015 deleted the rows stored in clear before this change.
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.
 
-Not implemented: transfer from the queue to Stations (OCP, #38/#39/#42), conversion for HF
+### Keeping the Server copy (ADR-015)
+
+Nothing is removed from the mailbox until the user flags that message for deletion.
+
+- `POST /v0/me/messages/{id}/delete-flag` flags a message (own messages only, else `404`)
+  and answers `200` with `delete_flagged_at`. Flagging again keeps the first time.
+  `DELETE` on the same path clears the flag (`204`). A flagged message stays readable, and
+  `GET /v0/me/messages` shows `delete_flagged_at`.
+- The retention pass purges messages flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
+  ago, with their Station queue rows. This is the only code that deletes mailbox rows.
+  Delivery, Station departures, certificate revocation and telemetry cleanup never do.
+- `mailbox_messages.account_id` is `ON DELETE RESTRICT`: an account cannot be deleted while
+  it still has mail.
+- Audit events `message.delete_flagged`, `message.delete_unflagged` and `message.purged`
+  carry the message id and account id only.
+
+Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
+ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
 (#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
 
 ## Station telemetry (provisional)
@@ -220,12 +348,58 @@ is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 ## Retention and cleanup (provisional)
 
 `retention` deletes short-lived operational rows in batches of 5000: ended sessions,
-old failed-login rows and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
+old failed-login rows, Station registration requests still pending after
+`OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
 telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
-lost. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
+lost, and mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
+ago. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
 retention run` runs one pass and prints the counts. A pass that deletes anything records
 one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
-#47); the defaults are placeholders. Audit events and mail are never deleted here.
+#47); the defaults are placeholders. Audit events and unflagged mail are never deleted here.
+
+## Deleting mail and tombstones (owner rules; mostly not implemented)
+
+These are the owner's rules from oceanmail-project #112 (2026-12-09, 06:24Z to 06:36Z);
+sentences that came from Primary rather than the owner are marked. Where an earlier rule there conflicts with a later one, the later one wins. They apply
+under ADR-027 (proposed, oceanmail-project PR #116). There, the never-deleted copy is the
+user's mailcow mailbox (decision 5), and the Wharf, which is this service, is the sync
+conduit between mailcow and the Stations. The rest of the work is in #25.
+
+1. **Only the user changes processed mail.** Once the Wharf has processed a message and
+   readied it for the user, only the user can change or delete it. Delivery, retention and
+   Station departure or purge never delete it.
+2. **Unsend is narrow.** A user can unsend outbound mail only while it is still on their own
+   Station and they are actively synced with it. After it leaves the Station, a delete removes
+   it only from the sender's own Outbox and Sent. Mail in a recipient's inbox cannot be
+   unsent. A delete that reaches the Wharf before the mail does is still only a Sent/Outbox
+   delete: the mail is delivered, and no tombstone is sent.
+3. **Deleting received mail.** Offline, the client flags the message and acts at its next
+   sync with its Station. Online, the client tells the Wharf the message is flagged. The Wharf
+   acknowledges and deletes it from the inbox. The client drops its own copy only after the
+   Wharf's receipt. At its next sync the client tells its Station, which deletes its copy or
+   adds a tombstone to its next grid session.
+4. **Tombstones are grid housekeeping, not recall.** A tombstone tells relays to purge their
+   copies of mail that has already been delivered and confirmed. It never recalls mail that was
+   delivered or sent to the Internet. Evidence must not claim that it does (ADR-005); that
+   sentence is Primary's addition at 06:24Z, consistent with ADR-005.
+5. **Wharf agreement first.** A tombstone exists only after the user and the Wharf agree on
+   the delete, over the Internet. The Wharf then hands the tombstone to the user's Station for
+   the grid (06:25Z, 06:29Z). A Station that cannot reach the Wharf keeps the delete as a pending
+   flag and sends no tombstone (Primary's reconciliation at 06:25Z, implied by 06:29Z).
+   Relays must be able to check that a tombstone carries the Wharf's agreement, so they
+   cannot mint one themselves (Primary's reading; signing is not designed yet).
+6. **Ship-to-ship bodies stay allowed** (Q27 closed). A tombstone stops relays forwarding a
+   copy; it does not stop a copy already in transit.
+
+What this code does today:
+
+| Rule | State in this repository |
+|---|---|
+| 1, no deletion by delivery, retention or Station changes | Enforced, apart from the one-time lab-data drop in migration 0015 (owner decision; it must never run against real mail). Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
+| 1, user-flagged deletion | Implemented for the Wharf's own copy (ADR-015, #25): `POST /v0/me/messages/{id}/delete-flag` flags, `DELETE` on the same path unflags, and the retention pass purges a message flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` ago (see "Keeping the Server copy"). Under ADR-027 the delete also has to reach the mailcow mailbox over Dovecot master-user IMAP (#36); that part is not implemented. |
+| 2, unsend and Sent/Outbox deletes | Not applicable yet: there is no outbound mail (#39). |
+| 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
+| 4 to 6, tombstones | Not implemented. Tombstones travel over OCP between Stations; the Wharf never speaks OCP (ADR-025). The Wharf's part is recording the agreement and handing the tombstone to the Station. |
 
 ## Audit events
 
@@ -239,6 +413,10 @@ issue #47, D10).
 - STATIC / UNIT: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, unit tests.
 - INTEGRATION: `cargo test` with `DATABASE_URL` pointing at a PostgreSQL server; each
   `#[sqlx::test]` gets a fresh database with migrations applied. CI runs PostgreSQL 16.
+- Fakes: `tests/support/` holds in-process stand-ins for mailcow (an IMAP server with a
+  Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
+  They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
+  checked against them has INTEGRATION evidence against a fake, not against mailcow.
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:

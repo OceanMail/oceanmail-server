@@ -12,7 +12,9 @@ use crate::accounts::token;
 use crate::audit;
 
 /// Refuse new registration requests while this many are pending, so an
-/// unauthenticated caller cannot fill the database.
+/// unauthenticated caller cannot fill the database. Pending requests also
+/// expire (see `crate::retention`) and each source address is limited (see
+/// `super::limit`), so the queue cannot be held full.
 pub const MAX_PENDING: i64 = 1000;
 /// Largest CSR accepted, in bytes of PEM.
 pub const MAX_CSR_PEM: usize = 8 * 1024;
@@ -235,6 +237,9 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
     .bind(&issued.pem)
     .execute(&mut *tx)
     .await?;
+    // New hardware for a known Station starts empty: queue each active
+    // account's recent mail for it (none for a new Station).
+    let queued = crate::mail::queue::fill_station(&mut tx, station_id).await?;
     audit::record(
         &mut *tx,
         "stations",
@@ -245,6 +250,7 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
             "station_id": station_id,
             "serial": issued.serial_hex,
             "revoked_previous": revoked_previous,
+            "queued": queued,
         }),
     )
     .await?;
@@ -282,12 +288,41 @@ pub async fn reject(db: &PgPool, id: Uuid) -> Result<(), StationsError> {
     Ok(())
 }
 
+/// Operator bulk decision: reject every pending registration. Returns how
+/// many were rejected; records one audit event when any were.
+pub async fn reject_all_pending(db: &PgPool) -> Result<u64, StationsError> {
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE station_registrations SET status = 'rejected', decided_at = now() \
+         WHERE status = 'pending'",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        audit::record(
+            &mut *tx,
+            "stations",
+            "registration.rejected_all_pending",
+            None,
+            serde_json::json!({ "registrations": n }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
 /// Revoke every certificate of a Station (lost or retired hardware).
 pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> {
     let call_sign = station_name(call_sign)?;
     let mut tx = db.begin().await?;
+    // Lock the Station row before revoking, as `renew::renew` does before
+    // issuing. A renewal in progress then commits first and its new
+    // certificate is revoked here too, or it starts after this and finds the
+    // old certificate revoked.
     let station_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1")
+        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1 FOR UPDATE")
             .bind(&call_sign)
             .fetch_optional(&mut *tx)
             .await?;
@@ -300,16 +335,70 @@ pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> 
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Without a certificate the Station cannot collect its mail: cancel
+    // what is queued for it (ADR-015). Approving it again refills the
+    // window (`approve`).
+    let cancelled = crate::mail::queue::cancel(
+        &mut tx,
+        station_id,
+        None,
+        crate::mail::queue::CancelReason::Revoked,
+    )
+    .await?;
     audit::record(
         &mut *tx,
         "stations",
         "station.revoked",
         Some(&station_id.to_string()),
-        serde_json::json!({ "call_sign": call_sign, "certificates": n }),
+        serde_json::json!({ "call_sign": call_sign, "certificates": n, "cancelled": cancelled }),
     )
     .await?;
     tx.commit().await?;
     Ok(n)
+}
+
+/// Disable or re-enable a Station. A disabled Station cannot identify on
+/// the mutual-TLS listener and is skipped by delivery; its certificates and
+/// grants are kept. Returns `false` if it was already in that state.
+pub async fn set_disabled(
+    db: &PgPool,
+    call_sign: &str,
+    disabled: bool,
+) -> Result<bool, StationsError> {
+    let call_sign = station_name(call_sign)?;
+    let mut tx = db.begin().await?;
+    let station_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1 FOR UPDATE")
+            .bind(&call_sign)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let station_id = station_id.ok_or(StationsError::NoStation)?;
+    let changed = sqlx::query(if disabled {
+        "UPDATE stations SET disabled_at = now() WHERE id = $1 AND disabled_at IS NULL"
+    } else {
+        "UPDATE stations SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL"
+    })
+    .bind(station_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if changed {
+        audit::record(
+            &mut *tx,
+            "stations",
+            if disabled {
+                "station.disabled"
+            } else {
+                "station.enabled"
+            },
+            Some(&station_id.to_string()),
+            serde_json::json!({ "call_sign": call_sign }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,6 +408,10 @@ pub struct StationIdentity {
     pub certificate_serial: String,
     #[serde(with = "time::serde::rfc3339")]
     pub certificate_not_after: OffsetDateTime,
+    /// This certificate is a renewal and the certificate it replaced is still
+    /// live: the caller retires that one (`renew::complete_on_first_use`).
+    #[serde(skip)]
+    pub predecessor_live: bool,
 }
 
 /// Resolve a verified client certificate to a Station. `None` if the
@@ -327,8 +420,10 @@ pub async fn identify(
     db: &PgPool,
     cert_sha256: &[u8; 32],
 ) -> Result<Option<StationIdentity>, sqlx::Error> {
-    let row: Option<(Uuid, String, String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT s.id, s.call_sign, c.serial_hex, c.not_after \
+    let row: Option<(Uuid, String, String, OffsetDateTime, bool)> = sqlx::query_as(
+        "SELECT s.id, s.call_sign, c.serial_hex, c.not_after, \
+                EXISTS (SELECT 1 FROM station_certificates p \
+                        WHERE p.sha256 = c.renewed_from AND p.revoked_at IS NULL) \
          FROM station_certificates c JOIN stations s ON s.id = c.station_id \
          WHERE c.sha256 = $1 AND c.revoked_at IS NULL \
            AND c.not_before <= now() AND c.not_after > now() AND s.disabled_at IS NULL",
@@ -337,11 +432,14 @@ pub async fn identify(
     .fetch_optional(db)
     .await?;
     Ok(row.map(
-        |(station_id, call_sign, certificate_serial, certificate_not_after)| StationIdentity {
-            station_id,
-            call_sign,
-            certificate_serial,
-            certificate_not_after,
+        |(station_id, call_sign, certificate_serial, certificate_not_after, predecessor_live)| {
+            StationIdentity {
+                station_id,
+                call_sign,
+                certificate_serial,
+                certificate_not_after,
+                predecessor_live,
+            }
         },
     ))
 }

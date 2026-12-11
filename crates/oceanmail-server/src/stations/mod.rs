@@ -9,6 +9,8 @@
 
 pub mod api;
 pub mod ca;
+pub mod limit;
+pub mod renew;
 pub mod store;
 pub mod telemetry;
 pub mod tls;

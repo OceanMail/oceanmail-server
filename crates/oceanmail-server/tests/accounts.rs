@@ -50,7 +50,10 @@ async fn login_me_logout(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(acct.name, "bob");
-    let app = router(AppState { db: pool });
+    let app = router(AppState {
+        db: pool,
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
 
     let token = login(&app, "BOB").await;
     let (s, me) = call(&app, authed("GET", "/v0/me", &token)).await;
@@ -74,7 +77,10 @@ async fn every_login_failure_looks_the_same(pool: PgPool) {
         .await
         .unwrap();
     store::disable(&pool, "carol").await.unwrap();
-    let app = router(AppState { db: pool });
+    let app = router(AppState {
+        db: pool,
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
 
     for (name, pw) in [
         ("bob", "wrong password!!"),
@@ -90,7 +96,10 @@ async fn every_login_failure_looks_the_same(pool: PgPool) {
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn unauthenticated_requests_are_refused(pool: PgPool) {
-    let app = router(AppState { db: pool });
+    let app = router(AppState {
+        db: pool,
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let (s, _) = call(&app, Request::get("/v0/me").body(Body::empty()).unwrap()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     for bad in [
@@ -113,7 +122,10 @@ async fn disabling_revokes_live_sessions(pool: PgPool) {
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await
         .unwrap();
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let token = login(&app, "bob").await;
     store::disable(&pool, "bob").await.unwrap();
     let (s, _) = call(&app, authed("GET", "/v0/me", &token)).await;
@@ -125,7 +137,10 @@ async fn expired_sessions_are_refused(pool: PgPool) {
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await
         .unwrap();
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let token = login(&app, "bob").await;
     sqlx::query("UPDATE account_sessions SET expires_at = now() - interval '1 second'")
         .execute(&pool)
@@ -157,6 +172,53 @@ async fn throttles_after_repeated_failures(pool: PgPool) {
         .await
         .unwrap();
     assert!(store::login(&pool, "bob", PW, None).await.is_ok());
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn concurrent_logins_cannot_exceed_the_throttle(pool: PgPool) {
+    store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    // One failure short of the limit, then a burst with the right password:
+    // only an attempt counted before the others may get through.
+    for _ in 0..store::MAX_FAILURES - 1 {
+        assert!(
+            store::login(&pool, "bob", "wrong password!!", None)
+                .await
+                .is_err()
+        );
+    }
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let pool = pool.clone();
+        burst.spawn(async move { store::login(&pool, "bob", PW, None).await.is_ok() });
+    }
+    let mut accepted = 0;
+    while let Some(ok) = burst.join_next().await {
+        accepted += usize::from(ok.unwrap());
+    }
+    assert!(accepted <= 1, "{accepted} logins got past the throttle");
+    // Only wrong passwords count as failures, as before.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, store::MAX_FAILURES - 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_successful_login_does_not_count_as_a_failure(pool: PgPool) {
+    store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    for _ in 0..2 * store::MAX_FAILURES {
+        assert!(store::login(&pool, "bob", PW, None).await.is_ok());
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
