@@ -247,6 +247,24 @@ async fn bob_with_totp(pool: &PgPool, app: &Router) -> (String, Vec<u8>, Vec<Str
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_missing_second_factor_is_audited(pool: PgPool) {
+    let app = router(AppState { db: pool.clone() });
+    bob_with_totp(&pool, &app).await;
+    assert!(matches!(
+        store::login(&pool, "bob", PW, None).await,
+        Err(AccountsError::MfaRequired)
+    ));
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE domain = 'accounts' \
+         AND action = 'login.mfa_required'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn recovery_codes_are_single_use_and_regenerate(pool: PgPool) {
     let app = router(AppState { db: pool.clone() });
     let (token, secret, codes) = bob_with_totp(&pool, &app).await;
@@ -333,4 +351,47 @@ async fn recovery_codes_are_single_use_and_regenerate(pool: PgPool) {
         .unwrap();
     assert_eq!(left, 0);
     assert!(store::login(&pool, "bob", PW, None).await.is_ok());
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn concurrent_confirmations_enable_totp_once(pool: PgPool) {
+    let bob = store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let e = store::totp_enroll(&pool, bob).await.unwrap();
+    let secret = secret_from_b32(&e.secret_base32);
+    let code = code_at(&secret, 0);
+
+    // The same valid code sent many times at once: exactly one confirmation
+    // wins, and only its recovery codes are stored.
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (pool, code) = (pool.clone(), code.clone());
+        set.spawn(async move { store::totp_confirm(&pool, bob, &code).await });
+    }
+    let mut won = Vec::new();
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            Ok(codes) => won.push(codes),
+            Err(AccountsError::TotpAlreadyEnabled) => {}
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+    assert_eq!(won.len(), 1, "{} confirmations succeeded", won.len());
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM account_recovery_codes WHERE account_id = $1")
+            .bind(bob)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, won[0].len() as i64);
+    let enabled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'totp.enabled' AND subject = $1",
+    )
+    .bind(bob.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled, 1);
 }

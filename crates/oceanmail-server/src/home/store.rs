@@ -400,6 +400,10 @@ async fn touch(
     .map(|_| ())
 }
 
+/// End the grant and cancel the mail still queued for the account at that
+/// Station (ADR-015 section 5). The grant is updated first: a delivery
+/// holds `FOR SHARE` on the grant, so this waits for one in flight, and the
+/// cancel that follows sees its queued row.
 async fn depart(
     tx: &mut Transaction<'_, Postgres>,
     account_id: Uuid,
@@ -415,6 +419,13 @@ async fn depart(
     .bind(station_id)
     .bind(at)
     .execute(&mut **tx)
+    .await?;
+    crate::mail::queue::cancel(
+        tx,
+        station_id,
+        Some(account_id),
+        crate::mail::queue::CancelReason::Departed,
+    )
     .await
     .map(|_| ())
 }
@@ -434,31 +445,47 @@ async fn station_id(
 }
 
 /// The account holder confirms a pending join (option A of #11). A pending
-/// join older than [`PENDING_GRANT_TTL`] cannot be confirmed.
+/// join older than [`PENDING_GRANT_TTL`] cannot be confirmed. A grant that
+/// becomes active queues the account's recent mail for the Station (ADR-015
+/// section 4); confirming an active grant again changes nothing.
 pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
     let station_id = station_id(&mut tx, call_sign).await?;
-    let n = sqlx::query(
-        "UPDATE account_station_grants SET status = 'active', confirmed_at = now(), \
-           updated_at = now() \
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM account_station_grants \
          WHERE account_id = $1 AND station_id = $2 \
-           AND (status = 'active' OR (status = 'pending' AND claimed_at > $3))",
+           AND (status <> 'pending' OR claimed_at > $3) FOR UPDATE",
     )
     .bind(account_id)
     .bind(station_id)
     .bind(pending_cutoff())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let activated = match status.as_deref() {
+        Some("pending") => true,
+        Some("active") => false,
+        _ => return Err(HomeError::NoGrant),
+    };
+    sqlx::query(
+        "UPDATE account_station_grants SET status = 'active', confirmed_at = now(), \
+           updated_at = now() \
+         WHERE account_id = $1 AND station_id = $2",
+    )
+    .bind(account_id)
+    .bind(station_id)
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(HomeError::NoGrant);
-    }
+    .await?;
+    let queued = if activated {
+        crate::mail::queue::fill(&mut tx, account_id, station_id).await?
+    } else {
+        0
+    };
     audit::record(
         &mut *tx,
         "home",
         "grant.confirmed",
         Some(&account_id.to_string()),
-        serde_json::json!({ "station_id": station_id }),
+        serde_json::json!({ "station_id": station_id, "queued": queued }),
     )
     .await?;
     tx.commit().await?;
@@ -574,6 +601,8 @@ pub async fn grants_for_station(db: &PgPool, station_id: Uuid) -> Result<Vec<Gra
 /// The delivery set: call signs of Stations where the account holds an
 /// active grant on an enabled Station. Inbound mail for the account goes to
 /// each of these (and always stays at the Server, the account home).
+/// `mail::store::deliver_inbound` queues to the same set in SQL; this is the
+/// readable form for the holder and operator views and tests.
 pub async fn delivery_stations(db: &PgPool, account_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT s.call_sign FROM account_station_grants g JOIN stations s ON s.id = g.station_id \

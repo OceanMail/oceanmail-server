@@ -3,6 +3,8 @@
 //! - `POST /v0/stations/registrations` (no client certificate needed)
 //! - `GET  /v0/stations/registrations/{id}` (poll token as Bearer)
 //! - `GET  /v0/station/whoami` (registered client certificate required)
+//! - `POST /v0/station/certificate/renew` (current client certificate and a
+//!   new CSR; see [`super::renew`])
 
 use std::sync::Arc;
 
@@ -17,6 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::StationCa;
+use super::renew::{self, RenewError};
 use super::store::{self, StationIdentity, StationsError};
 use super::tls::StationPeer;
 
@@ -32,6 +35,7 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/stations/registrations", post(register))
         .route("/v0/stations/registrations/{id}", get(poll))
         .route("/v0/station/whoami", get(whoami))
+        .route("/v0/station/certificate/renew", post(renew_certificate))
         .merge(crate::home::api::station_router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         // Telemetry batches carry their own, larger limit.
@@ -66,6 +70,14 @@ impl FromRequestParts<StationState> for AuthenticatedStation {
             Ok(Some(id)) => {
                 if let Err(e) = store::touch_last_seen(&state.db, id.station_id).await {
                     tracing::warn!(error = %e, "could not record Station last contact");
+                }
+                // First use of a renewed certificate retires the one it
+                // replaced. On failure the old one stays live until it
+                // expires or the next request retries this.
+                if id.predecessor_live
+                    && let Err(e) = renew::complete_on_first_use(&state.db, &sha).await
+                {
+                    tracing::error!(error = %e, "could not retire a renewed Station certificate");
                 }
                 Ok(Self(id))
             }
@@ -152,4 +164,52 @@ async fn poll(
 
 async fn whoami(AuthenticatedStation(id): AuthenticatedStation) -> Json<StationIdentity> {
     Json(id)
+}
+
+#[derive(Deserialize)]
+struct RenewRequest {
+    csr_pem: String,
+}
+
+#[derive(Serialize)]
+struct NotDueBody {
+    error: String,
+    #[serde(with = "time::serde::rfc3339")]
+    renewable_from: time::OffsetDateTime,
+}
+
+/// Renew the client certificate this request was made with. The Station
+/// stores the returned certificate and uses it from its next connection; the
+/// old one is revoked on that first use.
+async fn renew_certificate(
+    State(s): State<StationState>,
+    AuthenticatedStation(_): AuthenticatedStation,
+    ConnectInfo(peer): ConnectInfo<StationPeer>,
+    Json(req): Json<RenewRequest>,
+) -> Response {
+    // AuthenticatedStation has already required a certificate.
+    let Some(sha) = peer.cert_sha256 else {
+        return err(StatusCode::UNAUTHORIZED, "client certificate required");
+    };
+    match renew::renew(&s.db, &s.ca, &sha, &req.csr_pem).await {
+        Ok(r) => ([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response(),
+        Err(RenewError::NotCurrent) => err(
+            StatusCode::FORBIDDEN,
+            "certificate not registered or revoked",
+        ),
+        Err(e @ RenewError::NotDue { renewable_from }) => (
+            StatusCode::CONFLICT,
+            Json(NotDueBody {
+                error: e.to_string(),
+                renewable_from,
+            }),
+        )
+            .into_response(),
+        Err(RenewError::TooMany) => err(StatusCode::TOO_MANY_REQUESTS, "try again later"),
+        Err(e @ RenewError::BadCsr) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e) => {
+            tracing::error!(error = %e, "certificate renewal failed");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
