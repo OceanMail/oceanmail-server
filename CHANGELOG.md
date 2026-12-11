@@ -24,6 +24,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - `OCEANMAIL_LISTEN` must now be a loopback address. The client API is plaintext HTTP, so configuration refuses a non-loopback address (the same rule as `OCEANMAIL_LMTP_LISTEN`) instead of serving passwords, tokens and mail in clear.
 
+### Security
+
+- Login throttling: each attempt is recorded before the password is checked, so concurrent attempts count against the same 10-per-15-minutes limit. A login refused for a missing TOTP code is audited as `login.mfa_required`.
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.
