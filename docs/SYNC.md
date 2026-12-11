@@ -59,8 +59,8 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
   the queue follow grant changes (cancel on departure or revocation, fill on activation
   within a per-Station window); under ADR-027 its fill reads the mailcow mailbox (#36)
   instead of `mailbox_messages`. This note does not restate those rules.
-- **Transfer to Stations** is not implemented and waits on the OCP and transfer work in
-  the project spine.
+- **Transfer to Stations** is not implemented. It will use a standard Internet protocol
+  over the ADR-023 mutual-TLS identity, to be chosen (ADR-025 point 4); it is never OCP.
 - **Flag changes** (seen, flagged, deleted-flag) made in mailcow: open. The queue holds
   whole messages today; whether flag changes travel as queue rows of their own kind, or as
   a per-Station sync cursor, is not decided.

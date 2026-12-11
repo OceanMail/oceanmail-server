@@ -30,6 +30,8 @@ pub struct LmtpConfig {
     pub hostname: String,
     pub mail_domain: String,
     pub max_message_bytes: usize,
+    /// Seals stored messages (`super::crypto`).
+    pub mail_key: super::crypto::MailKey,
 }
 
 /// Accept LMTP sessions until `stop` turns true.
@@ -226,6 +228,7 @@ where
                     } else {
                         match store::deliver_inbound(
                             db,
+                            &cfg.mail_key,
                             rcpt.account_id,
                             &sender,
                             &rcpt.address,

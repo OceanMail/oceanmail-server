@@ -95,9 +95,16 @@ async fn a_disabled_station_cannot_identify_or_receive_mail(pool: PgPool) {
     assert!(store::identify(&pool, &cert).await.unwrap().is_none());
     let st = store::status(&pool).await.unwrap();
     assert!(st[0].disabled);
-    let m = mail::deliver_inbound(&pool, bob, "a@example.org", "bob@oceanmail.test", b"x")
-        .await
-        .unwrap();
+    let m = mail::deliver_inbound(
+        &pool,
+        &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+        bob,
+        "a@example.org",
+        "bob@oceanmail.test",
+        b"x",
+    )
+    .await
+    .unwrap();
     assert!(queued_for(&pool, m).await.is_empty());
     assert_eq!(audited(&pool, "station.disabled", id).await, 1);
 
@@ -105,9 +112,16 @@ async fn a_disabled_station_cannot_identify_or_receive_mail(pool: PgPool) {
     assert!(store::set_disabled(&pool, "kd7abc", false).await.unwrap());
     assert!(!store::set_disabled(&pool, "kd7abc", false).await.unwrap());
     assert!(store::identify(&pool, &cert).await.unwrap().is_some());
-    let m = mail::deliver_inbound(&pool, bob, "a@example.org", "bob@oceanmail.test", b"y")
-        .await
-        .unwrap();
+    let m = mail::deliver_inbound(
+        &pool,
+        &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+        bob,
+        "a@example.org",
+        "bob@oceanmail.test",
+        b"y",
+    )
+    .await
+    .unwrap();
     assert_eq!(queued_for(&pool, m).await, vec![id]);
     assert_eq!(audited(&pool, "station.enabled", id).await, 1);
 

@@ -542,3 +542,127 @@ async fn statusz_reports_the_listener_certificate() {
     assert!(s["last_rotation_success_at"].is_string(), "{s}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fill the pending queue to the cap with rows created `age_days` ago.
+async fn fill_pending(pool: &PgPool, age_days: i32) {
+    sqlx::query(
+        "INSERT INTO station_registrations \
+           (id, call_sign, csr_pem, csr_sha256, poll_token_sha256, created_at) \
+         SELECT gen_random_uuid(), 'kd7abc', 'x', \
+           sha256(convert_to('csr' || i, 'UTF8')), sha256(convert_to('poll' || i, 'UTF8')), \
+           now() - make_interval(days => $2) \
+         FROM generate_series(1, $1) AS i",
+    )
+    .bind(store::MAX_PENDING)
+    .bind(age_days)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn pending_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM station_registrations WHERE status = 'pending'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_full_pending_queue_is_refused_and_drains_by_retention(pool: PgPool) {
+    use oceanmail_server::retention::{self, RetentionConfig};
+    let (_k, csr) = station_key_and_csr();
+
+    fill_pending(&pool, 8).await;
+    assert!(matches!(
+        store::request(&pool, "kd7abc", &csr).await,
+        Err(StationsError::Busy)
+    ));
+
+    // Pending requests older than the retention period are removed, so the
+    // queue cannot stay full without an operator.
+    let now = time::OffsetDateTime::now_utc();
+    retention::run_once(&pool, &RetentionConfig::default(), now)
+        .await
+        .unwrap();
+    assert_eq!(pending_count(&pool).await, 0);
+    let fresh = store::request(&pool, "kd7abc", &csr).await.unwrap();
+
+    // A request newer than the period stays.
+    retention::run_once(&pool, &RetentionConfig::default(), now)
+        .await
+        .unwrap();
+    assert_eq!(pending_count(&pool).await, 1);
+    assert!(store::reject(&pool, fresh.id).await.is_ok());
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn registration_requests_are_limited_per_source_address(pool: PgPool) {
+    let dir = tmp_ca_dir();
+    let ca = Arc::new(StationCa::init(&dir).unwrap());
+    let addr = start(pool.clone(), ca.clone()).await;
+    let limit = oceanmail_server::stations::limit::PER_SOURCE;
+
+    for i in 0..limit {
+        let (_k, csr) = station_key_and_csr();
+        let (status, _) = request(
+            addr,
+            &ca,
+            None,
+            "POST",
+            "/v0/stations/registrations",
+            None,
+            Some(json!({ "call_sign": format!("kd7a{i:02}"), "csr_pem": csr })),
+        )
+        .await;
+        assert_eq!(status, 202, "request {i}");
+    }
+    let (_k, csr) = station_key_and_csr();
+    let (status, body) = request(
+        addr,
+        &ca,
+        None,
+        "POST",
+        "/v0/stations/registrations",
+        None,
+        Some(json!({ "call_sign": "kd7zzz", "csr_pem": csr })),
+    )
+    .await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"], "try again later");
+    assert_eq!(pending_count(&pool).await, i64::from(limit));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn the_operator_can_reject_every_pending_registration_at_once(pool: PgPool) {
+    let dir = tmp_ca_dir();
+    let ca = StationCa::init(&dir).unwrap();
+    let (_k, csr) = station_key_and_csr();
+    let keep = store::request(&pool, "kd7abc", &csr).await.unwrap();
+    store::approve(&pool, &ca, keep.id).await.unwrap();
+    fill_pending(&pool, 0).await;
+
+    assert_eq!(
+        store::reject_all_pending(&pool).await.unwrap(),
+        u64::try_from(store::MAX_PENDING).unwrap()
+    );
+    assert_eq!(pending_count(&pool).await, 0);
+    assert_eq!(store::reject_all_pending(&pool).await.unwrap(), 0);
+    // The approved registration is untouched.
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM station_registrations WHERE id = $1")
+            .bind(keep.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "approved");
+    // One audit event for the bulk decision, none for the empty run.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'registration.rejected_all_pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

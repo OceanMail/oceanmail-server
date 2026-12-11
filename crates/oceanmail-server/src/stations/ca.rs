@@ -109,7 +109,7 @@ fn write_private(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn check_owner_only(path: &Path, what: &str) -> io::Result<()> {
+pub(crate) fn check_owner_only(path: &Path, what: &str) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)?.permissions().mode();
     if mode & 0o077 != 0 {
@@ -125,7 +125,7 @@ fn check_owner_only(path: &Path, what: &str) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_path: &Path, _what: &str) -> io::Result<()> {
+pub(crate) fn check_owner_only(_path: &Path, _what: &str) -> io::Result<()> {
     Ok(())
 }
 

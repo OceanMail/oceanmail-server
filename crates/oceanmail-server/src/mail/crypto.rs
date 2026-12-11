@@ -1,0 +1,329 @@
+//! At-rest encryption of the Wharf's stored mail (oceanmail-server #22,
+//! ADR-019, ADR-009).
+//!
+//! Each account has a random 256-bit content key. It is stored only wrapped
+//! (AES-256-GCM) by the Wharf mail key, which is read from an owner-only file
+//! at start (`OCEANMAIL_MAIL_KEY_FILE`). The message body and the envelope
+//! sender and recipient are sealed with the account's content key. Every
+//! sealed value is `nonce (12 bytes) || ciphertext || tag`, and its
+//! associated data binds it to its row and field, so values cannot be moved
+//! between messages, accounts or columns.
+//!
+//! Key custody: lab only. The Wharf mail key is a Server key on disk under
+//! owner question Q25 (ADR-027 decision 3) until the HSM custody decision.
+//! The never-deleted copy itself lives in mailcow (ADR-027 decision 5) and is
+//! protected there by mailcow's own Dovecot `mail_crypt`.
+
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use uuid::Uuid;
+
+/// Bytes in a key (AES-256).
+pub const KEY_LEN: usize = 32;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    #[error("random number generator failed")]
+    Rng,
+    #[error("sealed value failed authentication")]
+    Open,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum KeyFileError {
+    #[error("OCEANMAIL_MAIL_KEY_FILE is not set; create one with `oceanmail-server mail-key init`")]
+    NotSet,
+    #[error("mail key file {path}: {source}")]
+    Io { path: String, source: io::Error },
+    #[error("mail key file {0} must hold exactly 64 hex digits (a 256-bit key)")]
+    Format(String),
+    #[error("mail key file {0} already exists; refusing to overwrite it")]
+    Exists(String),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+}
+
+/// The Wharf mail key that wraps every account content key. Cheap to clone.
+#[derive(Clone)]
+pub struct MailKey(Arc<LessSafeKey>);
+
+impl fmt::Debug for MailKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MailKey(..)")
+    }
+}
+
+/// An account's content key, unwrapped for one operation.
+pub struct ContentKey(LessSafeKey);
+
+fn aead_key(bytes: &[u8; KEY_LEN]) -> LessSafeKey {
+    // A 32-byte slice is always a valid AES-256 key.
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).expect("AES-256 key length"))
+}
+
+fn random<const N: usize>() -> Result<[u8; N], CryptoError> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|_| CryptoError::Rng)?;
+    Ok(b)
+}
+
+fn seal(key: &LessSafeKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let nonce: [u8; NONCE_LEN] = random()?;
+    let mut buf = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(aad),
+        &mut buf,
+    )
+    .map_err(|_| CryptoError::Rng)?;
+    let mut out = Vec::with_capacity(NONCE_LEN + buf.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&buf);
+    Ok(out)
+}
+
+fn open(key: &LessSafeKey, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if sealed.len() < NONCE_LEN + AES_256_GCM.tag_len() {
+        return Err(CryptoError::Open);
+    }
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::Open)?;
+    let mut buf = ct.to_vec();
+    let len = key
+        .open_in_place(nonce, Aad::from(aad), &mut buf)
+        .map_err(|_| CryptoError::Open)?
+        .len();
+    buf.truncate(len);
+    Ok(buf)
+}
+
+fn aad(label: &str, ids: &[Uuid]) -> Vec<u8> {
+    let mut a = Vec::with_capacity(label.len() + 16 * ids.len());
+    a.extend_from_slice(label.as_bytes());
+    for id in ids {
+        a.extend_from_slice(id.as_bytes());
+    }
+    a
+}
+
+/// Which sealed field of a stored message.
+#[derive(Clone, Copy)]
+pub enum Field {
+    Raw,
+    EnvelopeFrom,
+    EnvelopeRcpt,
+}
+
+impl Field {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "oceanmail mail raw v1",
+            Self::EnvelopeFrom => "oceanmail mail envelope_from v1",
+            Self::EnvelopeRcpt => "oceanmail mail envelope_rcpt v1",
+        }
+    }
+}
+
+impl MailKey {
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(Arc::new(aead_key(&bytes)))
+    }
+
+    /// Load the key from an owner-only file of 64 hex digits.
+    pub fn load(path: &Path) -> Result<Self, KeyFileError> {
+        let p = path.display().to_string();
+        crate::stations::ca::check_owner_only(path, "mail key file").map_err(|source| {
+            KeyFileError::Io {
+                path: p.clone(),
+                source,
+            }
+        })?;
+        let text = fs::read_to_string(path).map_err(|source| KeyFileError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        let hex = text.trim();
+        if hex.len() != 2 * KEY_LEN || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(KeyFileError::Format(p));
+        }
+        let mut bytes = [0u8; KEY_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                .map_err(|_| KeyFileError::Format(p.clone()))?;
+        }
+        Ok(Self::from_bytes(bytes))
+    }
+
+    /// Load the key named by the configuration. Serving without one is
+    /// refused (fail closed): mail is never stored unsealed.
+    pub fn from_config(config: &crate::config::Config) -> Result<Self, KeyFileError> {
+        match &config.mail_key_file {
+            None => Err(KeyFileError::NotSet),
+            Some(p) => Self::load(p),
+        }
+    }
+
+    /// Write a new random key to `path` (mode 0600). Refuses to overwrite.
+    pub fn init(path: &Path) -> Result<(), KeyFileError> {
+        let p = path.display().to_string();
+        let bytes: [u8; KEY_LEN] = random()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                KeyFileError::Exists(p.clone())
+            } else {
+                KeyFileError::Io {
+                    path: p.clone(),
+                    source,
+                }
+            }
+        })?;
+        let hex = crate::stations::ca::hex(&bytes);
+        file.write_all(format!("{hex}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|source| KeyFileError::Io { path: p, source })
+    }
+
+    /// A new random content key for `account_id`, returned wrapped.
+    pub fn new_wrapped_content_key(&self, account_id: Uuid) -> Result<Vec<u8>, CryptoError> {
+        let k: [u8; KEY_LEN] = random()?;
+        seal(
+            &self.0,
+            &aad("oceanmail account content key v1", &[account_id]),
+            &k,
+        )
+    }
+
+    /// Unwrap `account_id`'s content key.
+    pub fn content_key(&self, account_id: Uuid, wrapped: &[u8]) -> Result<ContentKey, CryptoError> {
+        let k = open(
+            &self.0,
+            &aad("oceanmail account content key v1", &[account_id]),
+            wrapped,
+        )?;
+        let bytes: [u8; KEY_LEN] = k.as_slice().try_into().map_err(|_| CryptoError::Open)?;
+        Ok(ContentKey(aead_key(&bytes)))
+    }
+}
+
+impl ContentKey {
+    pub fn seal(
+        &self,
+        field: Field,
+        account_id: Uuid,
+        message_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        seal(
+            &self.0,
+            &aad(field.label(), &[account_id, message_id]),
+            plaintext,
+        )
+    }
+
+    pub fn open(
+        &self,
+        field: Field,
+        account_id: Uuid,
+        message_id: Uuid,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        open(
+            &self.0,
+            &aad(field.label(), &[account_id, message_id]),
+            sealed,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_binding() {
+        let wharf = MailKey::from_bytes([7; KEY_LEN]);
+        let (a, b, m, n) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let wrapped = wharf.new_wrapped_content_key(a).unwrap();
+        let ck = wharf.content_key(a, &wrapped).unwrap();
+        let sealed = ck
+            .seal(Field::Raw, a, m, b"Subject: hi\r\n\r\nbody")
+            .unwrap();
+        assert!(!sealed.windows(4).any(|w| w == b"body"));
+        assert_eq!(
+            ck.open(Field::Raw, a, m, &sealed).unwrap(),
+            b"Subject: hi\r\n\r\nbody"
+        );
+        // Bound to account, message and field.
+        assert!(ck.open(Field::Raw, a, n, &sealed).is_err());
+        assert!(ck.open(Field::Raw, b, m, &sealed).is_err());
+        assert!(ck.open(Field::EnvelopeFrom, a, m, &sealed).is_err());
+        // The wrapped key is bound to its account and to the Wharf key.
+        assert!(wharf.content_key(b, &wrapped).is_err());
+        let other = MailKey::from_bytes([8; KEY_LEN]);
+        assert!(other.content_key(a, &wrapped).is_err());
+        // Tampering is detected; short input is refused.
+        let mut bad = sealed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(ck.open(Field::Raw, a, m, &bad).is_err());
+        assert!(ck.open(Field::Raw, a, m, &sealed[..10]).is_err());
+        // Two seals of the same plaintext differ (random nonce).
+        assert_ne!(
+            sealed,
+            ck.seal(Field::Raw, a, m, b"Subject: hi\r\n\r\nbody")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn serving_without_a_mail_key_is_refused() {
+        let c = crate::config::Config::from_lookup(|k| {
+            (k == "OCEANMAIL_DATABASE_URL").then(|| "postgres://x/y".to_owned())
+        })
+        .unwrap();
+        assert!(matches!(
+            MailKey::from_config(&c),
+            Err(KeyFileError::NotSet)
+        ));
+    }
+
+    #[test]
+    fn key_file_init_load_and_refusals() {
+        let dir = std::env::temp_dir().join(format!("om-mail-key-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mail.key");
+        MailKey::init(&path).unwrap();
+        assert!(matches!(MailKey::init(&path), Err(KeyFileError::Exists(_))));
+        let k = MailKey::load(&path).unwrap();
+        let a = Uuid::new_v4();
+        let w = k.new_wrapped_content_key(a).unwrap();
+        assert!(MailKey::load(&path).unwrap().content_key(a, &w).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(MailKey::load(&path).is_err(), "group/other readable");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(&path, "abcd").unwrap();
+        assert!(matches!(MailKey::load(&path), Err(KeyFileError::Format(_))));
+        assert!(MailKey::load(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

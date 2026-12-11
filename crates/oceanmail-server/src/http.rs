@@ -16,6 +16,8 @@ use crate::stations::ca::{ServerCertResolver, ServerCertStatus};
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    /// Wraps the account content keys of stored mail (`mail::crypto`).
+    pub mail_key: crate::mail::crypto::MailKey,
 }
 
 pub fn router(state: AppState) -> Router {

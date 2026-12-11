@@ -12,7 +12,9 @@ use crate::accounts::token;
 use crate::audit;
 
 /// Refuse new registration requests while this many are pending, so an
-/// unauthenticated caller cannot fill the database.
+/// unauthenticated caller cannot fill the database. Pending requests also
+/// expire (see `crate::retention`) and each source address is limited (see
+/// `super::limit`), so the queue cannot be held full.
 pub const MAX_PENDING: i64 = 1000;
 /// Largest CSR accepted, in bytes of PEM.
 pub const MAX_CSR_PEM: usize = 8 * 1024;
@@ -235,6 +237,9 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
     .bind(&issued.pem)
     .execute(&mut *tx)
     .await?;
+    // New hardware for a known Station starts empty: queue each active
+    // account's recent mail for it (none for a new Station).
+    let queued = crate::mail::queue::fill_station(&mut tx, station_id).await?;
     audit::record(
         &mut *tx,
         "stations",
@@ -245,6 +250,7 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
             "station_id": station_id,
             "serial": issued.serial_hex,
             "revoked_previous": revoked_previous,
+            "queued": queued,
         }),
     )
     .await?;
@@ -282,6 +288,31 @@ pub async fn reject(db: &PgPool, id: Uuid) -> Result<(), StationsError> {
     Ok(())
 }
 
+/// Operator bulk decision: reject every pending registration. Returns how
+/// many were rejected; records one audit event when any were.
+pub async fn reject_all_pending(db: &PgPool) -> Result<u64, StationsError> {
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE station_registrations SET status = 'rejected', decided_at = now() \
+         WHERE status = 'pending'",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        audit::record(
+            &mut *tx,
+            "stations",
+            "registration.rejected_all_pending",
+            None,
+            serde_json::json!({ "registrations": n }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
 /// Revoke every certificate of a Station (lost or retired hardware).
 pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> {
     let call_sign = station_name(call_sign)?;
@@ -304,12 +335,22 @@ pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> 
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Without a certificate the Station cannot collect its mail: cancel
+    // what is queued for it (ADR-015). Approving it again refills the
+    // window (`approve`).
+    let cancelled = crate::mail::queue::cancel(
+        &mut tx,
+        station_id,
+        None,
+        crate::mail::queue::CancelReason::Revoked,
+    )
+    .await?;
     audit::record(
         &mut *tx,
         "stations",
         "station.revoked",
         Some(&station_id.to_string()),
-        serde_json::json!({ "call_sign": call_sign, "certificates": n }),
+        serde_json::json!({ "call_sign": call_sign, "certificates": n, "cancelled": cancelled }),
     )
     .await?;
     tx.commit().await?;

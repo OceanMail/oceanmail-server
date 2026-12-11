@@ -55,7 +55,10 @@ async fn totp_enroll_login_replay_disable(pool: PgPool) {
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await
         .unwrap();
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let token = store::login(&pool, "bob", PW, None).await.unwrap().token;
 
     let (s, e) = call(&app, "POST", "/v0/me/mfa/totp", Some(&token), Value::Null).await;
@@ -168,7 +171,10 @@ async fn password_change_revokes_other_sessions(pool: PgPool) {
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await
         .unwrap();
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let mine = store::login(&pool, "bob", PW, None).await.unwrap().token;
     let other = store::login(&pool, "bob", PW, None).await.unwrap().token;
 
@@ -248,7 +254,10 @@ async fn bob_with_totp(pool: &PgPool, app: &Router) -> (String, Vec<u8>, Vec<Str
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn a_missing_second_factor_is_audited(pool: PgPool) {
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     bob_with_totp(&pool, &app).await;
     assert!(matches!(
         store::login(&pool, "bob", PW, None).await,
@@ -266,7 +275,10 @@ async fn a_missing_second_factor_is_audited(pool: PgPool) {
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn recovery_codes_are_single_use_and_regenerate(pool: PgPool) {
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let (token, secret, codes) = bob_with_totp(&pool, &app).await;
 
     // Only digests are stored.

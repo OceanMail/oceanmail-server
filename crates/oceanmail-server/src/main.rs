@@ -31,11 +31,13 @@ const USAGE: &str = "usage:
   oceanmail-server retention run
   oceanmail-server account create (person|vessel) NAME   (password on stdin)
   oceanmail-server account disable NAME
+  oceanmail-server mail-key init
   oceanmail-server station-ca init
   oceanmail-server station status
   oceanmail-server station pending
   oceanmail-server station approve REGISTRATION_ID
   oceanmail-server station reject REGISTRATION_ID
+  oceanmail-server station reject-all-pending
   oceanmail-server station revoke CALL_SIGN
   oceanmail-server station disable CALL_SIGN
   oceanmail-server station enable CALL_SIGN";
@@ -72,6 +74,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             accounts::store::disable(&pool, name).await?;
             Ok(())
         }
+        ["mail-key", "init"] => {
+            let path = config
+                .mail_key_file
+                .as_deref()
+                .ok_or("OCEANMAIL_MAIL_KEY_FILE is not set")?;
+            mail::crypto::MailKey::init(path)?;
+            println!("mail key written to {} (lab only, Q25)", path.display());
+            Ok(())
+        }
         ["station-ca", "init"] => {
             let ca = StationCa::init(ca_dir(&config)?)?;
             println!(
@@ -105,6 +116,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             stations::store::reject(&pool, id.parse()?).await?;
             Ok(())
         }
+        ["station", "reject-all-pending"] => {
+            let n = stations::store::reject_all_pending(&pool).await?;
+            println!("{n} pending registration(s) rejected");
+            Ok(())
+        }
         ["station", "revoke", call_sign] => {
             let n = stations::store::revoke(&pool, call_sign).await?;
             println!("{n} certificate(s) revoked");
@@ -133,6 +149,8 @@ fn ca_dir(config: &Config) -> Result<&std::path::Path, &'static str> {
 }
 
 async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail closed: no mail key, no start.
+    let mail_key = mail::crypto::MailKey::from_config(&config)?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|v| *v).await;
@@ -185,6 +203,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
                 hostname: lc.hostname.clone(),
                 mail_domain: lc.mail_domain.clone(),
                 max_message_bytes: lc.max_message_bytes,
+                mail_key: mail_key.clone(),
             };
             Some(tokio::spawn(mail::lmtp::serve(
                 listener,
@@ -208,7 +227,8 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     });
 
-    let app = http::router(http::AppState { db: pool }).merge(http::status_router(station_certs));
+    let app = http::router(http::AppState { db: pool, mail_key })
+        .merge(http::status_router(station_certs));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
     let mut main_task = tokio::spawn(async move {
