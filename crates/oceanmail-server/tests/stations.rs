@@ -244,6 +244,37 @@ async fn a_certificate_from_another_ca_does_not_connect_as_a_station(pool: PgPoo
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_tls12_client_is_refused(pool: PgPool) {
+    let dir = tmp_ca_dir();
+    let ca = Arc::new(StationCa::init(&dir).unwrap());
+    let addr = start(pool, ca.clone()).await;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_der.clone())).unwrap();
+    // rustls has TLS 1.2 compiled in here (sqlx enables it), so this client
+    // really offers TLS 1.2 and only TLS 1.2.
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let Err(err) = connector
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+        .await
+    else {
+        panic!("a TLS 1.2 handshake must fail");
+    };
+    let reason = err.to_string();
+    assert!(
+        reason.contains("ProtocolVersion"),
+        "refused for the protocol version, not something else: {reason}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn replacing_hardware_revokes_the_old_certificate(pool: PgPool) {
     let dir = tmp_ca_dir();
     let ca = StationCa::init(&dir).unwrap();

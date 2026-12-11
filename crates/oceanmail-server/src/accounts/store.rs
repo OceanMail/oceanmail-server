@@ -427,8 +427,18 @@ async fn store_new_recovery_codes(
     db: &PgPool,
     account_id: Uuid,
 ) -> Result<Vec<String>, AccountsError> {
-    let codes = super::recovery::generate().map_err(|_| AccountsError::Rng)?;
     let mut tx = db.begin().await?;
+    let codes = replace_recovery_codes(&mut tx, account_id).await?;
+    tx.commit().await?;
+    Ok(codes)
+}
+
+/// Replace an account's recovery codes inside the caller's transaction.
+async fn replace_recovery_codes(
+    tx: &mut sqlx::PgConnection,
+    account_id: Uuid,
+) -> Result<Vec<String>, AccountsError> {
+    let codes = super::recovery::generate().map_err(|_| AccountsError::Rng)?;
     sqlx::query("DELETE FROM account_recovery_codes WHERE account_id = $1")
         .bind(account_id)
         .execute(&mut *tx)
@@ -441,7 +451,6 @@ async fn store_new_recovery_codes(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(codes)
 }
 
@@ -517,23 +526,45 @@ pub async fn totp_confirm(
     }
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let step = super::totp::verify(&secret, code, now, last).ok_or(AccountsError::BadCode)?;
-    // Codes first: if storing them fails, TOTP is not switched on yet.
-    let codes = store_new_recovery_codes(db, account_id).await?;
-    sqlx::query(
-        "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 WHERE account_id = $1",
+    // Compare-and-set: only one confirmation can switch TOTP on and use this
+    // step, and only for the secret the code was checked against (a restarted
+    // enrollment replaces it). The codes and the switch commit together or
+    // not at all.
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 \
+         WHERE account_id = $1 AND confirmed_at IS NULL AND last_used_step = $3 AND secret = $4",
     )
     .bind(account_id)
     .bind(step)
-    .execute(db)
-    .await?;
+    .bind(last)
+    .bind(&secret)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        // Lost the race: another confirmation won, or enrollment restarted
+        // with a new secret that this code was not made for.
+        let confirmed: Option<Option<OffsetDateTime>> =
+            sqlx::query_scalar("SELECT confirmed_at FROM account_totp WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        return Err(match confirmed {
+            Some(Some(_)) => AccountsError::TotpAlreadyEnabled,
+            _ => AccountsError::BadCode,
+        });
+    }
+    let codes = replace_recovery_codes(&mut tx, account_id).await?;
     audit::record(
-        db,
+        &mut *tx,
         "accounts",
         "totp.enabled",
         Some(&account_id.to_string()),
         serde_json::json!({}),
     )
     .await?;
+    tx.commit().await?;
     Ok(codes)
 }
 
