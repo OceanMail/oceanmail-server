@@ -221,24 +221,42 @@ pub async fn login(
         return Err(AccountsError::LoginRefused);
     };
 
+    // Record this attempt as a failure before counting or verifying, and
+    // count it in. Concurrent attempts each see at least every attempt recorded
+    // before their own, so at most `MAX_FAILURES` can be verified per
+    // window however many arrive at once. A successful attempt removes its
+    // row below; an interrupted one stays counted (fail closed).
     let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
-    let failures: i64 = sqlx::query_scalar(
+    let attempt_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    let attempts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
     )
     .bind(id)
     .bind(since)
     .fetch_one(db)
     .await?;
+    // Failures before this attempt.
+    let failures = attempts - 1;
 
     let ok = tokio::task::spawn_blocking(move || password::verify(&pw_owned, &phc))
         .await
         .map_err(|_| AccountsError::Join)?;
 
-    if !ok {
-        sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
-            .bind(id)
-            .execute(db)
-            .await?;
+    if ok {
+        sqlx::query(
+            "DELETE FROM account_login_failures WHERE ctid = (SELECT ctid FROM \
+             account_login_failures WHERE account_id = $1 AND failed_at = $2 LIMIT 1)",
+        )
+        .bind(id)
+        .bind(attempt_at)
+        .execute(db)
+        .await?;
+    } else {
         sqlx::query("DELETE FROM account_login_failures WHERE account_id = $1 AND failed_at <= $2")
             .bind(id)
             .bind(since)
@@ -267,7 +285,17 @@ pub async fn login(
     // Second factor, when enabled. A wrong code counts as a failed login.
     match check_totp_for_login(db, id, totp_code).await? {
         TotpCheck::NotEnabled | TotpCheck::Ok => {}
-        TotpCheck::Missing => return Err(AccountsError::MfaRequired),
+        TotpCheck::Missing => {
+            audit::record(
+                db,
+                "accounts",
+                "login.mfa_required",
+                Some(&id.to_string()),
+                serde_json::json!({}),
+            )
+            .await?;
+            return Err(AccountsError::MfaRequired);
+        }
         TotpCheck::Wrong => {
             sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
                 .bind(id)
@@ -427,8 +455,18 @@ async fn store_new_recovery_codes(
     db: &PgPool,
     account_id: Uuid,
 ) -> Result<Vec<String>, AccountsError> {
-    let codes = super::recovery::generate().map_err(|_| AccountsError::Rng)?;
     let mut tx = db.begin().await?;
+    let codes = replace_recovery_codes(&mut tx, account_id).await?;
+    tx.commit().await?;
+    Ok(codes)
+}
+
+/// Replace an account's recovery codes inside the caller's transaction.
+async fn replace_recovery_codes(
+    tx: &mut sqlx::PgConnection,
+    account_id: Uuid,
+) -> Result<Vec<String>, AccountsError> {
+    let codes = super::recovery::generate().map_err(|_| AccountsError::Rng)?;
     sqlx::query("DELETE FROM account_recovery_codes WHERE account_id = $1")
         .bind(account_id)
         .execute(&mut *tx)
@@ -441,7 +479,6 @@ async fn store_new_recovery_codes(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(codes)
 }
 
@@ -517,23 +554,45 @@ pub async fn totp_confirm(
     }
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let step = super::totp::verify(&secret, code, now, last).ok_or(AccountsError::BadCode)?;
-    // Codes first: if storing them fails, TOTP is not switched on yet.
-    let codes = store_new_recovery_codes(db, account_id).await?;
-    sqlx::query(
-        "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 WHERE account_id = $1",
+    // Compare-and-set: only one confirmation can switch TOTP on and use this
+    // step, and only for the secret the code was checked against (a restarted
+    // enrollment replaces it). The codes and the switch commit together or
+    // not at all.
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE account_totp SET confirmed_at = now(), last_used_step = $2 \
+         WHERE account_id = $1 AND confirmed_at IS NULL AND last_used_step = $3 AND secret = $4",
     )
     .bind(account_id)
     .bind(step)
-    .execute(db)
-    .await?;
+    .bind(last)
+    .bind(&secret)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        // Lost the race: another confirmation won, or enrollment restarted
+        // with a new secret that this code was not made for.
+        let confirmed: Option<Option<OffsetDateTime>> =
+            sqlx::query_scalar("SELECT confirmed_at FROM account_totp WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        return Err(match confirmed {
+            Some(Some(_)) => AccountsError::TotpAlreadyEnabled,
+            _ => AccountsError::BadCode,
+        });
+    }
+    let codes = replace_recovery_codes(&mut tx, account_id).await?;
     audit::record(
-        db,
+        &mut *tx,
         "accounts",
         "totp.enabled",
         Some(&account_id.to_string()),
         serde_json::json!({}),
     )
     .await?;
+    tx.commit().await?;
     Ok(codes)
 }
 

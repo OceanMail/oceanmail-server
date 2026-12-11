@@ -41,7 +41,7 @@ Environment variables only. Nothing security-relevant has a default.
 | Variable | Default | Meaning |
 |---|---|---|
 | `OCEANMAIL_DATABASE_URL` | none, required | PostgreSQL URL |
-| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address (loopback by default) |
+| `OCEANMAIL_LISTEN` | `127.0.0.1:8080` | HTTP listen address; loopback only (plaintext HTTP) |
 | `OCEANMAIL_DB_MAX_CONNECTIONS` | `10` | pool size, 1 to 1000 |
 | `OCEANMAIL_LOG` | `info` | `tracing` filter |
 | `OCEANMAIL_STATION_CA_DIR` | none | owner-only directory holding the Station CA (`ca.key`, `ca.pem`) |
@@ -75,7 +75,7 @@ The binary applies pending migrations on start.
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
 encrypted (project ADR-009); no non-loopback plaintext listener will be supported for
-those APIs.
+those APIs. Configuration refuses a non-loopback `OCEANMAIL_LISTEN`.
 
 Operator notes for `OCEANMAIL_LISTEN` (the loopback-only client API):
 - Only `127.0.0.0/8` and `[::1]` are accepted. An IPv4-mapped loopback address
@@ -99,10 +99,12 @@ Implements option A of oceanmail-project #47 D3 until the owner decides #35 and 
   They expire after one hour (the ADR-013 Station token lifetime) and are revoked on logout
   or when the account is disabled.
 - **Throttling**: 10 failed logins in 15 minutes refuses further logins for that account,
-  including with the right password, until failures age out.
+  including with the right password, until failures age out. Each attempt is recorded before
+  the password is checked, so concurrent attempts count against the same limit.
 - Every login failure returns the same `401 {"error":"login refused"}`, except that a right
   password on an account with TOTP and no code returns `401 {"error":"totp required"}` so the
-  client can ask for one. A wrong code counts as a failed login.
+  client can ask for one (audited as `login.mfa_required`). A wrong code counts as a failed
+  login.
 - **TOTP** (RFC 6238: HMAC-SHA1, 6 digits, 30 s, ±1 step) is optional per account. Enrollment
   returns an `otpauth://` URI and needs one valid code to activate; a used time step cannot be
   replayed (compare-and-set); disabling needs a fresh code. The shared secret is stored as-is
@@ -146,8 +148,10 @@ Station                                   Server (Station listener, TLS 1.3)
   the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
   expiry; a failed rotation is logged at `error` and retried every minute.
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
-  `warn` with the peer address and reason, at most 10 lines a minute; the next line logged
-  says how many were left out (`suppressed`).
+  `warn` with the peer address and reason, at most 10 lines a minute for each of the two
+  kinds, so a flood of bad handshakes cannot hide accept errors (such as running out of file
+  descriptors). The next line of a kind says how many were left out (`suppressed`); if none
+  comes, a summary line gives the count within 15 seconds of the minute ending.
   A TCP-only probe (a load balancer or port check that connects and closes) is one of these:
   it logs `TLS handshake failed` with `reason="tls handshake eof"`. Point health checks at
   `GET /healthz` over TLS instead, or expect these lines.
@@ -162,8 +166,21 @@ Station                                   Server (Station listener, TLS 1.3)
   (checked in the TLS handshake) and is registered, unrevoked, unexpired and belongs to an
   enabled Station (checked in the database). Revocation therefore takes effect on the next
   request; no CRL is published yet.
+- **Renewal** needs no operator. A Station with a current certificate (registered,
+  unrevoked, unexpired, Station enabled) sends a new CSR to `POST /v0/station/certificate/renew`
+  within 90 days of that certificate's expiry and gets a new 365-day certificate for the same
+  Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
+  working until the Station first connects with the new one, when it is revoked, or until it
+  expires, so a lost response does not lock the Station out. Renewing again from the old
+  certificate revokes an earlier renewal that was never used; at most 5 renewals per
+  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  Station registers again. Both steps are audited (`certificate.renewed`,
+  `certificate.renewal_completed`). During the overlap `station status` counts two live
+  certificates.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
-  `station revoke CALL_SIGN`. All decisions are audited.
+  `station revoke CALL_SIGN`, `station disable CALL_SIGN`, `station enable CALL_SIGN`. All
+  decisions are audited. A disabled Station keeps its certificates and grants, but cannot
+  identify on this listener and is skipped when inbound mail is queued, until it is enabled.
 
 | Path (Station listener) | Auth | Purpose |
 |---|---|---|
@@ -171,10 +188,19 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/stations/registrations` | none | request registration |
 | `GET /v0/stations/registrations/{id}` | poll token | status and certificate |
 | `GET /v0/station/whoami` | Station certificate | the Station's identity |
+| `POST /v0/station/certificate/renew` | Station certificate | renew that certificate (new CSR) |
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
 
-Not implemented: automatic certificate renewal, Station key records (ADR-016, waits on
+Not implemented: Station key records (ADR-016, waits on
 oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
+
+## Sync between mailcow and Stations (design note)
+
+Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
+mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync conduit,
+reading mailcow over IMAP as a Dovecot master user. [SYNC.md](SYNC.md) describes that
+design, what is still open and the follow-up code issues. Nothing in it is implemented;
+the section below describes today's lab mailbox.
 
 ## Inbound Internet mail (lab only)
 
@@ -196,6 +222,15 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
   `451` and Postfix retries; nothing half-delivered is acknowledged.
+- The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
+  holder, cancels that account's queued rows at that Station. `station revoke` cancels the
+  Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and
+  `cancelled_at`. A grant that becomes active (holder confirmation) queues the account's mail
+  received within the Station's fill window, and so does approving new hardware for a known
+  Station, for each account active on it. Rows cancelled earlier are queued again. A disabled
+  Station is never filled. The window is `stations.fill_window_days`: 14 days by default, a
+  lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
+  ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.
 - **Bodies are stored unencrypted.** This is lab storage, not production security readiness.
 - Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
 - Audit rows record size and SHA-256 only, never addresses or content.
@@ -238,6 +273,10 @@ issue #47, D10).
 - STATIC / UNIT: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, unit tests.
 - INTEGRATION: `cargo test` with `DATABASE_URL` pointing at a PostgreSQL server; each
   `#[sqlx::test]` gets a fresh database with migrations applied. CI runs PostgreSQL 16.
+- Fakes: `tests/support/` holds in-process stand-ins for mailcow (an IMAP server with a
+  Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
+  They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
+  checked against them has INTEGRATION evidence against a fake, not against mailcow.
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:
