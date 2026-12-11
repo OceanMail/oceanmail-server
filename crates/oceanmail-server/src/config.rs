@@ -232,6 +232,10 @@ fn retention_from(
     if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_TELEMETRY_DAYS", 0..=3650)? {
         r.telemetry_after = (d > 0).then(|| Duration::days(d));
     }
+    // At least one day, so a flag set by mistake can still be cleared.
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", 1..=3650)? {
+        r.flagged_mail_after = Duration::days(d);
+    }
     Ok(r)
 }
 
@@ -316,6 +320,7 @@ mod tests {
             ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "7"),
             ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "2"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "90"),
+            ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "14"),
         ]))
         .unwrap()
         .retention;
@@ -323,11 +328,13 @@ mod tests {
         assert_eq!(r.sessions_after, time::Duration::days(7));
         assert_eq!(r.login_failures_after, time::Duration::days(2));
         assert_eq!(r.telemetry_after, Some(time::Duration::days(90)));
+        assert_eq!(r.flagged_mail_after, time::Duration::days(14));
         for (k, bad) in [
             ("OCEANMAIL_RETENTION_INTERVAL_SECS", "59"),
             ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "0"),
             ("OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS", "x"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "-1"),
+            ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "0"),
         ] {
             assert!(
                 Config::from_lookup(lookup(&[base, (k, bad)])).is_err(),
