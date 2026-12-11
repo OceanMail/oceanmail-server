@@ -64,9 +64,16 @@ async fn deliver(pool: &PgPool, account_id: Uuid, n: usize) -> Vec<Uuid> {
     for i in 0..n {
         let raw = format!("Subject: {i}\r\n\r\nbody {i}\r\n");
         ids.push(
-            mail::deliver_inbound(pool, account_id, "a@example.org", "bob@x", raw.as_bytes())
-                .await
-                .unwrap(),
+            mail::deliver_inbound(
+                pool,
+                &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+                account_id,
+                "a@example.org",
+                "bob@x",
+                raw.as_bytes(),
+            )
+            .await
+            .unwrap(),
         );
     }
     ids
@@ -159,7 +166,14 @@ async fn departure_cancels_and_a_new_confirmation_fills_the_window(pool: PgPool)
             .all(|r| r.1 == "queued")
     );
     // The holder's list no longer names A for those messages.
-    let listed = mail::list(&pool, bob, 10).await.unwrap();
+    let listed = mail::list(
+        &pool,
+        &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+        bob,
+        10,
+    )
+    .await
+    .unwrap();
     for m in &listed {
         let want: &[&str] = if m.id == ids[0] { &[] } else { &["kd7bbb"] };
         assert_eq!(m.queued_for, want, "{listed:?}");

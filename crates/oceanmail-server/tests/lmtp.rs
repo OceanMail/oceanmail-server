@@ -32,6 +32,7 @@ async fn start(pool: PgPool, max: usize) -> SocketAddr {
         hostname: "server.test".into(),
         mail_domain: DOMAIN.into(),
         max_message_bytes: max,
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
     };
     tokio::spawn(async move {
         let _keep = _tx;
@@ -147,7 +148,10 @@ async fn delivers_to_mailbox_and_queues_for_active_stations(pool: PgPool) {
     assert!(c.reply().await.starts_with("250 2.0.0 Delivered"));
     assert!(c.cmd("QUIT").await.starts_with("221"));
 
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let token = accounts::login(&pool, "bob", PW, None).await.unwrap().token;
     let res = app
         .clone()
@@ -182,6 +186,41 @@ async fn delivers_to_mailbox_and_queues_for_active_stations(pool: PgPool) {
         &raw[..],
         b"Subject: hello\r\n\r\nline one\r\n.dot-stuffed\r\n"
     );
+
+    // At rest, neither the body nor the envelope is stored in clear, and a
+    // Wharf with another mail key cannot read it.
+    let stored: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT raw_sealed || envelope_from_sealed || envelope_rcpt_sealed \
+         FROM mailbox_messages",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 2);
+    for row in &stored {
+        for needle in [
+            &b"line one"[..],
+            b"Subject",
+            b"alice@example.org",
+            b"oceanmail.test",
+        ] {
+            assert!(!row.windows(needle.len()).any(|w| w == needle));
+        }
+    }
+    let wrong = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([8; 32]),
+    });
+    let res = wrong
+        .oneshot(
+            Request::get(format!("/v0/me/messages/{id}/raw"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Carol got her own copy, queued nowhere, and cannot read Bob's.
     let carol_token = accounts::login(&pool, "carol", PW, None)

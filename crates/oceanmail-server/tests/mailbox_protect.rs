@@ -50,6 +50,7 @@ async fn join(pool: &PgPool, station_id: Uuid, account: &str, account_id: Uuid, 
 async fn deliver(pool: &PgPool, account_id: Uuid) -> Uuid {
     mail::deliver_inbound(
         pool,
+        &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
         account_id,
         "alice@example.org",
         "bob@oceanmail.test",
@@ -159,7 +160,14 @@ async fn server_copy_survives_delivery_departure_and_station_cleanup(pool: PgPoo
     let err = delete_account(&pool, bob.id).await.unwrap_err();
     assert!(is_fk_violation(&err), "{err}");
     assert_eq!(mail_count(&pool, bob.id).await, 3);
-    let raw: Option<Vec<u8>> = mail::raw(&pool, bob.id, first).await.unwrap();
+    let raw: Option<Vec<u8>> = mail::raw(
+        &pool,
+        &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+        bob.id,
+        first,
+    )
+    .await
+    .unwrap();
     assert_eq!(raw.as_deref(), Some(BODY));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -194,7 +202,10 @@ async fn only_flagged_messages_are_purged_after_the_delay(pool: PgPool) {
     let m1 = deliver(&pool, bob.id).await;
     let m2 = deliver(&pool, bob.id).await;
     let c1 = deliver(&pool, carol.id).await;
-    let app = router(AppState { db: pool.clone() });
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
     let bob_t = accounts::login(&pool, "bob", PW, None).await.unwrap().token;
     let carol_t = accounts::login(&pool, "carol", PW, None)
         .await
@@ -296,9 +307,39 @@ async fn only_flagged_messages_are_purged_after_the_delay(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(r.flagged_mail, 1);
-    assert_eq!(mail::raw(&pool, bob.id, m1).await.unwrap(), None);
-    assert!(mail::raw(&pool, bob.id, m2).await.unwrap().is_some());
-    assert!(mail::raw(&pool, carol.id, c1).await.unwrap().is_some());
+    assert_eq!(
+        mail::raw(
+            &pool,
+            &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+            bob.id,
+            m1
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(
+        mail::raw(
+            &pool,
+            &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+            bob.id,
+            m2
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        mail::raw(
+            &pool,
+            &oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+            carol.id,
+            c1
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
     // That pass also expired the old sessions; log in again.
     let bob_t = accounts::login(&pool, "bob", PW, None).await.unwrap().token;
     let (st, _) = call(

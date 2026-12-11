@@ -36,6 +36,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Login throttling: each attempt is recorded before the password is checked, so concurrent attempts count against the same 10-per-15-minutes limit. A login refused for a missing TOTP code is audited as `login.mfa_required`.
 
+### Security
+
+- Stored mail is encrypted at rest with a per-account key wrapped by a mail key file (`OCEANMAIL_MAIL_KEY_FILE`, created by `oceanmail-server mail-key init`). `serve` now refuses to start without it. Migration 0015 deletes mail stored in clear before this change (lab data). Lab-only key custody (#22).
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.
