@@ -1,9 +1,15 @@
 //! Mailbox and Station delivery queue persistence.
+//!
+//! ADR-015 (server #25): the Server copy is kept until the user flags it for
+//! deletion. Delivery, Station purges and Station departures never remove it.
+//! [`purge_flagged`] is the only code that deletes mailbox rows, and it removes
+//! only messages flagged longer than the configured delay. The account FK is
+//! `RESTRICT`, so an account cannot be deleted while it still has mail.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::audit;
@@ -75,6 +81,7 @@ type SummaryRow = (
     String,
     i32,
     Vec<u8>,
+    Option<OffsetDateTime>,
     Vec<String>,
 );
 
@@ -87,6 +94,9 @@ pub struct MessageSummary {
     pub envelope_from: String,
     pub size_bytes: i32,
     pub sha256: String,
+    /// When the user flagged the message for deletion; `None` if not flagged.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub delete_flagged_at: Option<OffsetDateTime>,
     /// Call signs the message is queued for.
     pub queued_for: Vec<String>,
 }
@@ -98,6 +108,7 @@ pub async fn list(
 ) -> Result<Vec<MessageSummary>, sqlx::Error> {
     let rows: Vec<SummaryRow> = sqlx::query_as(
         "SELECT m.id, m.received_at, m.source, m.envelope_from, m.size_bytes, m.sha256, \
+           m.delete_flagged_at, \
            COALESCE(array_agg(s.call_sign ORDER BY s.call_sign) \
                     FILTER (WHERE s.call_sign IS NOT NULL), '{}') \
          FROM mailbox_messages m \
@@ -113,7 +124,7 @@ pub async fn list(
     Ok(rows
         .into_iter()
         .map(
-            |(id, received_at, source, envelope_from, size_bytes, sha, queued_for)| {
+            |(id, received_at, source, envelope_from, size_bytes, sha, flagged, queued_for)| {
                 MessageSummary {
                     id,
                     received_at,
@@ -121,6 +132,7 @@ pub async fn list(
                     envelope_from,
                     size_bytes,
                     sha256: crate::stations::ca::hex(&sha),
+                    delete_flagged_at: flagged,
                     queued_for,
                 }
             },
@@ -135,4 +147,119 @@ pub async fn raw(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<Option<Vec<u
         .bind(account_id)
         .fetch_optional(db)
         .await
+}
+
+/// Flag a message of `account_id` for deletion. Idempotent: flagging again
+/// keeps the first flag time, so the purge delay is not restarted. Returns
+/// the flag time, or `None` if the message is not this account's.
+pub async fn flag_delete(
+    db: &PgPool,
+    account_id: Uuid,
+    id: Uuid,
+) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let row: Option<(OffsetDateTime, bool)> = sqlx::query_as(
+        "UPDATE mailbox_messages m SET delete_flagged_at = coalesce(m.delete_flagged_at, now()) \
+         FROM (SELECT id, delete_flagged_at IS NULL AS was_unflagged FROM mailbox_messages \
+               WHERE id = $1 AND account_id = $2 FOR UPDATE) old \
+         WHERE m.id = old.id \
+         RETURNING m.delete_flagged_at, old.was_unflagged",
+    )
+    .bind(id)
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((flagged_at, changed)) = row else {
+        return Ok(None);
+    };
+    if changed {
+        // Non-content audit: ids only.
+        audit::record(
+            &mut *tx,
+            "mail",
+            "message.delete_flagged",
+            Some(&id.to_string()),
+            serde_json::json!({ "account_id": account_id }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(flagged_at))
+}
+
+/// Clear the delete flag on a message of `account_id`. Idempotent. Returns
+/// `false` if the message is not this account's (or is already purged).
+pub async fn unflag_delete(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let row: Option<bool> = sqlx::query_scalar(
+        "UPDATE mailbox_messages m SET delete_flagged_at = NULL \
+         FROM (SELECT id, delete_flagged_at IS NOT NULL AS was_flagged FROM mailbox_messages \
+               WHERE id = $1 AND account_id = $2 FOR UPDATE) old \
+         WHERE m.id = old.id \
+         RETURNING old.was_flagged",
+    )
+    .bind(id)
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(changed) = row else {
+        return Ok(false);
+    };
+    if changed {
+        audit::record(
+            &mut *tx,
+            "mail",
+            "message.delete_unflagged",
+            Some(&id.to_string()),
+            serde_json::json!({ "account_id": account_id }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Delete messages the user flagged at least `after` before `now`, at most
+/// `batch` per statement, with their Station queue rows. Unflagged messages
+/// are never touched. Records one non-content `message.purged` audit event
+/// per message. Returns how many were removed.
+pub async fn purge_flagged(
+    db: &PgPool,
+    after: Duration,
+    now: OffsetDateTime,
+    batch: i64,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = now - after;
+    let mut total = 0;
+    loop {
+        let mut tx = db.begin().await?;
+        let purged: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "DELETE FROM mailbox_messages WHERE id IN ( \
+               SELECT id FROM mailbox_messages \
+               WHERE delete_flagged_at IS NOT NULL AND delete_flagged_at <= $1 \
+               LIMIT $2 FOR UPDATE SKIP LOCKED) \
+             AND delete_flagged_at IS NOT NULL \
+             RETURNING id, account_id",
+        )
+        .bind(cutoff)
+        .bind(batch)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, account_id) in &purged {
+            audit::record(
+                &mut *tx,
+                "mail",
+                "message.purged",
+                Some(&id.to_string()),
+                serde_json::json!({ "account_id": account_id }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let n = purged.len() as u64;
+        total += n;
+        if n < batch.max(1) as u64 {
+            return Ok(total);
+        }
+    }
 }
