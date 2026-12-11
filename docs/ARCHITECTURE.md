@@ -383,7 +383,7 @@ What this code does today:
 
 | Rule | State in this repository |
 |---|---|
-| 1, no deletion by delivery, retention or Station changes | Enforced. Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
+| 1, no deletion by delivery, retention or Station changes | Enforced, apart from the one-time lab-data drop in migration 0015 (owner decision; it must never run against real mail). Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
 | 1, user-flagged deletion | Implemented for the Wharf's own copy (ADR-015, #25): `POST /v0/me/messages/{id}/delete-flag` flags, `DELETE` on the same path unflags, and the retention pass purges a message flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` ago (see "Keeping the Server copy"). Under ADR-027 the delete also has to reach the mailcow mailbox over Dovecot master-user IMAP (#36); that part is not implemented. |
 | 2, unsend and Sent/Outbox deletes | Not applicable yet: there is no outbound mail (#39). |
 | 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
