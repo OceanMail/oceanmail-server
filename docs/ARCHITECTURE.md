@@ -229,6 +229,10 @@ issue #47, D10).
 - STATIC / UNIT: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, unit tests.
 - INTEGRATION: `cargo test` with `DATABASE_URL` pointing at a PostgreSQL server; each
   `#[sqlx::test]` gets a fresh database with migrations applied. CI runs PostgreSQL 16.
+- Fakes: `tests/support/` holds in-process stand-ins for mailcow (an IMAP server with a
+  Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
+  They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
+  checked against them has INTEGRATION evidence against a fake, not against mailcow.
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:
