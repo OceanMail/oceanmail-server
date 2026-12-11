@@ -221,24 +221,42 @@ pub async fn login(
         return Err(AccountsError::LoginRefused);
     };
 
+    // Record this attempt as a failure before counting or verifying, and
+    // count it in. Concurrent attempts each see at least every attempt recorded
+    // before their own, so at most `MAX_FAILURES` can be verified per
+    // window however many arrive at once. A successful attempt removes its
+    // row below; an interrupted one stays counted (fail closed).
     let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
-    let failures: i64 = sqlx::query_scalar(
+    let attempt_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    let attempts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
     )
     .bind(id)
     .bind(since)
     .fetch_one(db)
     .await?;
+    // Failures before this attempt.
+    let failures = attempts - 1;
 
     let ok = tokio::task::spawn_blocking(move || password::verify(&pw_owned, &phc))
         .await
         .map_err(|_| AccountsError::Join)?;
 
-    if !ok {
-        sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
-            .bind(id)
-            .execute(db)
-            .await?;
+    if ok {
+        sqlx::query(
+            "DELETE FROM account_login_failures WHERE ctid = (SELECT ctid FROM \
+             account_login_failures WHERE account_id = $1 AND failed_at = $2 LIMIT 1)",
+        )
+        .bind(id)
+        .bind(attempt_at)
+        .execute(db)
+        .await?;
+    } else {
         sqlx::query("DELETE FROM account_login_failures WHERE account_id = $1 AND failed_at <= $2")
             .bind(id)
             .bind(since)
@@ -267,7 +285,17 @@ pub async fn login(
     // Second factor, when enabled. A wrong code counts as a failed login.
     match check_totp_for_login(db, id, totp_code).await? {
         TotpCheck::NotEnabled | TotpCheck::Ok => {}
-        TotpCheck::Missing => return Err(AccountsError::MfaRequired),
+        TotpCheck::Missing => {
+            audit::record(
+                db,
+                "accounts",
+                "login.mfa_required",
+                Some(&id.to_string()),
+                serde_json::json!({}),
+            )
+            .await?;
+            return Err(AccountsError::MfaRequired);
+        }
         TotpCheck::Wrong => {
             sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
                 .bind(id)

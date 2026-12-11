@@ -11,6 +11,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
 - Server copy protection (ADR-015, #25): `POST` and `DELETE /v0/me/messages/{id}/delete-flag` flag and unflag a message for deletion; the retention pass purges only flagged messages, after `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` (default 30). Message lists show `delete_flagged_at`.
+- The Station delivery queue follows grant changes. A departure or `station revoke` cancels the queued rows (status `cancelled`, with the reason). A confirmed grant, or new hardware for a known Station, queues the account's mail from the Station's fill window (`stations.fill_window_days`, default 14). Migration 0012.
 - `station disable CALL_SIGN` and `station enable CALL_SIGN` operator commands (audited). A disabled Station cannot identify on the Station listener and gets no new inbound mail.
 
 ### Changed
@@ -27,6 +28,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Security
 
 - `OCEANMAIL_LISTEN` must now be a loopback address. The client API is plaintext HTTP, so configuration refuses a non-loopback address (the same rule as `OCEANMAIL_LMTP_LISTEN`) instead of serving passwords, tokens and mail in clear.
+
+### Security
+
+- Login throttling: each attempt is recorded before the password is checked, so concurrent attempts count against the same 10-per-15-minutes limit. A login refused for a missing TOTP code is audited as `login.mfa_required`.
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 

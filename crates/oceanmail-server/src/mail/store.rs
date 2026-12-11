@@ -45,7 +45,8 @@ pub async fn deliver_inbound(
         "INSERT INTO station_delivery_queue (message_id, station_id) \
          SELECT $1, g.station_id FROM account_station_grants g \
          JOIN stations s ON s.id = g.station_id \
-         WHERE g.account_id = $2 AND g.status = 'active' AND s.disabled_at IS NULL",
+         WHERE g.account_id = $2 AND g.status = 'active' AND s.disabled_at IS NULL \
+         FOR SHARE OF g",
     )
     .bind(id)
     .bind(account_id)
@@ -111,7 +112,7 @@ pub async fn list(
            COALESCE(array_agg(s.call_sign ORDER BY s.call_sign) \
                     FILTER (WHERE s.call_sign IS NOT NULL), '{}') \
          FROM mailbox_messages m \
-         LEFT JOIN station_delivery_queue q ON q.message_id = m.id \
+         LEFT JOIN station_delivery_queue q ON q.message_id = m.id AND q.status = 'queued' \
          LEFT JOIN stations s ON s.id = q.station_id \
          WHERE m.account_id = $1 \
          GROUP BY m.id ORDER BY m.received_at DESC LIMIT $2",
