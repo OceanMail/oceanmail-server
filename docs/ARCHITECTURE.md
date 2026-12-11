@@ -4,6 +4,12 @@ Status: bootstrap. Organization-level authority is in
 [`OceanMail/oceanmail-project`](https://github.com/OceanMail/oceanmail-project);
 this file describes how this repository implements it and must not redefine it.
 
+Under project ADR-027 (proposed), the Server is split into mailcow (the Internet mailbox),
+the Wharf (the service gateway Stations talk to), a web server and a database. This
+repository is the Wharf. Under ADR-025 (accepted) it never speaks OCP: OCP is
+Station-to-Station over radio and stops at the gateway Station. `cargo test` fails if
+`Cargo.lock` contains an OCP crate (`tests/no_ocp.rs`).
+
 ## Stack
 
 Rust, axum and PostgreSQL (owner decision 2026-12-07, oceanmail-project issue #34).
@@ -26,8 +32,8 @@ into its own crate and process without a rewrite.
 | Logical domain (project spine) | Module | State |
 |---|---|---|
 | Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue |
-| Accounts, identity, authentication | `accounts` | provisional: names, passwords, sessions |
-| Telemetry, reputation, abuse | `telemetry` | not started |
+| Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
+| Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
 | Grid coordination and publishing (incl. Station key directory) | `grid` | not started |
 | Software, config and dataset distribution | `distribution` | not started |
@@ -72,6 +78,11 @@ The binary applies pending migrations on start.
 | `POST /v0/me/password` | change password (revokes the account's other sessions) |
 | `POST /v0/me/mfa/totp`, `POST /v0/me/mfa/totp/confirm`, `DELETE /v0/me/mfa/totp` | TOTP enroll, confirm (returns recovery codes), disable |
 | `POST /v0/me/mfa/recovery-codes` | replace recovery codes (needs a TOTP or recovery code) |
+| `GET /v0/me/stations` | the account's Station grants |
+| `POST /v0/me/stations/{call_sign}/confirm` | confirm a pending grant from a Station's join notice |
+| `POST /v0/me/stations/{call_sign}/depart` | leave that Station; takes effect at once |
+| `GET /v0/me/messages` | the account's own inbound messages (lab mailbox) |
+| `GET /v0/me/messages/{id}/raw` | one message as `message/rfc822` |
 
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
@@ -180,9 +191,13 @@ Station                                   Server (Station listener, TLS 1.3)
 | `GET /v0/station/whoami` | Station certificate | the Station's identity |
 | `POST /v0/station/certificate/renew` | Station certificate | renew that certificate (new CSR) |
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
+| `POST /v0/station/grant-events` | Station certificate | a crew join or departure notice (ADR-015) |
+| `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 
 Not implemented: Station key records (ADR-016, waits on
-oceanmail-project #36), OCP over this listener (waits on #38, #39, #42).
+oceanmail-project #36), and the channel that carries mail items over this listener. That
+channel is a standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen
+(ADR-025 point 4); it is not OCP.
 
 ## Sync between mailcow and Stations (design note)
 
@@ -241,7 +256,8 @@ Nothing is removed from the mailbox until the user flags that message for deleti
 - Audit events `message.delete_flagged`, `message.delete_unflagged` and `message.purged`
   carry the message id and account id only.
 
-Not implemented: transfer from the queue to Stations (OCP, #38/#39/#42), conversion for HF
+Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
+ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
 (#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
 
 ## Station telemetry (provisional)
