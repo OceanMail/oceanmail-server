@@ -61,6 +61,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
+| `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` | `7` | remove Station registration requests still pending after this many days, 1 to 365 |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 
@@ -170,8 +171,11 @@ Station                                   Server (Station listener, TLS 1.3)
   `GET /healthz` over TLS instead, or expect these lines.
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
-  public key is used. At most 1000 requests may be pending. The poll token is stored hashed;
-  an unknown id and a wrong token both return 404.
+  public key is used. At most 1000 requests may be pending (then `503`). Each source address
+  may file at most 10 requests an hour (IPv6 counted per /64), then `429`; the count is kept
+  in memory and starts over when `serve` restarts. Requests still pending after
+  `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` are removed by retention, and their poll returns
+  404. The poll token is stored hashed; an unknown id and a wrong token both return 404.
 - **Approval** is an operator command. Approving a call sign that already has a Station
   (replaced hardware) keeps the Station and revokes its old certificates; `station pending`
   warns about this.
@@ -191,9 +195,10 @@ Station                                   Server (Station listener, TLS 1.3)
   `certificate.renewal_completed`). During the overlap `station status` counts two live
   certificates.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
-  `station revoke CALL_SIGN`, `station disable CALL_SIGN`, `station enable CALL_SIGN`. All
-  decisions are audited. A disabled Station keeps its certificates and grants, but cannot
-  identify on this listener and is skipped when inbound mail is queued, until it is enabled.
+  `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
+  `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its
+  certificates and grants, but cannot identify on this listener and is skipped when inbound
+  mail is queued, until it is enabled.
 
 | Path (Station listener) | Auth | Purpose |
 |---|---|---|
@@ -331,7 +336,8 @@ active accounts.
 ## Retention and cleanup (provisional)
 
 `retention` deletes short-lived operational rows in batches of 5000: ended sessions,
-old failed-login rows and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
+old failed-login rows, Station registration requests still pending after
+`OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
 telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
 lost, and mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
 ago. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server

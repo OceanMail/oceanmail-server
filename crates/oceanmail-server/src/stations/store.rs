@@ -12,7 +12,9 @@ use crate::accounts::token;
 use crate::audit;
 
 /// Refuse new registration requests while this many are pending, so an
-/// unauthenticated caller cannot fill the database.
+/// unauthenticated caller cannot fill the database. Pending requests also
+/// expire (see `crate::retention`) and each source address is limited (see
+/// `super::limit`), so the queue cannot be held full.
 pub const MAX_PENDING: i64 = 1000;
 /// Largest CSR accepted, in bytes of PEM.
 pub const MAX_CSR_PEM: usize = 8 * 1024;
@@ -284,6 +286,31 @@ pub async fn reject(db: &PgPool, id: Uuid) -> Result<(), StationsError> {
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Operator bulk decision: reject every pending registration. Returns how
+/// many were rejected; records one audit event when any were.
+pub async fn reject_all_pending(db: &PgPool) -> Result<u64, StationsError> {
+    let mut tx = db.begin().await?;
+    let n = sqlx::query(
+        "UPDATE station_registrations SET status = 'rejected', decided_at = now() \
+         WHERE status = 'pending'",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n > 0 {
+        audit::record(
+            &mut *tx,
+            "stations",
+            "registration.rejected_all_pending",
+            None,
+            serde_json::json!({ "registrations": n }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(n)
 }
 
 /// Revoke every certificate of a Station (lost or retired hardware).

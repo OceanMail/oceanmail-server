@@ -37,6 +37,7 @@ const USAGE: &str = "usage:
   oceanmail-server station pending
   oceanmail-server station approve REGISTRATION_ID
   oceanmail-server station reject REGISTRATION_ID
+  oceanmail-server station reject-all-pending
   oceanmail-server station revoke CALL_SIGN
   oceanmail-server station disable CALL_SIGN
   oceanmail-server station enable CALL_SIGN";
@@ -113,6 +114,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["station", "reject", id] => {
             stations::store::reject(&pool, id.parse()?).await?;
+            Ok(())
+        }
+        ["station", "reject-all-pending"] => {
+            let n = stations::store::reject_all_pending(&pool).await?;
+            println!("{n} pending registration(s) rejected");
             Ok(())
         }
         ["station", "revoke", call_sign] => {
