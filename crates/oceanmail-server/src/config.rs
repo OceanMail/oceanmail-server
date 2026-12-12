@@ -39,7 +39,43 @@ pub struct Config {
     /// Wharf mail key file (`OCEANMAIL_MAIL_KEY_FILE`): owner-only, 64 hex
     /// digits. Required to serve; see `crate::mail::crypto`.
     pub mail_key_file: Option<std::path::PathBuf>,
+    /// mailcow IMAP as the Dovecot master user (server #36, ADR-027
+    /// decision 6); off unless `OCEANMAIL_MAILCOW_IMAP_HOST` is set.
+    pub mailcow_imap: Option<MailcowImapConfig>,
 }
+
+/// How the Wharf reaches mailcow's Dovecot over IMAP. See
+/// `crate::mailcow::imap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailcowImapConfig {
+    /// `OCEANMAIL_MAILCOW_IMAP_HOST`: DNS name or IP address. Also the name
+    /// the TLS certificate is checked against.
+    pub host: String,
+    /// `OCEANMAIL_MAILCOW_IMAP_PORT`, default 993 with TLS, 143 without.
+    pub port: u16,
+    /// TLS settings; `None` only for a loopback host
+    /// (`OCEANMAIL_MAILCOW_IMAP_TLS=off`).
+    pub tls: Option<MailcowImapTls>,
+    /// `OCEANMAIL_MAILCOW_IMAP_MASTER_USER`: the Dovecot master user name.
+    pub master_user: String,
+    /// `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE`: owner-only file
+    /// holding the master password (a Server key under Q25: lab only).
+    pub master_password_file: std::path::PathBuf,
+    /// `OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS`, default 30: limit on each
+    /// connect, login and command.
+    pub timeout: std::time::Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailcowImapTls {
+    /// `OCEANMAIL_MAILCOW_IMAP_CA_FILE`: PEM file of the CA certificates
+    /// trusted for mailcow's IMAP certificate (for a public certificate,
+    /// the system bundle). Required with TLS: there is no implicit trust
+    /// store.
+    pub ca_file: std::path::PathBuf,
+}
+
+pub const DEFAULT_MAILCOW_IMAP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Debug)]
 pub struct LmtpListenerConfig {
@@ -191,7 +227,10 @@ impl Config {
             .filter(|v| !v.trim().is_empty())
             .map(std::path::PathBuf::from);
 
+        let mailcow_imap = mailcow_imap_from(&get)?;
+
         Ok(Self {
+            mailcow_imap,
             retention,
             mail_key_file,
             database_url,
@@ -203,6 +242,110 @@ impl Config {
             key_directory_dir,
         })
     }
+}
+
+/// True for `localhost` and loopback IP addresses: the only hosts the
+/// master-user credential may be sent to without TLS.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn mailcow_imap_from(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<MailcowImapConfig>, ConfigError> {
+    let Some(host) = get("OCEANMAIL_MAILCOW_IMAP_HOST")
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+    else {
+        return Ok(None);
+    };
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/' || b == b'@')
+    {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_IMAP_HOST",
+            reason: "expected a host name or IP address, without port or scheme".into(),
+        });
+    }
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    // The master password opens every mailbox: it leaves the host only
+    // inside TLS (ADR-027 decision 6). Implicit TLS (port 993) only; no
+    // STARTTLS, so there is no plaintext phase to strip.
+    let tls_on = match get("OCEANMAIL_MAILCOW_IMAP_TLS")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("" | "on") => true,
+        Some("off") => {
+            if !is_loopback_host(&host) {
+                return Err(ConfigError::Invalid {
+                    name: "OCEANMAIL_MAILCOW_IMAP_TLS",
+                    reason: "TLS may be off only for a loopback host; \
+                             the master password must not cross the network in clear"
+                        .into(),
+                });
+            }
+            false
+        }
+        Some(other) => {
+            return Err(ConfigError::Invalid {
+                name: "OCEANMAIL_MAILCOW_IMAP_TLS",
+                reason: format!("expected on or off, got {other:?}"),
+            });
+        }
+    };
+    let tls = if tls_on {
+        let ca_file = get("OCEANMAIL_MAILCOW_IMAP_CA_FILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_CA_FILE"))?;
+        Some(MailcowImapTls { ca_file })
+    } else {
+        None
+    };
+    let port = match bounded(get, "OCEANMAIL_MAILCOW_IMAP_PORT", 1..=65_535)? {
+        Some(p) => u16::try_from(p).expect("bounded to the u16 range"),
+        None if tls_on => 993,
+        None => 143,
+    };
+    let master_user = get("OCEANMAIL_MAILCOW_IMAP_MASTER_USER")
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+        .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_MASTER_USER"))?;
+    if master_user
+        .chars()
+        .any(|c| c.is_control() || c == '*' || c.is_whitespace())
+    {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_IMAP_MASTER_USER",
+            reason: "must not contain spaces, control characters or `*`".into(),
+        });
+    }
+    let master_password_file = get("OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE")
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or(ConfigError::Missing(
+            "OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE",
+        ))?;
+    let timeout = bounded(get, "OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS", 1..=600)?
+        .map_or(DEFAULT_MAILCOW_IMAP_TIMEOUT_SECS, i64::unsigned_abs);
+    Ok(Some(MailcowImapConfig {
+        host,
+        port,
+        tls,
+        master_user,
+        master_password_file,
+        timeout: std::time::Duration::from_secs(timeout),
+    }))
 }
 
 fn bounded(
@@ -405,6 +548,92 @@ mod tests {
                 ),
                 "{mapped} should be refused"
             );
+        }
+    }
+
+    #[test]
+    fn mailcow_imap_needs_tls_off_host() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        assert!(
+            Config::from_lookup(lookup(&[base]))
+                .unwrap()
+                .mailcow_imap
+                .is_none(),
+            "off by default"
+        );
+        let host = ("OCEANMAIL_MAILCOW_IMAP_HOST", "mail.example.org");
+        let user = ("OCEANMAIL_MAILCOW_IMAP_MASTER_USER", "wharf");
+        let pw = (
+            "OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE",
+            "/etc/oceanmail/imap-master",
+        );
+        let ca = ("OCEANMAIL_MAILCOW_IMAP_CA_FILE", "/etc/ssl/certs/ca.pem");
+        // TLS is on by default and needs a CA file.
+        let err = Config::from_lookup(lookup(&[base, host, user, pw])).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_CA_FILE")
+        ));
+        let c = Config::from_lookup(lookup(&[base, host, user, pw, ca]))
+            .unwrap()
+            .mailcow_imap
+            .unwrap();
+        assert_eq!(c.host, "mail.example.org");
+        assert_eq!(c.port, 993);
+        assert_eq!(c.master_user, "wharf");
+        assert!(c.tls.is_some());
+        assert_eq!(c.timeout.as_secs(), DEFAULT_MAILCOW_IMAP_TIMEOUT_SECS);
+        // The master password never leaves the host in clear.
+        for h in ["mail.example.org", "10.0.0.5", "localhost.example.org"] {
+            let err = Config::from_lookup(lookup(&[
+                base,
+                ("OCEANMAIL_MAILCOW_IMAP_HOST", h),
+                ("OCEANMAIL_MAILCOW_IMAP_TLS", "off"),
+                user,
+                pw,
+            ]))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_MAILCOW_IMAP_TLS",
+                        ..
+                    }
+                ),
+                "{h}"
+            );
+        }
+        for h in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            let c = Config::from_lookup(lookup(&[
+                base,
+                ("OCEANMAIL_MAILCOW_IMAP_HOST", h),
+                ("OCEANMAIL_MAILCOW_IMAP_TLS", "off"),
+                user,
+                pw,
+            ]))
+            .unwrap()
+            .mailcow_imap
+            .unwrap();
+            assert!(c.tls.is_none(), "{h}");
+            assert_eq!(c.port, 143);
+        }
+        // Each of user and password file is required.
+        assert!(Config::from_lookup(lookup(&[base, host, pw, ca])).is_err());
+        assert!(Config::from_lookup(lookup(&[base, host, user, ca])).is_err());
+        for (k, bad) in [
+            ("OCEANMAIL_MAILCOW_IMAP_HOST", "imaps://mail.example.org"),
+            ("OCEANMAIL_MAILCOW_IMAP_HOST", "mail example"),
+            ("OCEANMAIL_MAILCOW_IMAP_TLS", "starttls"),
+            ("OCEANMAIL_MAILCOW_IMAP_PORT", "0"),
+            ("OCEANMAIL_MAILCOW_IMAP_PORT", "65536"),
+            ("OCEANMAIL_MAILCOW_IMAP_MASTER_USER", "user*wharf"),
+            ("OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS", "0"),
+        ] {
+            let mut pairs = vec![base, host, user, pw, ca];
+            pairs.retain(|(name, _)| *name != k);
+            pairs.push((k, bad));
+            assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{k}={bad}");
         }
     }
 

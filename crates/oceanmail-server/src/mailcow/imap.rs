@@ -1,0 +1,705 @@
+//! Read mailcow mailboxes over IMAP as the Dovecot master user (server #36,
+//! ADR-027 decision 6; see `docs/SYNC.md`).
+//!
+//! First slice, read only: open a user's mailbox with `EXAMINE`, list its
+//! UIDs, and fetch one message with `BODY.PEEK[]`, so `\Seen` is never set.
+//! Nothing here writes to mailcow.
+//!
+//! The login is `AUTHENTICATE PLAIN` with the mailbox owner as the
+//! authorization identity and the master user as the authentication
+//! identity. Dovecot accepts that form with no `auth_master_user_separator`
+//! setting, so mailcow needs no change beyond its master-user file.
+//!
+//! The master password opens every mailbox. It is read from an owner-only
+//! file (Q25: lab only on disk), kept out of `Debug` and error text, and sent
+//! only over implicit TLS, or in clear to a loopback host (checked in
+//! `crate::config`). There is no STARTTLS: no plaintext phase to strip.
+//!
+//! The client is small on purpose: one command at a time, a limit on every
+//! read, and a timeout on every step. It is not a general IMAP library.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+use crate::config::MailcowImapConfig;
+
+/// Longest response line (outside literals) the client accepts.
+const MAX_LINE: usize = 64 * 1024;
+/// Largest literal (a message body) the client accepts.
+pub const MAX_LITERAL: usize = 64 * 1024 * 1024;
+/// Most server text kept in an error.
+const MAX_ERROR_TEXT: usize = 200;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImapError {
+    #[error("mailcow IMAP master password file {path}: {source}")]
+    PasswordFile { path: String, source: io::Error },
+    #[error("mailcow IMAP master password file {0} is empty or holds more than one line")]
+    PasswordFormat(String),
+    #[error("mailcow IMAP CA file {path}: {reason}")]
+    CaFile { path: String, reason: String },
+    #[error("mailcow IMAP: {0}")]
+    Io(#[from] io::Error),
+    #[error("mailcow IMAP: TLS: {0}")]
+    Tls(String),
+    #[error("mailcow IMAP: timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("mailcow IMAP: connection closed")]
+    Closed,
+    #[error("mailcow IMAP: protocol error: {0}")]
+    Protocol(String),
+    #[error("mailcow IMAP: master-user login for {user:?} refused: {text}")]
+    LoginRefused { user: String, text: String },
+    #[error("mailcow IMAP: {command} refused: {text}")]
+    Refused { command: &'static str, text: String },
+    #[error("mailcow IMAP: invalid {what}: {reason}")]
+    Invalid {
+        what: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// The master-user password. Never printed.
+#[derive(Clone)]
+struct Secret(Arc<str>);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// A loaded mailcow IMAP client: settings, master password and TLS trust.
+/// Cheap to clone; opens one connection per [`MailcowImap::open`].
+#[derive(Clone)]
+pub struct MailcowImap {
+    host: String,
+    port: u16,
+    master_user: String,
+    password: Secret,
+    tls: Option<tokio_rustls::TlsConnector>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for MailcowImap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailcowImap")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("master_user", &self.master_user)
+            .field("password", &self.password)
+            .field("tls", &self.tls.is_some())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl MailcowImap {
+    /// Loads the master password (owner-only file) and the CA file named by
+    /// `config`. Fails closed: a loose file mode, an empty password or a CA
+    /// file without certificates is an error.
+    pub fn from_config(config: &MailcowImapConfig) -> Result<Self, ImapError> {
+        let password = load_password(&config.master_password_file)?;
+        let tls = match &config.tls {
+            None => None,
+            Some(t) => Some(tls_connector(&t.ca_file)?),
+        };
+        Ok(Self {
+            host: config.host.clone(),
+            port: config.port,
+            master_user: config.master_user.clone(),
+            password,
+            tls,
+            timeout: config.timeout,
+        })
+    }
+
+    /// Connects and logs in as the master user on behalf of `user` (the
+    /// mailbox owner, e.g. `alice@example.org`).
+    pub async fn open(&self, user: &str) -> Result<ImapSession, ImapError> {
+        check_user(user)?;
+        let tcp = within(
+            self.timeout,
+            TcpStream::connect((self.host.as_str(), self.port)),
+        )
+        .await??;
+        let stream: Box<dyn Stream> = match &self.tls {
+            None => Box::new(tcp),
+            Some(connector) => {
+                let name = ServerName::try_from(self.host.clone())
+                    .map_err(|e| ImapError::Tls(e.to_string()))?;
+                let tls = within(self.timeout, connector.connect(name, tcp))
+                    .await?
+                    .map_err(|e| ImapError::Tls(e.to_string()))?;
+                Box::new(tls)
+            }
+        };
+        let mut session = ImapSession {
+            conn: Conn::new(stream),
+            timeout: self.timeout,
+            next_tag: 0,
+            selected: None,
+        };
+        session.greeting().await?;
+        session
+            .authenticate(user, &self.master_user, &self.password)
+            .await?;
+        Ok(session)
+    }
+}
+
+fn load_password(path: &Path) -> Result<Secret, ImapError> {
+    let p = path.display().to_string();
+    let io_err = |source| ImapError::PasswordFile {
+        path: p.clone(),
+        source,
+    };
+    crate::stations::ca::check_owner_only(path, "mailcow IMAP master password file")
+        .map_err(io_err)?;
+    let text = fs::read_to_string(path).map_err(io_err)?;
+    let pw = text.strip_suffix('\n').unwrap_or(&text);
+    let pw = pw.strip_suffix('\r').unwrap_or(pw);
+    if pw.is_empty() || pw.contains(['\r', '\n', '\0']) {
+        return Err(ImapError::PasswordFormat(p));
+    }
+    Ok(Secret(pw.into()))
+}
+
+fn tls_connector(ca_file: &Path) -> Result<tokio_rustls::TlsConnector, ImapError> {
+    let path = ca_file.display().to_string();
+    let ca_err = |reason: String| ImapError::CaFile {
+        path: path.clone(),
+        reason,
+    };
+    let text = fs::read(ca_file).map_err(|e| ca_err(e.to_string()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for block in pem::parse_many(&text).map_err(|e| ca_err(e.to_string()))? {
+        if block.tag() == "CERTIFICATE" {
+            roots
+                .add(CertificateDer::from(block.into_contents()))
+                .map_err(|e| ca_err(e.to_string()))?;
+        }
+    }
+    if roots.is_empty() {
+        return Err(ca_err("no CERTIFICATE blocks".into()));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ImapError::Tls(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// A mailbox owner as an IMAP authorization identity: non-empty, at most
+/// 255 bytes, no control characters, no `*` (Dovecot's usual master-user
+/// separator, so the name cannot be read as one).
+fn check_user(user: &str) -> Result<(), ImapError> {
+    let reason = if user.is_empty() || user.len() > 255 {
+        Some("must be 1 to 255 bytes")
+    } else if user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Some("must not contain spaces or control characters")
+    } else if user.contains('*') {
+        Some("must not contain `*`")
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(ImapError::Invalid {
+            what: "mailbox user",
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A mailbox name as an IMAP quoted string. Printable ASCII only: modified
+/// UTF-7 names are not handled in this slice.
+fn quote_mailbox(name: &str) -> Result<String, ImapError> {
+    if name.is_empty() || name.len() > 1024 || !name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(ImapError::Invalid {
+            what: "mailbox name",
+            reason: "must be 1 to 1024 printable ASCII characters",
+        });
+    }
+    let mut q = String::with_capacity(name.len() + 2);
+    q.push('"');
+    for c in name.chars() {
+        if c == '"' || c == '\\' {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    q.push('"');
+    Ok(q)
+}
+
+async fn within<T>(limit: Duration, f: impl Future<Output = T>) -> Result<T, ImapError> {
+    tokio::time::timeout(limit, f)
+        .await
+        .map_err(|_| ImapError::Timeout(limit))
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// One server response: its text with each literal replaced by a NUL byte
+/// (NUL never appears in IMAP text), and the literals in order.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Response {
+    text: String,
+    literals: Vec<Vec<u8>>,
+}
+
+impl Response {
+    /// Index of the literal that directly follows `item ` (e.g. `BODY[] `) in the
+    /// text, if any.
+    fn literal_index_after(&self, item: &str) -> Option<usize> {
+        let marker = format!("{item} \0");
+        let at = self.text.find(&marker)?;
+        let index = self.text[..at].matches('\0').count();
+        (index < self.literals.len()).then_some(index)
+    }
+}
+
+struct Conn {
+    r: BufReader<tokio::io::ReadHalf<Box<dyn Stream>>>,
+    w: tokio::io::WriteHalf<Box<dyn Stream>>,
+}
+
+impl Conn {
+    fn new(stream: Box<dyn Stream>) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            r: BufReader::new(r),
+            w,
+        }
+    }
+
+    async fn send(&mut self, line: &[u8]) -> Result<(), ImapError> {
+        self.w.write_all(line).await?;
+        self.w.flush().await?;
+        Ok(())
+    }
+
+    /// Reads one CRLF-terminated line, without the CRLF, refusing lines
+    /// over [`MAX_LINE`].
+    async fn line(&mut self) -> Result<Vec<u8>, ImapError> {
+        let mut buf = Vec::new();
+        let n = (&mut self.r)
+            .take(MAX_LINE as u64 + 2)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            return Err(ImapError::Closed);
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(if buf.len() > MAX_LINE {
+                ImapError::Protocol("response line too long".into())
+            } else {
+                ImapError::Closed
+            });
+        }
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        Ok(buf)
+    }
+
+    /// Reads one whole response, following any literals it announces.
+    async fn response(&mut self) -> Result<Response, ImapError> {
+        let mut resp = Response::default();
+        loop {
+            let line = self.line().await?;
+            match literal_len(&line) {
+                Some((head, len)) => {
+                    if len > MAX_LITERAL {
+                        return Err(ImapError::Protocol(format!(
+                            "literal of {len} bytes is over the {MAX_LITERAL}-byte limit"
+                        )));
+                    }
+                    resp.text.push_str(&text(head));
+                    resp.text.push('\0');
+                    let mut lit = vec![0; len];
+                    self.r.read_exact(&mut lit).await?;
+                    resp.literals.push(lit);
+                }
+                None => {
+                    resp.text.push_str(&text(&line));
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).replace('\0', "\u{FFFD}")
+}
+
+/// If `line` ends with a literal announcement `{n}`, the text before it and
+/// `n`.
+fn literal_len(line: &[u8]) -> Option<(&[u8], usize)> {
+    let body = line.strip_suffix(b"}")?;
+    let open = body.iter().rposition(|&b| b == b'{')?;
+    let digits = &body[open + 1..];
+    if digits.is_empty() || digits.len() > 10 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some((&line[..open], n))
+}
+
+/// What `EXAMINE` reported about a mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxStatus {
+    /// `UIDVALIDITY`: UIDs are only comparable while this is unchanged.
+    pub uid_validity: u32,
+    /// Number of messages.
+    pub exists: u32,
+}
+
+/// A logged-in connection for one mailbox owner.
+pub struct ImapSession {
+    conn: Conn,
+    timeout: Duration,
+    next_tag: u32,
+    selected: Option<MailboxStatus>,
+}
+
+impl fmt::Debug for ImapSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImapSession")
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of a tagged command: untagged responses and the tagged text.
+struct Done {
+    untagged: Vec<Response>,
+}
+
+impl ImapSession {
+    fn tag(&mut self) -> String {
+        self.next_tag += 1;
+        format!("w{}", self.next_tag)
+    }
+
+    async fn greeting(&mut self) -> Result<(), ImapError> {
+        let r = within(self.timeout, self.conn.response()).await??;
+        if r.text.starts_with("* OK") {
+            Ok(())
+        } else {
+            Err(ImapError::Protocol(format!(
+                "unexpected greeting: {}",
+                clip(&r.text)
+            )))
+        }
+    }
+
+    async fn authenticate(
+        &mut self,
+        user: &str,
+        master: &str,
+        password: &Secret,
+    ) -> Result<(), ImapError> {
+        let tag = self.tag();
+        let timeout = self.timeout;
+        let mut plain = Vec::with_capacity(user.len() + master.len() + password.0.len() + 2);
+        plain.extend_from_slice(user.as_bytes());
+        plain.push(0);
+        plain.extend_from_slice(master.as_bytes());
+        plain.push(0);
+        plain.extend_from_slice(password.0.as_bytes());
+        let mut ir = B64.encode(&plain).into_bytes();
+        ir.extend_from_slice(b"\r\n");
+        // Without SASL-IR: wait for the `+` continuation, which every IMAP
+        // server sends, then the credentials.
+        let result = within(timeout, async {
+            self.conn
+                .send(format!("{tag} AUTHENTICATE PLAIN\r\n").as_bytes())
+                .await?;
+            loop {
+                let r = self.conn.response().await?;
+                if r.text.starts_with('+') {
+                    self.conn.send(&ir).await?;
+                    break;
+                }
+                if r.text.starts_with(&format!("{tag} ")) {
+                    return Ok(Err(r));
+                }
+                check_untagged(&r)?;
+            }
+            self.finish(&tag).await
+        })
+        .await?;
+        plain.fill(0);
+        ir.fill(0);
+        match result? {
+            Ok(_) => Ok(()),
+            Err(r) => Err(ImapError::LoginRefused {
+                user: user.to_owned(),
+                text: clip(status_text(&r.text, &tag)),
+            }),
+        }
+    }
+
+    /// Reads to the tagged response of `tag`: `Ok(Ok(..))` for OK,
+    /// `Ok(Err(tagged))` for NO or BAD.
+    async fn finish(&mut self, tag: &str) -> Result<Result<Done, Response>, ImapError> {
+        let prefix = format!("{tag} ");
+        let mut untagged = Vec::new();
+        loop {
+            let r = self.conn.response().await?;
+            if let Some(rest) = r.text.strip_prefix(&prefix) {
+                return Ok(if rest.starts_with("OK") {
+                    Ok(Done { untagged })
+                } else {
+                    Err(r)
+                });
+            }
+            if r.text.starts_with('+') {
+                return Err(ImapError::Protocol(
+                    "unexpected continuation request".into(),
+                ));
+            }
+            check_untagged(&r)?;
+            untagged.push(r);
+        }
+    }
+
+    async fn command(&mut self, name: &'static str, args: &str) -> Result<Done, ImapError> {
+        let tag = self.tag();
+        let line = if args.is_empty() {
+            format!("{tag} {name}\r\n")
+        } else {
+            format!("{tag} {name} {args}\r\n")
+        };
+        let timeout = self.timeout;
+        let result = within(timeout, async {
+            self.conn.send(line.as_bytes()).await?;
+            self.finish(&tag).await
+        })
+        .await??;
+        result.map_err(|r| ImapError::Refused {
+            command: name,
+            text: clip(status_text(&r.text, &tag)),
+        })
+    }
+
+    /// Opens `mailbox` read only (`EXAMINE`): the Wharf never changes
+    /// flags in this slice.
+    pub async fn examine(&mut self, mailbox: &str) -> Result<MailboxStatus, ImapError> {
+        let quoted = quote_mailbox(mailbox)?;
+        self.selected = None;
+        let done = self.command("EXAMINE", &quoted).await?;
+        let mut uid_validity = None;
+        let mut exists = None;
+        for r in &done.untagged {
+            if let Some(v) = r
+                .text
+                .strip_prefix("* OK [UIDVALIDITY ")
+                .and_then(|t| t.split(']').next())
+            {
+                uid_validity = v.parse().ok();
+            } else if let Some(n) = r
+                .text
+                .strip_prefix("* ")
+                .and_then(|t| t.strip_suffix(" EXISTS"))
+            {
+                exists = n.parse().ok();
+            }
+        }
+        let status = MailboxStatus {
+            uid_validity: uid_validity
+                .ok_or_else(|| ImapError::Protocol("EXAMINE gave no UIDVALIDITY".into()))?,
+            exists: exists.ok_or_else(|| ImapError::Protocol("EXAMINE gave no EXISTS".into()))?,
+        };
+        self.selected = Some(status);
+        Ok(status)
+    }
+
+    fn selected(&self) -> Result<MailboxStatus, ImapError> {
+        self.selected.ok_or(ImapError::Invalid {
+            what: "state",
+            reason: "no mailbox is open; call examine first",
+        })
+    }
+
+    /// The UIDs of every message in the open mailbox, ascending.
+    pub async fn uids(&mut self) -> Result<Vec<u32>, ImapError> {
+        if self.selected()?.exists == 0 {
+            return Ok(Vec::new());
+        }
+        let done = self.command("UID FETCH", "1:* (UID)").await?;
+        let mut uids: Vec<u32> = done.untagged.iter().filter_map(fetch_uid).collect();
+        uids.sort_unstable();
+        uids.dedup();
+        Ok(uids)
+    }
+
+    /// The raw message with `uid` in the open mailbox, or `None` if there
+    /// is none. Uses `BODY.PEEK[]`, so the message stays unread.
+    pub async fn fetch(&mut self, uid: u32) -> Result<Option<Vec<u8>>, ImapError> {
+        self.selected()?;
+        if uid == 0 {
+            return Err(ImapError::Invalid {
+                what: "UID",
+                reason: "UIDs start at 1",
+            });
+        }
+        let done = self
+            .command("UID FETCH", &format!("{uid} (UID BODY.PEEK[])"))
+            .await?;
+        for mut r in done.untagged {
+            if fetch_uid(&r) != Some(uid) {
+                continue;
+            }
+            if let Some(index) = r.literal_index_after("BODY[]") {
+                return Ok(Some(r.literals.swap_remove(index)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ends the session politely. Dropping the session also closes it.
+    pub async fn logout(mut self) -> Result<(), ImapError> {
+        let tag = self.tag();
+        let timeout = self.timeout;
+        within(timeout, async {
+            self.conn
+                .send(format!("{tag} LOGOUT\r\n").as_bytes())
+                .await?;
+            loop {
+                let r = match self.conn.response().await {
+                    Ok(r) => r,
+                    Err(ImapError::Closed) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                if r.text.starts_with(&format!("{tag} ")) {
+                    return Ok(());
+                }
+            }
+        })
+        .await?
+    }
+}
+
+/// An untagged `* BYE` ends the session: report it rather than wait.
+fn check_untagged(r: &Response) -> Result<(), ImapError> {
+    if r.text.starts_with("* BYE") {
+        Err(ImapError::Protocol(format!(
+            "server closed the session: {}",
+            clip(&r.text)
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// The UID in an untagged `* n FETCH (... UID u ...)` response.
+fn fetch_uid(r: &Response) -> Option<u32> {
+    let rest = r.text.strip_prefix("* ")?;
+    let (seq, rest) = rest.split_once(' ')?;
+    seq.parse::<u32>().ok()?;
+    let items = rest.strip_prefix("FETCH (")?;
+    let mut words = items.split([' ', '(', ')']);
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("UID") {
+            return words.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn status_text<'a>(tagged: &'a str, tag: &str) -> &'a str {
+    tagged
+        .strip_prefix(tag)
+        .map(str::trim_start)
+        .unwrap_or(tagged)
+}
+
+/// Server text for an error: printable, at most [`MAX_ERROR_TEXT`] chars.
+fn clip(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_TEXT)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_announcements() {
+        assert_eq!(
+            literal_len(b"* 1 FETCH (UID 1 BODY[] {12}"),
+            Some((&b"* 1 FETCH (UID 1 BODY[] "[..], 12))
+        );
+        assert_eq!(literal_len(b"* OK done"), None);
+        assert_eq!(literal_len(b"* OK {}"), None);
+        assert_eq!(literal_len(b"* OK {12a}"), None);
+        assert_eq!(literal_len(b"* OK {99999999999}"), None);
+    }
+
+    #[test]
+    fn fetch_responses() {
+        let r = Response {
+            text: "* 3 FETCH (UID 7 RFC822.SIZE 5 BODY[] \0)".into(),
+            literals: vec![b"hello".to_vec()],
+        };
+        assert_eq!(fetch_uid(&r), Some(7));
+        assert_eq!(r.literal_index_after("BODY[]"), Some(0));
+        assert_eq!(r.literal_index_after("BODY[TEXT]"), None);
+        let r = Response {
+            text: "* 3 FETCH (FLAGS (\\Seen) UID 9)".into(),
+            literals: vec![],
+        };
+        assert_eq!(fetch_uid(&r), Some(9));
+        let r = Response {
+            text: "* 3 FETCH (FLAGS (\\Seen))".into(),
+            literals: vec![],
+        };
+        assert_eq!(fetch_uid(&r), None, "unsolicited flag update");
+        let r = Response {
+            text: "* 3 EXISTS".into(),
+            literals: vec![],
+        };
+        assert_eq!(fetch_uid(&r), None);
+    }
+
+    #[test]
+    fn users_and_mailboxes() {
+        assert!(check_user("alice@example.org").is_ok());
+        for bad in ["", "a b", "alice*wharf", "a\r\nb", &"x".repeat(256)] {
+            assert!(check_user(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(quote_mailbox("INBOX").unwrap(), "\"INBOX\"");
+        assert_eq!(quote_mailbox(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        for bad in ["", "a\r\nb", "Entwürfe"] {
+            assert!(quote_mailbox(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn secret_and_errors_stay_quiet() {
+        let s = Secret("hunter2".into());
+        assert!(!format!("{s:?}").contains("hunter2"));
+        assert_eq!(clip("a\r\nb"), "a  b");
+        assert_eq!(clip(&"y".repeat(500)).len(), MAX_ERROR_TEXT);
+    }
+}
