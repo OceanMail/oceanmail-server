@@ -12,7 +12,7 @@
 //!
 //! The master password opens every mailbox. It is read from an owner-only
 //! file (Q25: lab only on disk), kept out of `Debug` and error text, and sent
-//! only over implicit TLS, or in clear to a loopback host (checked in
+//! only over implicit TLS, or in clear to a literal loopback IP address (checked in
 //! `crate::config`). There is no STARTTLS: no plaintext phase to strip.
 //!
 //! The client is small on purpose: one command at a time, a limit on every
@@ -37,6 +37,9 @@ use crate::config::MailcowImapConfig;
 const MAX_LINE: usize = 64 * 1024;
 /// Largest literal (a message body) the client accepts.
 pub const MAX_LITERAL: usize = 64 * 1024 * 1024;
+/// Most bytes (lines and literals together) read for one command, so a
+/// response of many literals cannot use memory up to the timeout.
+pub const MAX_COMMAND_BYTES: usize = 2 * MAX_LITERAL;
 /// Most server text kept in an error.
 const MAX_ERROR_TEXT: usize = 200;
 
@@ -279,6 +282,9 @@ impl Response {
 struct Conn {
     r: BufReader<tokio::io::ReadHalf<Box<dyn Stream>>>,
     w: tokio::io::WriteHalf<Box<dyn Stream>>,
+    /// Bytes still allowed before the current command's tagged response;
+    /// reset by each [`Conn::send`].
+    budget: usize,
 }
 
 impl Conn {
@@ -287,10 +293,12 @@ impl Conn {
         Self {
             r: BufReader::new(r),
             w,
+            budget: MAX_COMMAND_BYTES,
         }
     }
 
     async fn send(&mut self, line: &[u8]) -> Result<(), ImapError> {
+        self.budget = MAX_COMMAND_BYTES;
         self.w.write_all(line).await?;
         self.w.flush().await?;
         Ok(())
@@ -300,15 +308,19 @@ impl Conn {
     /// over [`MAX_LINE`].
     async fn line(&mut self) -> Result<Vec<u8>, ImapError> {
         let mut buf = Vec::new();
+        let limit = (MAX_LINE + 2).min(self.budget);
         let n = (&mut self.r)
-            .take(MAX_LINE as u64 + 2)
+            .take(limit as u64)
             .read_until(b'\n', &mut buf)
             .await?;
-        if n == 0 {
+        if n == 0 && limit > 0 {
             return Err(ImapError::Closed);
         }
+        self.budget -= n;
         if !buf.ends_with(b"\n") {
-            return Err(if buf.len() > MAX_LINE {
+            return Err(if n == limit && self.budget == 0 {
+                over_budget()
+            } else if buf.len() > MAX_LINE {
                 ImapError::Protocol("response line too long".into())
             } else {
                 ImapError::Closed
@@ -333,6 +345,10 @@ impl Conn {
                             "literal of {len} bytes is over the {MAX_LITERAL}-byte limit"
                         )));
                     }
+                    if len > self.budget {
+                        return Err(over_budget());
+                    }
+                    self.budget -= len;
                     resp.text.push_str(&text(head));
                     resp.text.push('\0');
                     let mut lit = vec![0; len];
@@ -346,6 +362,12 @@ impl Conn {
             }
         }
     }
+}
+
+fn over_budget() -> ImapError {
+    ImapError::Protocol(format!(
+        "response over the {MAX_COMMAND_BYTES}-byte limit for one command"
+    ))
 }
 
 fn text(b: &[u8]) -> String {
@@ -370,7 +392,7 @@ fn literal_len(line: &[u8]) -> Option<(&[u8], usize)> {
 pub struct MailboxStatus {
     /// `UIDVALIDITY`: UIDs are only comparable while this is unchanged.
     pub uid_validity: u32,
-    /// Number of messages.
+    /// Number of messages when the mailbox was opened (a snapshot).
     pub exists: u32,
 }
 
@@ -428,13 +450,16 @@ impl ImapSession {
     ) -> Result<(), ImapError> {
         let tag = self.tag();
         let timeout = self.timeout;
+        // The credential is not wiped from memory afterwards: neither the
+        // buffers here nor the stored password are zeroized, so no such
+        // guarantee is claimed.
         let mut plain = Vec::with_capacity(user.len() + master.len() + password.0.len() + 2);
         plain.extend_from_slice(user.as_bytes());
         plain.push(0);
         plain.extend_from_slice(master.as_bytes());
         plain.push(0);
         plain.extend_from_slice(password.0.as_bytes());
-        let mut ir = B64.encode(&plain).into_bytes();
+        let mut ir = B64.encode(plain).into_bytes();
         ir.extend_from_slice(b"\r\n");
         // Without SASL-IR: wait for the `+` continuation, which every IMAP
         // server sends, then the credentials.
@@ -456,8 +481,6 @@ impl ImapSession {
             self.finish(&tag).await
         })
         .await?;
-        plain.fill(0);
-        ir.fill(0);
         match result? {
             Ok(_) => Ok(()),
             Err(r) => Err(ImapError::LoginRefused {
@@ -584,9 +607,9 @@ impl ImapSession {
 
     /// The UIDs of every message in the open mailbox, ascending.
     pub async fn uids(&mut self) -> Result<Vec<u32>, ImapError> {
-        if self.selected()?.exists == 0 {
-            return Ok(Vec::new());
-        }
+        // Always asked: `exists` from EXAMINE is a snapshot, and mail can
+        // arrive while the session is open.
+        self.selected()?;
         let done = self.command("UID FETCH", "1:* (UID)").await?;
         let mut uids: Vec<u32> = done.untagged.iter().filter_map(fetch_uid).collect();
         uids.sort_unstable();
@@ -740,6 +763,28 @@ mod tests {
         for bad in ["", "a\r\nb", "Entwürfe"] {
             assert!(quote_mailbox(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn one_command_has_a_byte_budget() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut conn = Conn::new(Box::new(client));
+        conn.budget = 100;
+        // Two literals, each small, together over the budget.
+        let mut resp = b"* 1 FETCH (BODY[1] {40}\r\n".to_vec();
+        resp.extend_from_slice(&[b'a'; 40]);
+        resp.extend_from_slice(b" BODY[2] {40}\r\n");
+        resp.extend_from_slice(&[b'b'; 40]);
+        resp.extend_from_slice(b")\r\n");
+        server.write_all(&resp).await.unwrap();
+        let err = conn.response().await.unwrap_err();
+        assert!(
+            matches!(&err, ImapError::Protocol(t) if t.contains("limit for one command")),
+            "{err:?}"
+        );
+        // Sending the next command restores the full budget.
+        conn.send(b"w2 NOOP\r\n").await.unwrap();
+        assert_eq!(conn.budget, MAX_COMMAND_BYTES);
     }
 
     #[test]

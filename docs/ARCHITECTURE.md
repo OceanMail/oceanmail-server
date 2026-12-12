@@ -65,7 +65,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` | `7` | remove Station registration requests still pending after this many days, 1 to 365 |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 | `OCEANMAIL_MAILCOW_IMAP_HOST` | none (off) | mailcow Dovecot host the Wharf reads as the master user (#36); host name or IP, also the TLS name |
-| `OCEANMAIL_MAILCOW_IMAP_TLS` | `on` | implicit TLS; `off` is accepted only for a loopback host. No STARTTLS |
+| `OCEANMAIL_MAILCOW_IMAP_TLS` | `on` | implicit TLS; `off` is accepted only for a literal loopback IP (not `localhost`). No STARTTLS |
 | `OCEANMAIL_MAILCOW_IMAP_PORT` | `993` (`143` with TLS off) | IMAP port |
 | `OCEANMAIL_MAILCOW_IMAP_CA_FILE` | none, required with TLS | PEM CA certificates trusted for mailcow's IMAP certificate (the system bundle for a public certificate) |
 | `OCEANMAIL_MAILCOW_IMAP_MASTER_USER` | none, required with the host | Dovecot master user name |

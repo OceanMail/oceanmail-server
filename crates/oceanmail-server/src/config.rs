@@ -244,15 +244,14 @@ impl Config {
     }
 }
 
-/// True for `localhost` and loopback IP addresses: the only hosts the
-/// master-user credential may be sent to without TLS.
+/// True only for a literal loopback IP address: the only host the
+/// master-user credential may be sent to without TLS. A name such as
+/// `localhost` is refused, because it goes through the system resolver.
 fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn mailcow_imap_from(
@@ -584,7 +583,12 @@ mod tests {
         assert!(c.tls.is_some());
         assert_eq!(c.timeout.as_secs(), DEFAULT_MAILCOW_IMAP_TIMEOUT_SECS);
         // The master password never leaves the host in clear.
-        for h in ["mail.example.org", "10.0.0.5", "localhost.example.org"] {
+        for h in [
+            "mail.example.org",
+            "10.0.0.5",
+            "localhost",
+            "localhost.example.org",
+        ] {
             let err = Config::from_lookup(lookup(&[
                 base,
                 ("OCEANMAIL_MAILCOW_IMAP_HOST", h),
@@ -604,7 +608,7 @@ mod tests {
                 "{h}"
             );
         }
-        for h in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+        for h in ["127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
             let c = Config::from_lookup(lookup(&[
                 base,
                 ("OCEANMAIL_MAILCOW_IMAP_HOST", h),

@@ -88,6 +88,10 @@ async fn lists_and_fetches_as_the_master_user() {
     let mut s = client.open("bob@oceanmail.test").await.unwrap();
     assert_eq!(s.examine("INBOX").await.unwrap().exists, 0);
     assert!(s.uids().await.unwrap().is_empty());
+    // Mail that arrives while the session is open is listed: the count
+    // from EXAMINE is not used as a shortcut.
+    imap.add_message("bob@oceanmail.test", b"Subject: late\r\n\r\nlate\r\n");
+    assert_eq!(s.uids().await.unwrap(), [1]);
     drop(s);
 
     assert_eq!(
