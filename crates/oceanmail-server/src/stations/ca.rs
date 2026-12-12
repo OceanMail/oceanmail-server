@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
@@ -22,6 +22,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -266,6 +267,39 @@ pub struct ServerCertResolver {
     lifetime: ServerCertLifetime,
     provider: Arc<CryptoProvider>,
     current: RwLock<CurrentCert>,
+    rotations: Mutex<Rotations>,
+}
+
+/// What the last rotations did, for operator status.
+#[derive(Debug, Default)]
+struct Rotations {
+    last_attempt_at: Option<OffsetDateTime>,
+    last_success_at: Option<OffsetDateTime>,
+    consecutive_failures: u32,
+    failing_since: Option<OffsetDateTime>,
+}
+
+/// Operator view of the Station listener's Server certificate (`GET
+/// /statusz`), so monitoring can alert before Stations refuse the Server.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ServerCertStatus {
+    /// `ok`, `rotation_failing` (the last rotation failed; the current
+    /// certificate is still served) or `expired`.
+    pub state: &'static str,
+    pub server_cert_sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub not_after: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_rotation_attempt_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_rotation_success_at: Option<OffsetDateTime>,
+    /// Failed rotations in a row; 0 after a success. The error itself is in
+    /// the `error` log line, not here.
+    pub consecutive_rotation_failures: u32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub rotation_failing_since: Option<OffsetDateTime>,
 }
 
 impl fmt::Debug for ServerCertResolver {
@@ -330,15 +364,66 @@ impl ServerCertResolver {
     }
 
     /// Issue a new Server certificate and serve it from the next handshake.
+    /// The outcome is recorded for [`status`](ServerCertResolver::status).
     pub fn rotate(&self) -> Result<(), CaError> {
-        let next = issue_server_cert(
-            &self.ca,
-            &self.sans,
-            self.lifetime.valid_for,
-            &self.provider,
-        )?;
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-        Ok(())
+        self.rotate_with(|| {
+            issue_server_cert(
+                &self.ca,
+                &self.sans,
+                self.lifetime.valid_for,
+                &self.provider,
+            )
+        })
+    }
+
+    fn rotate_with(
+        &self,
+        issue: impl FnOnce() -> Result<CurrentCert, CaError>,
+    ) -> Result<(), CaError> {
+        let now = OffsetDateTime::now_utc();
+        let result = issue();
+        let mut r = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
+        r.last_attempt_at = Some(now);
+        match result {
+            Ok(next) => {
+                *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+                r.last_success_at = Some(now);
+                r.consecutive_failures = 0;
+                r.failing_since = None;
+                Ok(())
+            }
+            Err(e) => {
+                r.consecutive_failures = r.consecutive_failures.saturating_add(1);
+                r.failing_since.get_or_insert(now);
+                Err(e)
+            }
+        }
+    }
+
+    /// The certificate now served and how its rotations have gone.
+    pub fn status(&self, now: OffsetDateTime) -> ServerCertStatus {
+        let (sha256, not_after) = {
+            let c = self.read();
+            (c.sha256, c.not_after)
+        };
+        let r = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
+        let state = if now >= not_after {
+            "expired"
+        } else if r.consecutive_failures > 0 {
+            "rotation_failing"
+        } else {
+            "ok"
+        };
+        ServerCertStatus {
+            state,
+            server_cert_sha256: hex(&sha256),
+            not_after,
+            renew_at: not_after - self.lifetime.renew_before,
+            last_rotation_attempt_at: r.last_attempt_at,
+            last_rotation_success_at: r.last_success_at,
+            consecutive_rotation_failures: r.consecutive_failures,
+            rotation_failing_since: r.failing_since,
+        }
     }
 
     /// SHA-256 of the certificate now served.
@@ -450,6 +535,7 @@ pub fn server_tls(
         lifetime,
         provider: provider.clone(),
         current: RwLock::new(current),
+        rotations: Mutex::new(Rotations::default()),
     });
 
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -560,6 +646,55 @@ mod tests {
         tls.certs.rotate().unwrap();
         assert_ne!(tls.certs.current_sha256(), first, "a new certificate");
         assert!(tls.certs.not_after() >= first_not_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_rotation_shows_in_the_status() {
+        let dir = tmpdir("status");
+        let ca = Arc::new(StationCa::init(&dir).unwrap());
+        let tls = server_tls(ca, &["server.test".into()], ServerCertLifetime::default()).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let s = tls.certs.status(now);
+        assert_eq!(s.state, "ok");
+        assert_eq!(s.server_cert_sha256, hex(&tls.certs.current_sha256()));
+        assert_eq!(s.not_after, tls.certs.not_after());
+        assert_eq!(s.renew_at, tls.certs.renew_at());
+        assert_eq!(s.last_rotation_attempt_at, None);
+        assert_eq!(s.consecutive_rotation_failures, 0);
+
+        let served = tls.certs.current_sha256();
+        for _ in 0..2 {
+            let r = tls
+                .certs
+                .rotate_with(|| Err(CaError::Tls("CA key unavailable".into())));
+            assert!(r.is_err());
+        }
+        let s = tls.certs.status(OffsetDateTime::now_utc());
+        assert_eq!(s.state, "rotation_failing");
+        assert_eq!(s.consecutive_rotation_failures, 2);
+        assert!(s.rotation_failing_since.is_some());
+        assert!(s.last_rotation_attempt_at >= s.rotation_failing_since);
+        assert_eq!(s.last_rotation_success_at, None);
+        assert_eq!(
+            tls.certs.current_sha256(),
+            served,
+            "the old certificate is still served"
+        );
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["state"], "rotation_failing");
+        assert_eq!(json["consecutive_rotation_failures"], 2);
+
+        // Past expiry the state says so, failing or not.
+        assert_eq!(tls.certs.status(s.not_after).state, "expired");
+
+        tls.certs.rotate().unwrap();
+        let s = tls.certs.status(OffsetDateTime::now_utc());
+        assert_eq!(s.state, "ok");
+        assert_eq!(s.consecutive_rotation_failures, 0);
+        assert_eq!(s.rotation_failing_since, None);
+        assert!(s.last_rotation_success_at.is_some());
+        assert_ne!(s.server_cert_sha256, hex(&served));
         let _ = fs::remove_dir_all(&dir);
     }
 
