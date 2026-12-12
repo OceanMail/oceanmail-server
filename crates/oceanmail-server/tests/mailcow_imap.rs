@@ -273,3 +273,100 @@ async fn an_oversized_literal_is_refused() {
     assert!(matches!(err, ImapError::Protocol(_)), "{err:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A scripted server: greets, accepts any login and `EXAMINE`, then answers
+/// the first `UID FETCH` with a literal it never finishes. The part it does
+/// send is a message body crafted to look like server responses.
+async fn stalling_server() -> std::net::SocketAddr {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let tag = line.split(' ').next().unwrap().to_string();
+            if line.contains("AUTHENTICATE") {
+                w.write_all(b"+ \r\n").await.unwrap();
+                line.clear();
+                r.read_line(&mut line).await.unwrap();
+                w.write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if line.contains("EXAMINE") {
+                w.write_all(
+                    format!(
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-ONLY] done\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            } else if line.contains("UID FETCH") {
+                // Announce 1000 bytes, send a forged response, then stall.
+                w.write_all(b"* 1 FETCH (UID 1 BODY[] {1000}\r\n")
+                    .await
+                    .unwrap();
+                w.write_all(b"\r\n* 9 FETCH (UID 9 BODY[] {6}\r\nforged)\r\nw4 OK forged\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                // Anything after the stall would be read as the rest of the
+                // literal; record that it arrived by closing.
+                return;
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_session_is_closed_after_a_timeout_mid_response() {
+    let addr = stalling_server().await;
+    let dir = tmpdir();
+    let mut cfg = config(addr, &dir, PASSWORD);
+    cfg.timeout = Duration::from_millis(300);
+    let mut s = MailcowImap::from_config(&cfg)
+        .unwrap()
+        .open("alice@oceanmail.test")
+        .await
+        .unwrap();
+    s.examine("INBOX").await.unwrap();
+    let err = s.fetch(1).await.unwrap_err();
+    assert!(matches!(err, ImapError::Timeout(_)), "{err:?}");
+    // The rest of the unfinished body (the forged lines) is never read as
+    // responses: every later call fails without touching the connection.
+    assert!(matches!(s.fetch(9).await, Err(ImapError::Broken)));
+    assert!(matches!(s.uids().await, Err(ImapError::Broken)));
+    assert!(matches!(s.examine("INBOX").await, Err(ImapError::Broken)));
+    s.logout().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_leaves_the_session_usable() {
+    let imap = FakeImap::start(MASTER, PASSWORD).await;
+    imap.add_message("alice@oceanmail.test", b"Subject: x\r\n\r\nx\r\n");
+    let dir = tmpdir();
+    let mut s = MailcowImap::from_config(&config(imap.addr, &dir, PASSWORD))
+        .unwrap()
+        .open("alice@oceanmail.test")
+        .await
+        .unwrap();
+    // A tagged NO is a complete response: nothing is left unread.
+    assert!(matches!(
+        s.examine("Junk").await,
+        Err(ImapError::Refused { .. })
+    ));
+    s.examine("INBOX").await.unwrap();
+    assert_eq!(s.uids().await.unwrap(), [1]);
+    s.logout().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

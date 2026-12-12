@@ -62,6 +62,8 @@ pub enum ImapError {
     LoginRefused { user: String, text: String },
     #[error("mailcow IMAP: {command} refused: {text}")]
     Refused { command: &'static str, text: String },
+    #[error("mailcow IMAP: session closed after an earlier timeout or protocol error")]
+    Broken,
     #[error("mailcow IMAP: invalid {what}: {reason}")]
     Invalid {
         what: &'static str,
@@ -149,6 +151,7 @@ impl MailcowImap {
             timeout: self.timeout,
             next_tag: 0,
             selected: None,
+            broken: false,
         };
         session.greeting().await?;
         session
@@ -377,12 +380,19 @@ pub struct ImapSession {
     timeout: Duration,
     next_tag: u32,
     selected: Option<MailboxStatus>,
+    /// Set by any error other than a clean tagged NO or BAD: a timeout,
+    /// I/O or protocol error can leave unread bytes (say, the rest of a
+    /// message body) on the connection, and reading on would take text the
+    /// message's sender wrote for server responses. A broken session sends
+    /// nothing more and answers every call with [`ImapError::Broken`].
+    broken: bool,
 }
 
 impl fmt::Debug for ImapSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImapSession")
             .field("selected", &self.selected)
+            .field("broken", &self.broken)
             .finish_non_exhaustive()
     }
 }
@@ -481,7 +491,31 @@ impl ImapSession {
         }
     }
 
+    /// Marks the session broken on any error that is not a clean refusal.
+    fn guard<T>(&mut self, result: Result<T, ImapError>) -> Result<T, ImapError> {
+        if let Err(e) = &result
+            && !matches!(
+                e,
+                ImapError::Refused { .. }
+                    | ImapError::LoginRefused { .. }
+                    | ImapError::Invalid { .. }
+            )
+        {
+            self.broken = true;
+            self.selected = None;
+        }
+        result
+    }
+
     async fn command(&mut self, name: &'static str, args: &str) -> Result<Done, ImapError> {
+        if self.broken {
+            return Err(ImapError::Broken);
+        }
+        let result = self.command_inner(name, args).await;
+        self.guard(result)
+    }
+
+    async fn command_inner(&mut self, name: &'static str, args: &str) -> Result<Done, ImapError> {
         let tag = self.tag();
         let line = if args.is_empty() {
             format!("{tag} {name}\r\n")
@@ -523,16 +557,25 @@ impl ImapSession {
                 exists = n.parse().ok();
             }
         }
-        let status = MailboxStatus {
-            uid_validity: uid_validity
-                .ok_or_else(|| ImapError::Protocol("EXAMINE gave no UIDVALIDITY".into()))?,
-            exists: exists.ok_or_else(|| ImapError::Protocol("EXAMINE gave no EXISTS".into()))?,
+        let status = match (uid_validity, exists) {
+            (Some(uid_validity), Some(exists)) => MailboxStatus {
+                uid_validity,
+                exists,
+            },
+            _ => {
+                return self.guard(Err(ImapError::Protocol(
+                    "EXAMINE gave no UIDVALIDITY or no EXISTS".into(),
+                )));
+            }
         };
         self.selected = Some(status);
         Ok(status)
     }
 
     fn selected(&self) -> Result<MailboxStatus, ImapError> {
+        if self.broken {
+            return Err(ImapError::Broken);
+        }
         self.selected.ok_or(ImapError::Invalid {
             what: "state",
             reason: "no mailbox is open; call examine first",
@@ -577,6 +620,10 @@ impl ImapSession {
 
     /// Ends the session politely. Dropping the session also closes it.
     pub async fn logout(mut self) -> Result<(), ImapError> {
+        if self.broken {
+            // Nothing more is sent on a broken connection; dropping it closes it.
+            return Ok(());
+        }
         let tag = self.tag();
         let timeout = self.timeout;
         within(timeout, async {
