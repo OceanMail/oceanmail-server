@@ -49,11 +49,14 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 
 - **Working design (ADR-027):** mailcow hands grid-bound mail to the Wharf mail intake
   after its filtering (decision 4), by a Postfix transport to the LMTP intake (same host or
-  private network; SMTP with TLS across hosts). #38 replaces the Postfix example with this.
+  private network; SMTP with TLS across hosts). #38's lab example
+  ([examples/mailcow/](examples/mailcow/README.md)) does this with a per-account
+  recipient BCC map and a transport for the intake domain only.
 - **Open:** how that hand-off relates to the copy in the mailbox. Either mailcow files the
   message in the mailbox and the Wharf learns of it over IMAP, or mailcow both files it
   and passes it to the intake. Under decision 5 the mailbox copy must exist either way;
-  the intake must not become the only copy.
+  the intake must not become the only copy. #38's example takes the second option, so
+  the mailbox copy always exists; how the two are kept from disagreeing stays open.
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation

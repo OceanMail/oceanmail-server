@@ -1,8 +1,10 @@
 //! Internet mail conversion and handoff domain.
 //!
-//! First slice, lab only: Postfix (the public SMTP/MX edge, oceanmail-project
-//! #47 D8 option A) hands inbound Internet mail to this service over LMTP.
-//! The service files each message in the account-home mailbox and queues it
+//! First slice, lab only: mailcow is the public SMTP/MX edge (ADR-027,
+//! proposed). It files each message in the user's mailcow mailbox, the
+//! never-deleted Server copy, and its Postfix hands a copy to this service
+//! over LMTP (`docs/examples/mailcow/`).
+//! The service files each copy in the account-home mailbox and queues it
 //! for every Station in the account's delivery set (ADR-015); the queue
 //! follows later grant changes (`queue`). Transfer to Stations is not
 //! implemented; it will use a standard Internet protocol over the ADR-023
