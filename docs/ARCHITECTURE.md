@@ -64,6 +64,13 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
 | `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` | `7` | remove Station registration requests still pending after this many days, 1 to 365 |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
+| `OCEANMAIL_MAILCOW_IMAP_HOST` | none (off) | mailcow Dovecot host the Wharf reads as the master user (#36); host name or IP, also the TLS name |
+| `OCEANMAIL_MAILCOW_IMAP_TLS` | `on` | implicit TLS; `off` is accepted only for a literal loopback IP (not `localhost`). No STARTTLS |
+| `OCEANMAIL_MAILCOW_IMAP_PORT` | `993` (`143` with TLS off) | IMAP port |
+| `OCEANMAIL_MAILCOW_IMAP_CA_FILE` | none, required with TLS | PEM CA certificates trusted for mailcow's IMAP certificate (the system bundle for a public certificate) |
+| `OCEANMAIL_MAILCOW_IMAP_MASTER_USER` | none, required with the host | Dovecot master user name |
+| `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE` | none, required with the host | owner-only file holding the master password (Server key, lab only under Q25) |
+| `OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS` | `30` | limit on each connect, login and command, 1 to 600 |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 
@@ -263,8 +270,11 @@ Not implemented: holder-signed joins (ADR-023 point 7).
 Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
 mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync conduit,
 reading mailcow over IMAP as a Dovecot master user. [SYNC.md](SYNC.md) describes that
-design, what is still open and the follow-up code issues. Nothing in it is implemented;
-the section below describes today's lab mailbox.
+design, what is still open and the follow-up code issues. Only the first read-only slice
+is implemented: `mailcow::imap` (#36) logs in as the master user on behalf of one mailbox
+owner (`AUTHENTICATE PLAIN`, owner as authorization identity), opens a mailbox with
+`EXAMINE`, lists its UIDs and fetches one message with `BODY.PEEK[]`. Nothing calls it
+yet. The section below describes today's lab mailbox.
 
 ## Inbound Internet mail (lab only)
 
