@@ -374,3 +374,26 @@ async fn a_refusal_leaves_the_session_usable() {
     s.logout().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_session_is_closed_when_the_caller_cancels_mid_response() {
+    let addr = stalling_server().await;
+    let dir = tmpdir();
+    // The client's own timeout is long; the caller gives up first.
+    let cfg = config(addr, &dir, PASSWORD);
+    let mut s = MailcowImap::from_config(&cfg)
+        .unwrap()
+        .open("alice@oceanmail.test")
+        .await
+        .unwrap();
+    s.examine("INBOX").await.unwrap();
+    let cancelled = tokio::time::timeout(Duration::from_millis(300), s.fetch(1)).await;
+    assert!(cancelled.is_err(), "the caller's timeout fires first");
+    // The dropped call left the rest of the body unread: nothing more is
+    // sent or read.
+    assert!(matches!(s.fetch(9).await, Err(ImapError::Broken)));
+    assert!(matches!(s.uids().await, Err(ImapError::Broken)));
+    assert!(matches!(s.examine("INBOX").await, Err(ImapError::Broken)));
+    s.logout().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

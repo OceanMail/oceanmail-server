@@ -402,7 +402,9 @@ pub struct ImapSession {
     timeout: Duration,
     next_tag: u32,
     selected: Option<MailboxStatus>,
-    /// Set by any error other than a clean tagged NO or BAD: a timeout,
+    /// Also set while a command is in flight, so a call cancelled by its
+    /// caller leaves the session broken. Set by any error other than a
+    /// clean tagged NO or BAD: a timeout,
     /// I/O or protocol error can leave unread bytes (say, the rest of a
     /// message body) on the connection, and reading on would take text the
     /// message's sender wrote for server responses. A broken session sends
@@ -534,7 +536,12 @@ impl ImapSession {
         if self.broken {
             return Err(ImapError::Broken);
         }
+        // Broken until the command finishes: if the caller drops this
+        // future mid-response (an outer timeout, `select!`, an abort), the
+        // flag stays set and the leftover bytes are never read as replies.
+        self.broken = true;
         let result = self.command_inner(name, args).await;
+        self.broken = false;
         self.guard(result)
     }
 
