@@ -11,6 +11,7 @@ pub mod config;
 pub mod db;
 pub mod home;
 pub mod http;
+pub mod keys;
 pub mod mail;
 pub mod retention;
 pub mod stations;

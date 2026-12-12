@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- Station key directory (#21, lab only; built on ADR-027, PROPOSED): signed Station key records (Ed25519 directory key, X25519 sealing key, client certificate hash, reserved OCP link key slot, validity, serial, revocation). `PUT /v0/station/keys/sealing` and `GET /v0/station/key-directory` on the Station listener; operator commands `key-directory init|show` and `keys pending|sign|revoke`; `OCEANMAIL_KEY_DIRECTORY_DIR`; migration `0016`. Contract in `docs/KEY_DIRECTORY.md`.
 - `oceanmail-server station reject-all-pending` rejects every pending Station registration in one audited step.
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.
 - TOTP recovery codes: 10 one-time codes returned when TOTP is confirmed, accepted in place of a TOTP code, `POST /v0/me/mfa/recovery-codes` to replace them. `POST /v0/me/mfa/totp/confirm` now answers `200` with `recovery_codes` instead of `204`.
