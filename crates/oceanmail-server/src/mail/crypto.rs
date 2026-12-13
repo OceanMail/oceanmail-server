@@ -9,6 +9,11 @@
 //! associated data binds it to its row and field, so values cannot be moved
 //! between messages, accounts or columns.
 //!
+//! Each wrapped account key is stored with the [`MailKey::key_id`] of the
+//! mail key that wrapped it (server #51), so a later rotation or a move to
+//! other custody knows which key opens which row, and a row wrapped under
+//! another key is refused by name instead of failing as a generic open error.
+//!
 //! Key custody: lab only. The Wharf mail key is a Server key on disk under
 //! owner question Q25 (ADR-027 decision 3) until the HSM custody decision.
 //! The never-deleted copy itself lives in mailcow (ADR-027 decision 5) and is
@@ -21,10 +26,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Bytes in a key (AES-256).
 pub const KEY_LEN: usize = 32;
+
+/// Bytes in a mail key id (see [`MailKey::key_id`]).
+pub const KEY_ID_LEN: usize = 8;
+
+/// Fixed inputs of the key-check value. Sealing one fixed plaintext under one
+/// fixed nonce is deterministic and reveals nothing about other seals: the
+/// nonce is never used with any other plaintext or additional data.
+const KEY_CHECK_AAD: &[u8] = b"oceanmail mail key check v1";
+const KEY_CHECK_NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -32,6 +47,8 @@ pub enum CryptoError {
     Rng,
     #[error("sealed value failed authentication")]
     Open,
+    #[error("wrapped under mail key {stored}, not the loaded mail key {loaded}")]
+    WrongKey { stored: String, loaded: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,11 +67,17 @@ pub enum KeyFileError {
 
 /// The Wharf mail key that wraps every account content key. Cheap to clone.
 #[derive(Clone)]
-pub struct MailKey(Arc<LessSafeKey>);
+pub struct MailKey(Arc<MailKeyInner>);
+
+struct MailKeyInner {
+    key: LessSafeKey,
+    id: [u8; KEY_ID_LEN],
+}
 
 impl fmt::Debug for MailKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("MailKey(..)")
+        // The id is public (it is stored next to every wrapped key); the key is not.
+        write!(f, "MailKey(id {})", self.key_id_hex())
     }
 }
 
@@ -131,7 +154,43 @@ impl Field {
 
 impl MailKey {
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-        Self(Arc::new(aead_key(&bytes)))
+        let key = aead_key(&bytes);
+        let mut check = [0u8; KEY_LEN].to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(KEY_CHECK_NONCE),
+            Aad::from(KEY_CHECK_AAD),
+            &mut check,
+        )
+        .expect("AES-256-GCM seal of 32 bytes");
+        let digest = Sha256::digest(&check);
+        let mut id = [0u8; KEY_ID_LEN];
+        id.copy_from_slice(&digest[..KEY_ID_LEN]);
+        Self(Arc::new(MailKeyInner { key, id }))
+    }
+
+    /// Names this key without revealing it: the first [`KEY_ID_LEN`] bytes of
+    /// the SHA-256 of a key-check value (32 zero bytes sealed under the key
+    /// with a fixed nonce and label). Stored with every account key it wraps.
+    pub fn key_id(&self) -> [u8; KEY_ID_LEN] {
+        self.0.id
+    }
+
+    /// [`Self::key_id`] in hex, for logs and errors.
+    pub fn key_id_hex(&self) -> String {
+        crate::stations::ca::hex(&self.0.id)
+    }
+
+    /// Refuse a wrapped account key that a stored id says another mail key
+    /// wrapped. Checked before unwrapping, so the error names both keys.
+    pub fn check_key_id(&self, stored: &[u8]) -> Result<(), CryptoError> {
+        if stored == self.0.id {
+            Ok(())
+        } else {
+            Err(CryptoError::WrongKey {
+                stored: crate::stations::ca::hex(stored),
+                loaded: self.key_id_hex(),
+            })
+        }
     }
 
     /// Load the key from an owner-only file of 64 hex digits.
@@ -199,7 +258,7 @@ impl MailKey {
     pub fn new_wrapped_content_key(&self, account_id: Uuid) -> Result<Vec<u8>, CryptoError> {
         let k: [u8; KEY_LEN] = random()?;
         seal(
-            &self.0,
+            &self.0.key,
             &aad("oceanmail account content key v1", &[account_id]),
             &k,
         )
@@ -208,7 +267,7 @@ impl MailKey {
     /// Unwrap `account_id`'s content key.
     pub fn content_key(&self, account_id: Uuid, wrapped: &[u8]) -> Result<ContentKey, CryptoError> {
         let k = open(
-            &self.0,
+            &self.0.key,
             &aad("oceanmail account content key v1", &[account_id]),
             wrapped,
         )?;
@@ -289,6 +348,29 @@ mod tests {
             ck.seal(Field::Raw, a, m, b"Subject: hi\r\n\r\nbody")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn key_id_names_the_key_and_is_checked() {
+        let k = MailKey::from_bytes([7; KEY_LEN]);
+        let same = MailKey::from_bytes([7; KEY_LEN]);
+        let other = MailKey::from_bytes([8; KEY_LEN]);
+        assert_eq!(k.key_id(), same.key_id(), "stable for one key");
+        assert_ne!(k.key_id(), other.key_id());
+        assert_eq!(k.key_id_hex().len(), 2 * KEY_ID_LEN);
+        // The id is not a prefix of the key bytes.
+        assert_ne!(&k.key_id()[..], &[7u8; KEY_ID_LEN][..]);
+        assert!(k.check_key_id(&same.key_id()).is_ok());
+        match k.check_key_id(&other.key_id()) {
+            Err(CryptoError::WrongKey { stored, loaded }) => {
+                assert_eq!(stored, other.key_id_hex());
+                assert_eq!(loaded, k.key_id_hex());
+            }
+            r => panic!("expected WrongKey, got {r:?}"),
+        }
+        assert!(k.check_key_id(&[]).is_err());
+        // Debug shows the id, never the key.
+        assert_eq!(format!("{k:?}"), format!("MailKey(id {})", k.key_id_hex()));
     }
 
     #[test]

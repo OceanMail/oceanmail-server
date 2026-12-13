@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- Stored account mail keys record which mail key wrapped them (#51): `account_mail_keys.mail_key_id` (migration `0017`), the first 8 bytes of the SHA-256 of a key-check value. It is checked before every unwrap, so a row wrapped under another mail key is refused with both ids named. Rows from before the migration get their id the first time the loaded key opens them.
 - Station key directory (#21, lab only; built on ADR-027, PROPOSED): signed Station key records (Ed25519 directory key, X25519 sealing key, client certificate hash, reserved OCP link key slot, validity, serial, revocation). `PUT /v0/station/keys/sealing` and `GET /v0/station/key-directory` on the Station listener; operator commands `key-directory init|show` and `keys pending|sign|revoke`; `OCEANMAIL_KEY_DIRECTORY_DIR`; migration `0016`. Contract in `docs/KEY_DIRECTORY.md`.
 - `oceanmail-server station reject-all-pending` rejects every pending Station registration in one audited step.
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.
@@ -20,6 +21,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- `GET /v0/me/messages` leaves out a message that does not open and logs it at `error` (ids only) instead of failing the whole list with `503` (#51). `GET /v0/me/messages/{id}/raw` for that message still fails.
 - `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0014), so deleting an account with mail is refused instead of silently deleting the mail.
 
 ### Changed
