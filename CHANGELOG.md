@@ -20,6 +20,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- Server key files on disk (lab only, Q25) share one loader, `keyfile.rs` (#37): the Station CA, the key directory signing key and the mail key file are all created `0600` in `0700` directories and refused at start if group or others can access them. The refusal now names the mode and the `chmod` that fixes it.
 - `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0014), so deleting an account with mail is refused instead of silently deleting the mail.
 
 ### Changed

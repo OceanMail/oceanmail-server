@@ -2,17 +2,18 @@
 //! (`directory.key`) in an owner-only directory.
 //!
 //! Lab and development only (ADR-027 decision 3, Q25): no production Server
-//! until the HSM custody decision. The same file rules as the Station CA
+//! until the HSM custody decision. The shared file rules in [`crate::keyfile`]
 //! apply: created `0600` in a `0700` directory, refused at load if group or
-//! others can read it.
+//! others can access it.
 
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
+
+use crate::keyfile;
 
 pub const KEY_FILE: &str = "directory.key";
 const PEM_TAG: &str = "PRIVATE KEY";
@@ -61,17 +62,7 @@ impl DirectorySigner {
     /// Create a new signing key in `dir` (created `0700` if missing). Refuses
     /// to overwrite an existing key.
     pub fn init(dir: &Path) -> Result<Self, SignerError> {
-        if !dir.exists() {
-            let mut b = fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                b.mode(0o700);
-            }
-            b.create(dir)?;
-        }
-        check_owner_only(dir, "key directory signing key directory")?;
+        keyfile::create_owner_only_dir(dir, "key directory signing key directory")?;
         let path = dir.join(KEY_FILE);
         if path.exists() {
             return Err(SignerError::Exists(dir.display().to_string()));
@@ -79,7 +70,7 @@ impl DirectorySigner {
         let pkcs8 =
             Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| SignerError::Rng)?;
         let pem = pem::encode(&pem::Pem::new(PEM_TAG, pkcs8.as_ref().to_vec()));
-        write_private(&path, &pem)?;
+        keyfile::write_new(&path, pem.as_bytes())?;
         Self::load(dir)
     }
 
@@ -90,9 +81,8 @@ impl DirectorySigner {
         if !path.exists() {
             return Err(SignerError::Missing(dir.display().to_string()));
         }
-        check_owner_only(dir, "key directory signing key directory")?;
-        check_owner_only(&path, "key directory signing key")?;
-        let text = fs::read_to_string(&path)?;
+        keyfile::check_owner_only(dir, "key directory signing key directory")?;
+        let text = keyfile::read_owner_only(&path, "key directory signing key")?;
         let parsed = pem::parse(text).map_err(|_| SignerError::BadKey)?;
         if parsed.tag() != PEM_TAG {
             return Err(SignerError::BadKey);
@@ -119,43 +109,10 @@ impl DirectorySigner {
     }
 }
 
-fn write_private(path: &Path, contents: &str) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()
-}
-
-#[cfg(unix)]
-fn check_owner_only(path: &Path, what: &str) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(path)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{what} {} must not be accessible to group or others",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_owner_only(_path: &Path, _what: &str) -> io::Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn tmp() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("om-keydir-{}", uuid::Uuid::new_v4()))
@@ -233,9 +190,9 @@ mod tests {
         DirectorySigner::init(&dir).unwrap();
         let file = dir.join(KEY_FILE);
         fs::remove_file(&file).unwrap();
-        write_private(
+        keyfile::write_new(
             &file,
-            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
         )
         .unwrap();
         assert!(matches!(
