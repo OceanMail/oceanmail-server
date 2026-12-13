@@ -27,7 +27,7 @@ pub struct Config {
     /// Station CA directory (`OCEANMAIL_STATION_CA_DIR`), also used by the
     /// operator `station` commands without a listener.
     pub station_ca_dir: Option<std::path::PathBuf>,
-    /// LMTP handoff from the Postfix edge; off unless `OCEANMAIL_LMTP_LISTEN`
+    /// LMTP intake for copies from the mailcow edge; off unless `OCEANMAIL_LMTP_LISTEN`
     /// is set.
     pub lmtp: Option<LmtpListenerConfig>,
     /// Cleanup periods; see `crate::retention`.
