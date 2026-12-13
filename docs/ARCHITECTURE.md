@@ -55,7 +55,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
 | `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
-| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP listener for the Postfix edge; loopback only |
+| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback only |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
 | `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting |
@@ -269,14 +269,25 @@ the section below describes today's lab mailbox.
 ## Inbound Internet mail (lab only)
 
 ```text
-Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
+Internet --SMTP--> mailcow (public MX edge, filtering)
+                     |-- mailcow mailbox (Dovecot) = never-deleted Server copy
+                     `-- copy --LMTP, loopback--> oceanmail-server
                                                      -> account-home mailbox (PostgreSQL)
                                                      -> station_delivery_queue, one row per
                                                         active Station of the account
 ```
 
-- Postfix stays the public SMTP/MX edge (oceanmail-project #47 D8 option A). Example settings:
-  [examples/postfix-main.cf.snippet](examples/postfix-main.cf.snippet).
+- mailcow is the public SMTP/MX edge (ADR-027, proposed; it replaces the Postfix edge of
+  oceanmail-project #47 D8 option A). mailcow files every message it accepts in the user's
+  mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b), and a
+  per-account recipient BCC map sends a copy to the intake; the public domain is never
+  routed away from the mailbox. That BCC is an Rspamd postfilter, sent independently of
+  Dovecot delivery, so the intake copy can exist without a mailbox copy (full quota, Sieve
+  discard, failure after the milter); the example lists this gap, and decision 5 needs it
+  closed before production. mailcow runs unmodified, with update-safe override files
+  only. Example and setup: [examples/mailcow/](examples/mailcow/README.md).
+- `OCEANMAIL_MAIL_DOMAIN` is the domain of those intake copies (`wharf.oceanmail.test` in
+  the example), not a mailcow domain.
 - The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
   PIPELINING, ENHANCEDSTATUSCODES, 8BITMIME and SIZE, and answers once per recipient after
   DATA. It is plaintext and unauthenticated, so configuration refuses a non-loopback address.
@@ -285,7 +296,7 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
 - Messages over `OCEANMAIL_MAX_MESSAGE_BYTES` are refused (`552 5.3.4`) at MAIL (declared
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
-  `451` and Postfix retries; nothing half-delivered is acknowledged.
+  `451` and mailcow's Postfix retries; nothing half-delivered is acknowledged.
 - The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
   holder, cancels that account's queued rows at that Station. `station revoke` cancels the
   Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and

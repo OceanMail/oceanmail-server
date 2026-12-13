@@ -49,11 +49,20 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 
 - **Working design (ADR-027):** mailcow hands grid-bound mail to the Wharf mail intake
   after its filtering (decision 4), by a Postfix transport to the LMTP intake (same host or
-  private network; SMTP with TLS across hosts). #38 replaces the Postfix example with this.
+  private network; SMTP with TLS across hosts). #38's lab example
+  ([examples/mailcow/](examples/mailcow/README.md)) does this with a per-account
+  recipient BCC map and a transport for the intake domain only.
 - **Open:** how that hand-off relates to the copy in the mailbox. Either mailcow files the
   message in the mailbox and the Wharf learns of it over IMAP, or mailcow both files it
   and passes it to the intake. Under decision 5 the mailbox copy must exist either way;
-  the intake must not become the only copy.
+  the intake must not become the only copy. #38's example takes the second option, and
+  it does not meet that: mailcow's BCC is sent by Rspamd during the milter scan,
+  independently of Dovecot delivery, so a full quota, a Sieve discard or a failure after
+  the milter leaves the intake copy as the only one
+  ([the example's gaps](examples/mailcow/README.md#what-this-example-does-not-do)). The
+  first option, an IMAP hand-off after the mailbox has filed the message, does not have
+  that gap. Which option production uses, and how the two copies are kept from
+  disagreeing, stays open.
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation
@@ -73,7 +82,7 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 - **Conflicts:** open. When the same message changes on a Station and in mailcow (or on two
   Stations) before a sync, no rule picks the winner.
 - **Delete and tombstone rules** are the owner's rules from project #112, recorded in
-  `docs/ARCHITECTURE.md` by #56: only the user changes processed mail, unsend is narrow,
+  `docs/ARCHITECTURE.md` by #71 (from #56): only the user changes processed mail, unsend is narrow,
   tombstones are housekeeping and need Wharf agreement. This note does not restate them.
 - **Mail sent from a Station** to the Internet goes to mailcow by authenticated SMTP
   submission (working design, #39). Whether a copy is also filed in the user's mailcow
@@ -141,7 +150,7 @@ Existing, covering part of this note:
 | #49 | make the Wharf's stored mail copy transient |
 | #45 (PR) | encrypt stored mail at rest (then a short-lived cache) |
 | #55 (PR) | delivery queue follows grant changes |
-| #56 (PR) | delete and tombstone rules (docs) |
+| #71 (PR, merged) | delete and tombstone rules (docs), replacing #56 |
 | #25, #22 | protect and encrypt the never-deleted copy, now in mailcow |
 
 Proposed, to be opened once ADR-027 is accepted and the open questions above are
