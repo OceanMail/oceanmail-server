@@ -15,20 +15,27 @@ Internet --SMTP--> mailcow Postfix + Rspamd (filtering)
                                                                  -> station_delivery_queue
 ```
 
-**The mailbox copy always exists (ADR-027 decision 5, Q26b).** mailcow files every
-message it accepts in the user's mailbox, as it does for any mailcow domain. The Wharf
-intake gets a **copy**; the public domain is never routed away from Dovecot, so the
-intake can never become the only copy. This is the second option of
-[SYNC.md](../../SYNC.md) open question 3 (mailcow files the message *and* passes it to
-the intake). How the Wharf keeps the intake copy and the mailbox from disagreeing is
-still open there.
+**What this guarantees, and what it does not (ADR-027 decision 5, Q26b).** The public
+domain is never routed away from Dovecot: every message mailcow accepts goes to the
+user's mailbox exactly as for any mailcow domain, and the Wharf intake only ever gets a
+**copy**. That does **not** make the intake copy depend on the mailbox copy. mailcow's
+BCC map is not a Postfix `recipient_bcc_maps` entry; it is an Rspamd postfilter
+(`BCC` in `data/conf/rspamd/lua/rspamd.local.lua`) that submits a separate message to
+Postfix port 591 during the milter scan, before Postfix has accepted the original and
+before Dovecot delivers it. So the intake can hold a message the mailbox does not have
+(see [the gaps below](#what-this-example-does-not-do)), which decision 5 rules out for
+production. This lab example takes the second option of [SYNC.md](../../SYNC.md) open
+question 3 (mailcow files the message *and* passes it to the intake) and accepts that
+gap; a hand-off that runs only after the mailbox has filed the message (the first
+option, IMAP) does not have it. How the intake copy and the mailbox are kept from
+disagreeing is still open there.
 
 ## Files
 
 | File here | Goes to (mailcow) | What it does |
 |---|---|---|
 | [custom_transport.pcre](custom_transport.pcre) | `data/conf/postfix/custom_transport.pcre` | routes the intake domain `wharf.oceanmail.test` to the Wharf LMTP intake |
-| [extra.cf](extra.cf) | `data/conf/postfix/extra.cf` | message size limit in step with `OCEANMAIL_MAX_MESSAGE_BYTES` |
+| [extra.cf](extra.cf) | `data/conf/postfix/extra.cf` | message size limit in step with `OCEANMAIL_MAX_MESSAGE_BYTES`; it is mailcow's global limit, so it caps **every** mailbox on that mailcow (mailcow's default is 100 MiB) |
 | [docker-compose.override.yml](docker-compose.override.yml) | `docker-compose.override.yml` | lab only: runs the Wharf where Postfix can reach its loopback intake |
 
 ## Setup
@@ -50,12 +57,25 @@ still open there.
    `name+tag@` to `name`), because `OCEANMAIL_MAIL_DOMAIN` is set to the intake domain.
    Add the map only for an account that exists and is enabled in the Wharf, and remove it
    when the account goes: the intake answers `550 5.1.1` for unknown or disabled
-   accounts, and mailcow would bounce that copy to the original sender.
+   accounts, and mailcow would bounce that copy to the original sender. The BCC goes out
+   with the original envelope sender, so that bounce also shows the external sender the
+   intake address (`alice@wharf.oceanmail.test`).
 3. Copy the three files above into mailcow, then `docker compose up -d`
    (or `docker compose restart postfix-mailcow` after changing only the Postfix files).
 
 ## What this example does not do
 
+- **Keep the intake from holding the only copy.** The BCC is sent from Rspamd during
+  the milter scan, independently of Dovecot delivery (above). The intake copy exists
+  without a mailbox copy when Dovecot refuses the original (quota full), when a user
+  Sieve rule discards it, or when the original fails after the milter (the client drops
+  before the end-of-DATA reply, or a later Postfix stage refuses it). Decision 5 needs
+  this ruled out before production, for example by the IMAP hand-off of
+  [SYNC.md](../../SYNC.md) open question 3.
+- **An intake copy of every filed message.** mailcow sends the BCC only when Rspamd's
+  action is `no action`, `add header` or `rewrite subject`, or on a pre-result accept.
+  A message Rspamd scores higher but that the user's settings still deliver reaches the
+  mailbox with no intake copy: the opposite gap.
 - **Filtering order.** Rspamd runs as a milter before Postfix queues the message, so a
   rejected message reaches neither the mailbox nor the intake. Mail that mailcow accepts
   but files as Junk still gets an intake copy; whether Junk reaches Stations is open

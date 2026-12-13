@@ -55,8 +55,14 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 - **Open:** how that hand-off relates to the copy in the mailbox. Either mailcow files the
   message in the mailbox and the Wharf learns of it over IMAP, or mailcow both files it
   and passes it to the intake. Under decision 5 the mailbox copy must exist either way;
-  the intake must not become the only copy. #38's example takes the second option, so
-  the mailbox copy always exists; how the two are kept from disagreeing stays open.
+  the intake must not become the only copy. #38's example takes the second option, and
+  it does not meet that: mailcow's BCC is sent by Rspamd during the milter scan,
+  independently of Dovecot delivery, so a full quota, a Sieve discard or a failure after
+  the milter leaves the intake copy as the only one
+  ([the example's gaps](examples/mailcow/README.md#what-this-example-does-not-do)). The
+  first option, an IMAP hand-off after the mailbox has filed the message, does not have
+  that gap. Which option production uses, and how the two copies are kept from
+  disagreeing, stays open.
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation

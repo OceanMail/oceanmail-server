@@ -281,7 +281,10 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   oceanmail-project #47 D8 option A). mailcow files every message it accepts in the user's
   mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b), and a
   per-account recipient BCC map sends a copy to the intake; the public domain is never
-  routed away from the mailbox. mailcow runs unmodified, with update-safe override files
+  routed away from the mailbox. That BCC is an Rspamd postfilter, sent independently of
+  Dovecot delivery, so the intake copy can exist without a mailbox copy (full quota, Sieve
+  discard, failure after the milter); the example lists this gap, and decision 5 needs it
+  closed before production. mailcow runs unmodified, with update-safe override files
   only. Example and setup: [examples/mailcow/](examples/mailcow/README.md).
 - `OCEANMAIL_MAIL_DOMAIN` is the domain of those intake copies (`wharf.oceanmail.test` in
   the example), not a mailcow domain.
