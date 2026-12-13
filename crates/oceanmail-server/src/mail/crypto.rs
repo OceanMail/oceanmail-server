@@ -15,8 +15,7 @@
 //! protected there by mailcow's own Dovecot `mail_crypt`.
 
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -137,15 +136,11 @@ impl MailKey {
     /// Load the key from an owner-only file of 64 hex digits.
     pub fn load(path: &Path) -> Result<Self, KeyFileError> {
         let p = path.display().to_string();
-        crate::stations::ca::check_owner_only(path, "mail key file").map_err(|source| {
+        let text = crate::keyfile::read_owner_only(path, "mail key file").map_err(|source| {
             KeyFileError::Io {
                 path: p.clone(),
                 source,
             }
-        })?;
-        let text = fs::read_to_string(path).map_err(|source| KeyFileError::Io {
-            path: p.clone(),
-            source,
         })?;
         let hex = text.trim();
         if hex.len() != 2 * KEY_LEN || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -172,27 +167,14 @@ impl MailKey {
     pub fn init(path: &Path) -> Result<(), KeyFileError> {
         let p = path.display().to_string();
         let bytes: [u8; KEY_LEN] = random()?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(|source| {
+        let hex = crate::stations::ca::hex(&bytes);
+        crate::keyfile::write_new(path, format!("{hex}\n").as_bytes()).map_err(|source| {
             if source.kind() == io::ErrorKind::AlreadyExists {
                 KeyFileError::Exists(p.clone())
             } else {
-                KeyFileError::Io {
-                    path: p.clone(),
-                    source,
-                }
+                KeyFileError::Io { path: p, source }
             }
-        })?;
-        let hex = crate::stations::ca::hex(&bytes);
-        file.write_all(format!("{hex}\n").as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|source| KeyFileError::Io { path: p, source })
+        })
     }
 
     /// A new random content key for `account_id`, returned wrapped.
@@ -250,6 +232,7 @@ impl ContentKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn round_trip_and_binding() {
