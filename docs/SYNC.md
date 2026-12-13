@@ -73,7 +73,7 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 - **Conflicts:** open. When the same message changes on a Station and in mailcow (or on two
   Stations) before a sync, no rule picks the winner.
 - **Delete and tombstone rules** are the owner's rules from project #112, recorded in
-  `docs/ARCHITECTURE.md` by #56: only the user changes processed mail, unsend is narrow,
+  `docs/ARCHITECTURE.md` by #71 (from #56): only the user changes processed mail, unsend is narrow,
   tombstones are housekeeping and need Wharf agreement. This note does not restate them.
 - **Mail sent from a Station** to the Internet goes to mailcow by authenticated SMTP
   submission (working design, #39). Whether a copy is also filed in the user's mailcow
@@ -141,7 +141,7 @@ Existing, covering part of this note:
 | #49 | make the Wharf's stored mail copy transient |
 | #45 (PR) | encrypt stored mail at rest (then a short-lived cache) |
 | #55 (PR) | delivery queue follows grant changes |
-| #56 (PR) | delete and tombstone rules (docs) |
+| #71 (PR, merged) | delete and tombstone rules (docs), replacing #56 |
 | #25, #22 | protect and encrypt the never-deleted copy, now in mailcow |
 
 Proposed, to be opened once ADR-027 is accepted and the open questions above are
