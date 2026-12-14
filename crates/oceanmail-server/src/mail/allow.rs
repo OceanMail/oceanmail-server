@@ -29,6 +29,8 @@ pub enum IpNetError {
     Syntax(String),
     #[error("{0:?} has host bits set after the prefix")]
     HostBits(String),
+    #[error("{0:?} is IPv4-mapped; write the IPv4 address or block")]
+    Mapped(String),
     #[error("{0} is not inside loopback or private address space")]
     NotPrivate(String),
 }
@@ -44,6 +46,11 @@ impl IpNet {
             None => (raw, None),
         };
         let addr: IpAddr = addr_part.parse().map_err(|_| syntax())?;
+        // An IPv4-mapped entry (`::ffff:a.b.c.d`) could never match: peers
+        // are compared as IPv4. Refuse it and ask for the IPv4 form.
+        if addr.to_canonical() != addr {
+            return Err(IpNetError::Mapped(raw.to_owned()));
+        }
         let max = max_prefix(addr);
         let prefix = match prefix_part {
             None => max,
@@ -171,21 +178,27 @@ impl AllowList {
 /// Logs each refused source once, up to [`MAX_LOGGED_SOURCES`] sources.
 #[derive(Default)]
 pub struct RefusalLog {
-    seen: Mutex<HashSet<IpAddr>>,
+    state: Mutex<RefusalState>,
+}
+
+#[derive(Default)]
+struct RefusalState {
+    seen: HashSet<IpAddr>,
+    /// The "further sources are not logged" line has been written.
+    capped: bool,
 }
 
 impl RefusalLog {
     pub fn record(&self, ip: IpAddr) {
-        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        if seen.contains(&ip) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.seen.contains(&ip) {
             return;
         }
-        if seen.len() < MAX_LOGGED_SOURCES {
-            seen.insert(ip);
+        if st.seen.len() < MAX_LOGGED_SOURCES {
+            st.seen.insert(ip);
             tracing::warn!(peer = %ip, "LMTP connection refused: source not in OCEANMAIL_LMTP_ALLOW");
-        } else if seen.len() == MAX_LOGGED_SOURCES {
-            // A sentinel entry so this line is written once.
-            seen.insert(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        } else if !st.capped {
+            st.capped = true;
             tracing::warn!(
                 limit = MAX_LOGGED_SOURCES,
                 "LMTP: further refused sources are not logged"
@@ -193,9 +206,10 @@ impl RefusalLog {
         }
     }
 
-    /// Distinct sources logged so far, the sentinel included.
-    pub fn logged(&self) -> usize {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).len()
+    /// Distinct sources logged so far, and whether the cap was reached.
+    pub fn logged(&self) -> (usize, bool) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (st.seen.len(), st.capped)
     }
 }
 
@@ -241,6 +255,12 @@ mod tests {
             IpNet::parse("10.1.0.0/8"),
             Err(IpNetError::HostBits(_))
         ));
+        for mapped in ["::ffff:172.18.0.0/112", "::ffff:10.0.0.1"] {
+            assert!(
+                matches!(IpNet::parse(mapped), Err(IpNetError::Mapped(_))),
+                "{mapped}"
+            );
+        }
     }
 
     #[test]
@@ -299,14 +319,10 @@ mod tests {
         let log = RefusalLog::default();
         log.record(ip("192.0.2.1"));
         log.record(ip("192.0.2.1"));
-        assert_eq!(log.logged(), 1, "once per source");
+        assert_eq!(log.logged(), (1, false), "once per source");
         for i in 0..1000u32 {
             log.record(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)));
         }
-        assert_eq!(
-            log.logged(),
-            MAX_LOGGED_SOURCES + 1,
-            "bounded, sentinel included"
-        );
+        assert_eq!(log.logged(), (MAX_LOGGED_SOURCES, true), "bounded");
     }
 }
