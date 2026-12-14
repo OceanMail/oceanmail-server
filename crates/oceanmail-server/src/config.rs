@@ -39,7 +39,45 @@ pub struct Config {
     /// Wharf mail key file (`OCEANMAIL_MAIL_KEY_FILE`): owner-only, 64 hex
     /// digits. Required to serve; see `crate::mail::crypto`.
     pub mail_key_file: Option<std::path::PathBuf>,
+    /// SMTP submission of Internet-bound mail to mailcow (server #39,
+    /// ADR-027); off unless `OCEANMAIL_MAILCOW_SMTP_HOST` is set.
+    pub mailcow_smtp: Option<MailcowSmtpConfig>,
 }
+
+/// How the Wharf submits Internet-bound mail to mailcow. See
+/// `crate::mail::submit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailcowSmtpConfig {
+    /// `OCEANMAIL_MAILCOW_SMTP_HOST`: DNS name or IP address. Also the name
+    /// the TLS certificate is checked against.
+    pub host: String,
+    /// `OCEANMAIL_MAILCOW_SMTP_PORT`, default 587 (465 with implicit TLS).
+    pub port: u16,
+    pub tls: MailcowSmtpTls,
+    /// `OCEANMAIL_MAILCOW_SMTP_USER`: the dedicated relay account.
+    pub user: String,
+    /// `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE`: owner-only file holding the
+    /// relay password (a Server key under Q25: lab only).
+    pub password_file: std::path::PathBuf,
+    /// `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS`, default 30: limit on each
+    /// connect, handshake and command.
+    pub timeout: std::time::Duration,
+    /// Name sent in `EHLO`: `OCEANMAIL_HOSTNAME`, default `localhost`.
+    pub helo: String,
+}
+
+/// `OCEANMAIL_MAILCOW_SMTP_TLS`: `starttls` (default), `tls` (implicit) or
+/// `off` (a literal loopback IP only). `OCEANMAIL_MAILCOW_SMTP_CA_FILE`
+/// names the PEM CA certificates trusted for mailcow's certificate; it is
+/// required with TLS, as there is no implicit trust store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailcowSmtpTls {
+    StartTls { ca_file: std::path::PathBuf },
+    Implicit { ca_file: std::path::PathBuf },
+    Off,
+}
+
+pub const DEFAULT_MAILCOW_SMTP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Debug)]
 pub struct LmtpListenerConfig {
@@ -191,7 +229,10 @@ impl Config {
             .filter(|v| !v.trim().is_empty())
             .map(std::path::PathBuf::from);
 
+        let mailcow_smtp = mailcow_smtp_from(&get)?;
+
         Ok(Self {
+            mailcow_smtp,
             retention,
             mail_key_file,
             database_url,
@@ -203,6 +244,125 @@ impl Config {
             key_directory_dir,
         })
     }
+}
+
+/// True only for a literal loopback IP address. A name such as `localhost`
+/// is refused, because it goes through the system resolver.
+fn literal_loopback(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn mailcow_smtp_from(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<MailcowSmtpConfig>, ConfigError> {
+    let Some(host) = get("OCEANMAIL_MAILCOW_SMTP_HOST")
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+    else {
+        return Ok(None);
+    };
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/' || b == b'@')
+    {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_SMTP_HOST",
+            reason: "expected a host name or IP address, without port or scheme".into(),
+        });
+    }
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    // A colon is allowed only in an IPv6 address: `name:587` is a port.
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_SMTP_HOST",
+            reason: "expected a host name or IP address, without port or scheme; \
+                     set the port in OCEANMAIL_MAILCOW_SMTP_PORT"
+                .into(),
+        });
+    }
+    let ca_file = || {
+        get("OCEANMAIL_MAILCOW_SMTP_CA_FILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_SMTP_CA_FILE"))
+    };
+    // The relay password leaves the host only inside TLS. With STARTTLS the
+    // client refuses a server that does not offer it.
+    let tls = match get("OCEANMAIL_MAILCOW_SMTP_TLS")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("" | "starttls") => MailcowSmtpTls::StartTls {
+            ca_file: ca_file()?,
+        },
+        Some("tls") => MailcowSmtpTls::Implicit {
+            ca_file: ca_file()?,
+        },
+        Some("off") => {
+            if !literal_loopback(&host) {
+                return Err(ConfigError::Invalid {
+                    name: "OCEANMAIL_MAILCOW_SMTP_TLS",
+                    reason: "TLS may be off only for a loopback IP address; \
+                             the relay password must not cross the network in clear"
+                        .into(),
+                });
+            }
+            MailcowSmtpTls::Off
+        }
+        Some(other) => {
+            return Err(ConfigError::Invalid {
+                name: "OCEANMAIL_MAILCOW_SMTP_TLS",
+                reason: format!("expected starttls, tls or off, got {other:?}"),
+            });
+        }
+    };
+    let port = match bounded(get, "OCEANMAIL_MAILCOW_SMTP_PORT", 1..=65_535)? {
+        Some(p) => u16::try_from(p).expect("bounded to the u16 range"),
+        None if matches!(tls, MailcowSmtpTls::Implicit { .. }) => 465,
+        None => 587,
+    };
+    let user = get("OCEANMAIL_MAILCOW_SMTP_USER")
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+        .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_SMTP_USER"))?;
+    if user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_SMTP_USER",
+            reason: "must not contain spaces or control characters".into(),
+        });
+    }
+    let password_file = get("OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE")
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE"))?;
+    let timeout = bounded(get, "OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS", 1..=600)?
+        .map_or(DEFAULT_MAILCOW_SMTP_TIMEOUT_SECS, i64::unsigned_abs);
+    let helo = get("OCEANMAIL_HOSTNAME")
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "localhost".into());
+    if !helo
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+    {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_HOSTNAME",
+            reason: "expected a host name or address literal".into(),
+        });
+    }
+    Ok(Some(MailcowSmtpConfig {
+        host,
+        port,
+        tls,
+        user,
+        password_file,
+        timeout: std::time::Duration::from_secs(timeout),
+        helo,
+    }))
 }
 
 fn bounded(
@@ -405,6 +565,115 @@ mod tests {
                 ),
                 "{mapped} should be refused"
             );
+        }
+    }
+
+    #[test]
+    fn mailcow_smtp_needs_tls_off_loopback() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        assert!(
+            Config::from_lookup(lookup(&[base]))
+                .unwrap()
+                .mailcow_smtp
+                .is_none(),
+            "off by default"
+        );
+        let host = ("OCEANMAIL_MAILCOW_SMTP_HOST", "mail.example.org");
+        let user = ("OCEANMAIL_MAILCOW_SMTP_USER", "wharf-relay@example.org");
+        let pw = (
+            "OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE",
+            "/etc/oceanmail/smtp-relay",
+        );
+        let ca = ("OCEANMAIL_MAILCOW_SMTP_CA_FILE", "/etc/ssl/certs/ca.pem");
+        // STARTTLS by default, and it needs a CA file.
+        let err = Config::from_lookup(lookup(&[base, host, user, pw])).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::Missing("OCEANMAIL_MAILCOW_SMTP_CA_FILE")
+        ));
+        let c = Config::from_lookup(lookup(&[base, host, user, pw, ca]))
+            .unwrap()
+            .mailcow_smtp
+            .unwrap();
+        assert_eq!(c.host, "mail.example.org");
+        assert_eq!(c.port, 587);
+        assert_eq!(c.user, "wharf-relay@example.org");
+        assert!(matches!(c.tls, MailcowSmtpTls::StartTls { .. }));
+        assert_eq!(c.timeout.as_secs(), DEFAULT_MAILCOW_SMTP_TIMEOUT_SECS);
+        assert_eq!(c.helo, "localhost");
+        let c = Config::from_lookup(lookup(&[
+            base,
+            host,
+            user,
+            pw,
+            ca,
+            ("OCEANMAIL_MAILCOW_SMTP_TLS", "tls"),
+            ("OCEANMAIL_HOSTNAME", "wharf.example.org"),
+        ]))
+        .unwrap()
+        .mailcow_smtp
+        .unwrap();
+        assert_eq!(c.port, 465);
+        assert!(matches!(c.tls, MailcowSmtpTls::Implicit { .. }));
+        assert_eq!(c.helo, "wharf.example.org");
+        // The relay password never leaves the host in clear.
+        for h in [
+            "mail.example.org",
+            "10.0.0.5",
+            "localhost",
+            "::ffff:127.0.0.1",
+        ] {
+            let err = Config::from_lookup(lookup(&[
+                base,
+                ("OCEANMAIL_MAILCOW_SMTP_HOST", h),
+                ("OCEANMAIL_MAILCOW_SMTP_TLS", "off"),
+                user,
+                pw,
+            ]))
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        name: "OCEANMAIL_MAILCOW_SMTP_TLS",
+                        ..
+                    }
+                ),
+                "{h}"
+            );
+        }
+        for h in ["127.0.0.1", "::1", "[::1]"] {
+            let c = Config::from_lookup(lookup(&[
+                base,
+                ("OCEANMAIL_MAILCOW_SMTP_HOST", h),
+                ("OCEANMAIL_MAILCOW_SMTP_TLS", "off"),
+                user,
+                pw,
+            ]))
+            .unwrap()
+            .mailcow_smtp
+            .unwrap();
+            assert_eq!(c.tls, MailcowSmtpTls::Off, "{h}");
+            assert_eq!(c.port, 587);
+        }
+        assert!(Config::from_lookup(lookup(&[base, host, pw, ca])).is_err());
+        assert!(Config::from_lookup(lookup(&[base, host, user, ca])).is_err());
+        for (k, bad) in [
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "smtp://mail.example.org"),
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "mail example"),
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "mail.example.org:587"),
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "[mail.example.org]:587"),
+            ("OCEANMAIL_MAILCOW_SMTP_TLS", "ssl"),
+            ("OCEANMAIL_MAILCOW_SMTP_PORT", "0"),
+            ("OCEANMAIL_MAILCOW_SMTP_PORT", "65536"),
+            ("OCEANMAIL_MAILCOW_SMTP_USER", "wharf relay"),
+            ("OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS", "0"),
+            ("OCEANMAIL_HOSTNAME", "wharf example"),
+        ] {
+            let mut pairs = vec![base, host, user, pw, ca];
+            pairs.retain(|(name, _)| *name != k);
+            pairs.push((k, bad));
+            assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{k}={bad}");
         }
     }
 
