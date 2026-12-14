@@ -223,7 +223,9 @@ async fn renew_certificate(
         )
             .into_response(),
         Err(RenewError::TooMany) => err(StatusCode::TOO_MANY_REQUESTS, "try again later"),
-        Err(e @ RenewError::BadCsr) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e @ (RenewError::BadCsr | RenewError::KeyReused)) => {
+            err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         Err(e) => {
             tracing::error!(error = %e, "certificate renewal failed");
             StatusCode::SERVICE_UNAVAILABLE.into_response()

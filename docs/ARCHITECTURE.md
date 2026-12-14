@@ -58,7 +58,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback only |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
-| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting |
+| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting and in `EHLO` to mailcow |
 | `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
@@ -66,6 +66,13 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
+| `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP (no port: a colon only in an IPv6 address), also the TLS name |
+| `OCEANMAIL_MAILCOW_SMTP_TLS` | `starttls` | `starttls` (required: a server that does not offer it is refused), `tls` (implicit), or `off` for a literal loopback IP only (not `localhost`) |
+| `OCEANMAIL_MAILCOW_SMTP_PORT` | `587` (`465` with `tls`) | submission port |
+| `OCEANMAIL_MAILCOW_SMTP_CA_FILE` | none, required with TLS | PEM CA certificates trusted for mailcow's certificate (the system bundle for a public certificate) |
+| `OCEANMAIL_MAILCOW_SMTP_USER` | none, required with the host | dedicated mailcow relay account |
+| `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE` | none, required with the host | owner-only file holding the relay password (Server key, lab only under Q25) |
+| `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS` | `30` | limit on each connect, handshake and command, 1 to 600; the reply to the end of the data waits at least 10 minutes (RFC 5321) |
 
 The binary applies pending migrations on start.
 
@@ -198,11 +205,15 @@ Station                                   Server (Station listener, TLS 1.3)
   Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
   working until the Station first connects with the new one, when it is revoked, or until it
   expires, so a lost response does not lock the Station out. Renewing again from the old
-  certificate revokes an earlier renewal that was never used; at most 5 renewals per
-  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  certificate revokes an earlier renewal that was never used; at most 5 renewals or
+  reused-key refusals per certificate a day (`429`, not audited). An expired or revoked certificate cannot renew (`403`): the
   Station registers again. Both steps are audited (`certificate.renewed`,
   `certificate.renewal_completed`). During the overlap `station status` counts two live
-  certificates.
+  certificates. A renewal needs a new key pair (#59): each certificate records the SHA-256 of
+  its subjectPublicKey bits (`station_certificates.public_key_sha256`, migration `0018`), and a
+  CSR for the current certificate's key gets `422` and an audited
+  `certificate.renewal_refused` (`reason: key_reused`). A certificate issued before `0018` has
+  no hash, so its first renewal is not checked; the certificate that renewal issues is.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
   `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
   `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its

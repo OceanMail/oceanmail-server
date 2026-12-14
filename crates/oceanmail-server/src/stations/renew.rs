@@ -11,19 +11,27 @@
 //!
 //! An expired or revoked certificate cannot renew: that Station registers
 //! again and an operator approves it.
+//!
+//! A renewal needs a new key pair (oceanmail-server #59): a CSR for the same
+//! key as the current certificate is refused and the refusal is audited.
+//! Certificates issued before migration `0018` have no key hash recorded, so
+//! the first renewal from one of them is not checked.
 
 use serde::Serialize;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::ca::{CaError, StationCa};
+use super::ca::{self, CaError, StationCa};
 use super::store::MAX_CSR_PEM;
 use crate::audit;
 
 /// A certificate may be renewed once it is this close to expiry.
 pub const RENEWAL_WINDOW_DAYS: i64 = 90;
-/// Most renewals issued from one certificate in 24 hours.
+/// Most renewal attempts from one certificate in 24 hours that end in a
+/// new certificate or in an audited refusal (a reused key). Counting the
+/// refusals too keeps a Station that repeats a bad CSR from writing an
+/// audit row on every request.
 pub const MAX_RENEWALS_PER_DAY: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +46,9 @@ pub enum RenewError {
     TooMany,
     #[error("CSR is invalid")]
     BadCsr,
+    /// The CSR is for the current certificate's key.
+    #[error("the CSR reuses the current certificate's key; generate a new key pair")]
+    KeyReused,
     #[error(transparent)]
     Ca(CaError),
     #[error(transparent)]
@@ -64,7 +75,7 @@ pub fn renewable_from(not_after: OffsetDateTime) -> OffsetDateTime {
     not_after - time::Duration::days(RENEWAL_WINDOW_DAYS)
 }
 
-type CurrentRow = (Uuid, String, Uuid, String, OffsetDateTime);
+type CurrentRow = (Uuid, String, Uuid, String, OffsetDateTime, Option<Vec<u8>>);
 
 /// Issue a new certificate to the Station that holds the certificate with
 /// SHA-256 `current`, for the public key in `csr_pem`.
@@ -91,7 +102,8 @@ pub async fn renew(
     }
     // Then re-check the certificate inside the transaction.
     let row: Option<CurrentRow> = sqlx::query_as(
-        "SELECT s.id, s.call_sign, c.registration_id, c.serial_hex, c.not_after \
+        "SELECT s.id, s.call_sign, c.registration_id, c.serial_hex, c.not_after, \
+                c.public_key_sha256 \
          FROM station_certificates c JOIN stations s ON s.id = c.station_id \
          WHERE c.sha256 = $1 AND c.revoked_at IS NULL \
            AND c.not_before <= now() AND c.not_after > now() AND s.disabled_at IS NULL \
@@ -100,7 +112,7 @@ pub async fn renew(
     .bind(&current[..])
     .fetch_optional(&mut *tx)
     .await?;
-    let (station_id, call_sign, registration_id, previous_serial, previous_not_after) =
+    let (station_id, call_sign, registration_id, previous_serial, previous_not_after, previous_key) =
         row.ok_or(RenewError::NotCurrent)?;
 
     let renewable_from = renewable_from(previous_not_after);
@@ -108,10 +120,16 @@ pub async fn renew(
         return Err(RenewError::NotDue { renewable_from });
     }
     let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM station_certificates \
-         WHERE renewed_from = $1 AND issued_at > now() - interval '24 hours'",
+        "SELECT (SELECT count(*) FROM station_certificates \
+                 WHERE renewed_from = $1 AND issued_at > now() - interval '24 hours') \
+              + (SELECT count(*) FROM audit_events \
+                 WHERE domain = 'stations' AND action = 'certificate.renewal_refused' \
+                   AND subject = $2 AND detail->>'serial' = $3 \
+                   AND occurred_at > now() - interval '24 hours')",
     )
     .bind(&current[..])
+    .bind(station_id.to_string())
+    .bind(&previous_serial)
     .fetch_one(&mut *tx)
     .await?;
     if recent >= MAX_RENEWALS_PER_DAY {
@@ -119,6 +137,24 @@ pub async fn renew(
     }
     if csr_pem.len() > MAX_CSR_PEM {
         return Err(RenewError::BadCsr);
+    }
+    let new_key = ca::csr_public_key_sha256(csr_pem).map_err(|_| RenewError::BadCsr)?;
+    if previous_key.as_deref() == Some(&new_key[..]) {
+        // Audited, then refused: commit only the audit row.
+        audit::record(
+            &mut *tx,
+            "stations",
+            "certificate.renewal_refused",
+            Some(&station_id.to_string()),
+            serde_json::json!({
+                "call_sign": call_sign,
+                "serial": previous_serial,
+                "reason": "key_reused",
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Err(RenewError::KeyReused);
     }
     let issued = ca
         .issue_station_cert(csr_pem, &call_sign)
@@ -139,8 +175,9 @@ pub async fn renew(
     .rows_affected();
     sqlx::query(
         "INSERT INTO station_certificates \
-           (sha256, station_id, registration_id, serial_hex, not_before, not_after, renewed_from) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+           (sha256, station_id, registration_id, serial_hex, not_before, not_after, renewed_from, \
+            public_key_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&issued.sha256[..])
     .bind(station_id)
@@ -149,6 +186,7 @@ pub async fn renew(
     .bind(issued.not_before)
     .bind(issued.not_after)
     .bind(&current[..])
+    .bind(&issued.public_key_sha256[..])
     .execute(&mut *tx)
     .await?;
     audit::record(
