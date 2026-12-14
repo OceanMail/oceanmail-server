@@ -1,0 +1,15 @@
+# Lab example only. mailcow file: data/conf/postfix/custom_transport.pcre
+# (update-safe: mailcow reads it and never overwrites it). After editing:
+#   docker compose restart postfix-mailcow
+#
+# Routes the Wharf intake copies (the BCC maps in README.md) to the Wharf's LMTP intake.
+# Only the intake domain is routed here. Mail for the public domain is NOT
+# routed away: mailcow keeps delivering it to the Dovecot mailbox, which is the
+# never-deleted Server copy (ADR-027 decision 5, Q26b). The intake copy is sent
+# by Rspamd independently of that delivery, so it can exist without a mailbox
+# copy; see "What this example does not do" in README.md.
+#
+# The address must be reachable from inside the postfix-mailcow container. The
+# Wharf's LMTP listener binds to loopback only, so in this lab setup the Wharf
+# shares postfix-mailcow's network namespace (docker-compose.override.yml).
+/@wharf\.oceanmail\.test$/  lmtp:inet:127.0.0.1:2424

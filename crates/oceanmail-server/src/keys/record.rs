@@ -171,7 +171,14 @@ impl SignedRecord {
                                 })
                         })
                 }
-                RecordKind::Revocation => record.sealing_key.is_none(),
+                // Strict both ways: a revocation carries no key material and
+                // no expiry, so nothing in it can be mistaken for a key.
+                RecordKind::Revocation => {
+                    record.sealing_key.is_none()
+                        && record.key_id.is_none()
+                        && record.tls_cert_sha256.is_none()
+                        && record.not_after.is_none()
+                }
             };
         if !shape_ok {
             return Err(VerifyError::Format);
@@ -317,6 +324,36 @@ mod tests {
         // Signed bytes that are not a record at all.
         let junk = SignedRecord::from_parts(b"[]", &s.sign(b"[]"), &s.key_id());
         assert_eq!(junk.verify(s.public_key()), Err(VerifyError::Format));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revocation_shape_is_strict() {
+        let (s, dir) = signer();
+        let mut with_key_id = revocation(&s, 2);
+        with_key_id.key_id = Some(sealing_key_id(&[7; 32]));
+        let mut with_sealing_key = revocation(&s, 2);
+        with_sealing_key.sealing_key = Some(SealingKey {
+            alg: SEALING_ALG.into(),
+            public_key: b64(&[7; 32]),
+        });
+        let mut with_cert = revocation(&s, 2);
+        with_cert.tls_cert_sha256 = Some("ab".repeat(32));
+        let mut with_expiry = revocation(&s, 2);
+        with_expiry.not_after = Some(t0() + Duration::days(1));
+        for r in [with_key_id, with_sealing_key, with_cert, with_expiry] {
+            assert_eq!(
+                SignedRecord::sign(&r, &s).verify(s.public_key()),
+                Err(VerifyError::Format),
+                "{r:?}"
+            );
+        }
+        // The bare revocation still verifies.
+        let bare = revocation(&s, 2);
+        assert_eq!(
+            SignedRecord::sign(&bare, &s).verify(s.public_key()),
+            Ok(bare)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
