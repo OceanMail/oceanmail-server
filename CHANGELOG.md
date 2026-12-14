@@ -29,6 +29,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Station key directory (#35): a `revocation` record must now have `key_id`, `tls_cert_sha256` and `not_after` `null` as well as `sealing_key`, or readers refuse it. `docs/KEY_DIRECTORY.md` adds two reader rules: two records with one serial and different bytes are both distrusted, and `station disable` (like `station revoke`) does not revoke the key record.
 - Docs: `docs/ARCHITECTURE.md` and `docs/SYNC.md` no longer say transfer to Stations waits on OCP (ADR-025: the Server never speaks OCP); the route tables list the grant and message routes; the domain table shows Station telemetry ingest as provisional; ADR-027's Wharf framing is noted.
 - `POST /v0/me/mfa/totp/confirm` switches TOTP on with a compare-and-set in one transaction with the recovery codes, so concurrent confirmations enable it once and leave one set of codes.
 - A panic in the retention task is now logged at `error` when it happens instead of being discarded at shutdown.
