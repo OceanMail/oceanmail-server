@@ -249,6 +249,15 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     };
 
+    // Outbound queue worker, only with mailcow SMTP configured. Fail closed:
+    // a bad relay password or CA file stops the start.
+    if let Some(sc) = &config.mailcow_smtp {
+        let submitter = mail::submit::Submitter::from_config(sc)?;
+        tracing::info!(host = %sc.host, port = sc.port, "outbound queue worker started");
+        let worker = mail::outbound::Worker::new(pool.clone(), mail_key.clone(), submitter);
+        tokio::spawn(worker.run(std::time::Duration::from_secs(15), stop_rx.clone()));
+    }
+
     let retention = tokio::spawn(oceanmail_server::retention::run_periodically(
         pool.clone(),
         config.retention.clone(),

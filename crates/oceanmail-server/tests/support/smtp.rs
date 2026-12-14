@@ -88,6 +88,11 @@ impl FakeSmtp {
             .insert(addr.into(), format!("{reply}\r\n").into_bytes());
     }
 
+    /// Take `RCPT TO:<addr>` again (undo [`Self::reject_rcpt`]).
+    pub fn accept_rcpt(&self, addr: &str) {
+        self.state.lock().unwrap().rcpt_replies.remove(addr);
+    }
+
     /// Answer the end of the next DATA with `reply` and drop that message.
     pub fn fail_next_data(&self, reply: &str) {
         self.state
