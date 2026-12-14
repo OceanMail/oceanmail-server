@@ -536,3 +536,50 @@ async fn no_final_reply_is_unknown_and_not_resent() {
     assert_eq!(smtp.messages().len(), 1, "the server did take it");
     assert_eq!(smtp.sessions(), 1);
 }
+
+#[tokio::test]
+async fn a_session_lost_at_data_is_retried_not_dropped() {
+    // Gaeta's review of #80: recipients RCPT took are retried when the
+    // session dies before the end of the data, and never go missing.
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("nobody@example.org", "550 5.1.1 no such user");
+    smtp.drop_next_data();
+    let dir = tmpdir();
+    let client = Submitter::from_config(&config(smtp.addr, &dir, PASSWORD)).unwrap();
+    let to = ["bob@example.org", "nobody@example.org"];
+
+    let s = client.submit(&envelope(&to), b"x\r\n").await.unwrap();
+    assert!(s.accepted.is_empty() && s.unknown.is_empty());
+    assert_eq!(s.rejected.len(), 1);
+    assert_eq!(s.interrupted.len(), 1);
+    assert_eq!(s.interrupted[0].0, "bob@example.org");
+    assert_eq!(s.interrupted[0].1.class, FailureClass::Temporary);
+
+    smtp.drop_next_data();
+    let out = client
+        .submit_with_retry(&envelope(&to), b"x\r\n", FAST)
+        .await;
+    assert_eq!(out.attempts, 2);
+    assert_eq!(out.delivered, ["bob@example.org"]);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, "nobody@example.org");
+    assert!(out.pending.is_empty());
+    assert_eq!(smtp.sessions(), 3, "one for submit, two for the retries");
+    assert_eq!(smtp.messages().len(), 1);
+    assert_eq!(smtp.messages()[0].rcpt_to, ["bob@example.org"]);
+
+    // With one attempt allowed, the recipient is pending, not missing.
+    smtp.drop_next_data();
+    let once = RetryPolicy {
+        max_attempts: 1,
+        ..FAST
+    };
+    let out = client
+        .submit_with_retry(&envelope(&["bob@example.org"]), b"x\r\n", once)
+        .await;
+    assert_eq!(out.attempts, 1);
+    assert!(out.delivered.is_empty() && out.failed.is_empty());
+    assert_eq!(out.pending.len(), 1);
+    assert_eq!(out.pending[0].0, "bob@example.org");
+    assert_eq!(out.pending[0].1.class, FailureClass::Temporary);
+}

@@ -268,8 +268,10 @@ pub struct Outcome {
     pub delivered: Vec<String>,
     /// Refused for good: record each for the sender.
     pub failed: Vec<(String, Failure)>,
-    /// Not delivered yet: still temporary after the last attempt, or held by
-    /// a set-up failure (`Failure::class` says which). Keep the message.
+    /// Not delivered yet. Keep the message and check `Failure::class`:
+    /// `Temporary` (still failing after the last attempt) may be tried again
+    /// later, `Setup` waits for the operator, and `Unknown` must not be
+    /// resent blindly, since mailcow may already have it.
     pub pending: Vec<(String, Failure)>,
     /// Attempts made.
     pub attempts: u32,
@@ -411,7 +413,12 @@ impl Submitter {
                         .deferred
                         .into_iter()
                         .map(|(to, r)| (to, Some(Failure::from_reply(FailureClass::Temporary, r))))
-                        .chain(s.interrupted.into_iter().map(|(to, f)| (to, Some(f))))
+                        .chain(s.interrupted.into_iter().map(|(to, f)| {
+                            // Only failures before the end of the data
+                            // land here, and those are all temporary.
+                            debug_assert_eq!(f.class, FailureClass::Temporary, "{}", f.text);
+                            (to, Some(f))
+                        }))
                         .collect();
                 }
                 Err(e) => {

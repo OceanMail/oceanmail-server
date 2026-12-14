@@ -3,7 +3,8 @@
 //! MAIL before a successful AUTH, as a submission port does.
 //!
 //! A test can also make it refuse recipients or messages (`reject_rcpt`,
-//! `fail_next_data`), answer the end of the data late (`delay_next_data`),
+//! `fail_next_data`), close the connection at `DATA` (`drop_next_data`),
+//! answer the end of the data late (`delay_next_data`),
 //! advertise `STARTTLS` with a scripted answer (`starttls`; there is no TLS
 //! here), and count `AUTH` attempts.
 
@@ -35,6 +36,8 @@ struct State {
     rcpt_replies: std::collections::HashMap<String, Vec<u8>>,
     /// Replies used, one each, at the end of the next DATAs instead of 250.
     data_replies: std::collections::VecDeque<Vec<u8>>,
+    /// Next DATAs to answer by closing the connection.
+    data_drops: usize,
     /// Delays used, one each, before the reply to the end of the next DATAs.
     data_delays: std::collections::VecDeque<std::time::Duration>,
     /// When set, EHLO offers STARTTLS and the command gets these bytes.
@@ -58,6 +61,7 @@ impl FakeSmtp {
             rcpt_replies: Default::default(),
             data_replies: Default::default(),
             data_delays: Default::default(),
+            data_drops: 0,
             starttls: None,
             auth_attempts: 0,
             sessions: 0,
@@ -91,6 +95,12 @@ impl FakeSmtp {
             .unwrap()
             .data_replies
             .push_back(format!("{reply}\r\n").into_bytes());
+    }
+
+    /// Close the connection at the next `DATA` command, with no reply and
+    /// no message taken.
+    pub fn drop_next_data(&self) {
+        self.state.lock().unwrap().data_drops += 1;
     }
 
     /// Take the next message, then wait `delay` before answering the end of
@@ -205,6 +215,13 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                 &owned
             }
         } else if upper == "DATA" {
+            {
+                let mut st = state.lock().unwrap();
+                if st.data_drops > 0 {
+                    st.data_drops -= 1;
+                    return;
+                }
+            }
             if rcpts.is_empty() {
                 b"503 5.5.1 RCPT first\r\n"
             } else {
