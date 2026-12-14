@@ -55,7 +55,8 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
 | `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
-| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback only |
+| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback, or a private address (RFC 1918 or IPv6 ULA) with `OCEANMAIL_LMTP_ALLOW`; public, unspecified and link-local addresses are refused |
+| `OCEANMAIL_LMTP_ALLOW` | none | comma-separated client addresses or CIDR blocks that may connect, each wholly inside loopback or private space; required unless the listener is on loopback; other clients are closed before the greeting and logged once per source (at most 256 sources) |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
 | `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting and in `EHLO` to mailcow |
@@ -301,7 +302,10 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   the example), not a mailcow domain.
 - The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
   PIPELINING, ENHANCEDSTATUSCODES, 8BITMIME and SIZE, and answers once per recipient after
-  DATA. It is plaintext and unauthenticated, so configuration refuses a non-loopback address.
+  DATA. It is plaintext and unauthenticated, so it binds to loopback, or to a private
+  address (RFC 1918 or ULA) only with a client allow-list (`OCEANMAIL_LMTP_ALLOW`, #13),
+  so mailcow's Postfix container can reach it over a private Docker network. A client
+  outside the list is closed before the greeting. Cross-host intake with TLS is #18.
 - Recipients: `name[+tag]@OCEANMAIL_MAIL_DOMAIN` goes to account `name` (ADR-011 section 4);
   other domains, unknown and disabled accounts get `550 5.1.1`. At most 100 recipients.
 - Messages over `OCEANMAIL_MAX_MESSAGE_BYTES` are refused (`552 5.3.4`) at MAIL (declared
