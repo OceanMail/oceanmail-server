@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- Station certificate renewal refuses a CSR for the current certificate's key (#59): `422`, audited as `certificate.renewal_refused` with `reason: key_reused`. Each certificate records the SHA-256 of its subjectPublicKey bits at registration approval and at renewal (migration `0018` adds `station_certificates.public_key_sha256`). Certificates from before `0018` have no hash, so their first renewal is not checked. Retrying a renewal with the same new key after a lost response still works.
 - Station key directory (#21, lab only; built on ADR-027, PROPOSED): signed Station key records (Ed25519 directory key, X25519 sealing key, client certificate hash, reserved OCP link key slot, validity, serial, revocation). `PUT /v0/station/keys/sealing` and `GET /v0/station/key-directory` on the Station listener; operator commands `key-directory init|show` and `keys pending|sign|revoke`; `OCEANMAIL_KEY_DIRECTORY_DIR`; migration `0016`. Contract in `docs/KEY_DIRECTORY.md`.
 - `oceanmail-server station reject-all-pending` rejects every pending Station registration in one audited step.
 - Station client-certificate renewal without operator action: `POST /v0/station/certificate/renew` on the Station listener, with the current certificate and a new CSR, within 90 days of expiry. The old certificate is revoked when the new one is first used. Migration `0011` adds `station_certificates.renewed_from`.

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
-    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
-    SerialNumber,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    PublicKeyData, SanType, SerialNumber,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -67,6 +67,18 @@ pub struct IssuedCert {
     pub serial_hex: String,
     pub not_before: OffsetDateTime,
     pub not_after: OffsetDateTime,
+    /// SHA-256 of the certificate's subjectPublicKey bits; see
+    /// [`csr_public_key_sha256`].
+    pub public_key_sha256: [u8; 32],
+}
+
+/// SHA-256 of the public key in `csr_pem`: its subjectPublicKey bits, the key
+/// itself without the AlgorithmIdentifier, so the same key hashes the same
+/// however the CSR encodes its algorithm (oceanmail-server #59). The CSR's
+/// self-signature is verified, as for issuing.
+pub fn csr_public_key_sha256(csr_pem: &str) -> Result<[u8; 32], CaError> {
+    let csr = CertificateSigningRequestParams::from_pem(csr_pem).map_err(|_| CaError::BadCsr)?;
+    Ok(Sha256::digest(csr.public_key.der_bytes()).into())
 }
 
 fn ca_params() -> CertificateParams {
@@ -173,6 +185,7 @@ impl StationCa {
         let cert = params.signed_by(&csr.public_key, &self.issuer, &self.key)?;
         let der = cert.der().to_vec();
         Ok(IssuedCert {
+            public_key_sha256: Sha256::digest(csr.public_key.der_bytes()).into(),
             sha256: Sha256::digest(&der).into(),
             pem: cert.pem(),
             der,
@@ -524,6 +537,37 @@ mod tests {
         p.distinguished_name.push(DnType::CommonName, cn);
         let csr = p.serialize_request(&key).unwrap();
         (key, csr.pem().unwrap())
+    }
+
+    /// oceanmail-server #59: the key hash depends on the key only, and the
+    /// issued certificate records the same hash as its CSR.
+    #[test]
+    fn csr_key_hash_is_per_key() {
+        let dir = tmpdir("keyhash");
+        let ca = StationCa::init(&dir).unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let csr_for = |cn: &str| {
+            let mut p = CertificateParams::default();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.serialize_request(&key).unwrap().pem().unwrap()
+        };
+        let (a, b) = (csr_for("one"), csr_for("two"));
+        let h = csr_public_key_sha256(&a).unwrap();
+        assert_eq!(h, csr_public_key_sha256(&b).unwrap(), "same key, other CSR");
+        assert_eq!(h, <[u8; 32]>::from(Sha256::digest(key.public_key_raw())));
+        assert_eq!(
+            ca.issue_station_cert(&a, "kd7abc")
+                .unwrap()
+                .public_key_sha256,
+            h
+        );
+        let (_k, other) = csr("one");
+        assert_ne!(h, csr_public_key_sha256(&other).unwrap(), "another key");
+        assert!(matches!(
+            csr_public_key_sha256("not a csr"),
+            Err(CaError::BadCsr)
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
