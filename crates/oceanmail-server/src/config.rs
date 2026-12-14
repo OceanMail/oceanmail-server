@@ -42,7 +42,39 @@ pub struct Config {
     /// SMTP submission of Internet-bound mail to mailcow (server #39,
     /// ADR-027); off unless `OCEANMAIL_MAILCOW_SMTP_HOST` is set.
     pub mailcow_smtp: Option<MailcowSmtpConfig>,
+    /// mailcow provisioning API (server #40, ADR-027); off unless
+    /// `OCEANMAIL_MAILCOW_API_URL` is set.
+    pub mailcow_api: Option<MailcowApiConfig>,
 }
+
+/// How the Wharf reaches the mailcow REST API, for provisioning only. See
+/// `crate::mailcow::api`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailcowApiConfig {
+    /// Host from `OCEANMAIL_MAILCOW_API_URL` (`https://host[:port]`, no
+    /// path). Also the name the TLS certificate is checked against.
+    pub host: String,
+    /// Port from the URL; default 443 (80 for `http`).
+    pub port: u16,
+    pub scheme: MailcowApiScheme,
+    /// `OCEANMAIL_MAILCOW_API_KEY_FILE`: owner-only file holding the API key
+    /// (a Server key under Q25: lab only).
+    pub api_key_file: std::path::PathBuf,
+    /// `OCEANMAIL_MAILCOW_API_TIMEOUT_SECS`, default 30: limit on each call.
+    pub timeout: std::time::Duration,
+}
+
+/// `https` needs `OCEANMAIL_MAILCOW_API_CA_FILE` (PEM CA certificates
+/// trusted for mailcow's certificate; no implicit trust store). `http` is
+/// allowed only to a literal loopback IP: the API key must not cross the
+/// network in clear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailcowApiScheme {
+    Https { ca_file: std::path::PathBuf },
+    Http,
+}
+
+pub const DEFAULT_MAILCOW_API_TIMEOUT_SECS: u64 = 30;
 
 /// How the Wharf submits Internet-bound mail to mailcow. See
 /// `crate::mail::submit`.
@@ -230,9 +262,11 @@ impl Config {
             .map(std::path::PathBuf::from);
 
         let mailcow_smtp = mailcow_smtp_from(&get)?;
+        let mailcow_api = mailcow_api_from(&get)?;
 
         Ok(Self {
             mailcow_smtp,
+            mailcow_api,
             retention,
             mail_key_file,
             database_url,
@@ -251,6 +285,99 @@ impl Config {
 fn literal_loopback(host: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn mailcow_api_from(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<MailcowApiConfig>, ConfigError> {
+    const URL: &str = "OCEANMAIL_MAILCOW_API_URL";
+    let Some(url) = get(URL)
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+    else {
+        return Ok(None);
+    };
+    let invalid = |reason: &str| ConfigError::Invalid {
+        name: URL,
+        reason: reason.to_owned(),
+    };
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(invalid("expected https://host[:port]"));
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'@' | b'?' | b'#')
+        })
+    {
+        return Err(invalid(
+            "expected https://host[:port], without user, path or query (the client adds /api/v1)",
+        ));
+    }
+    // `[v6]`, `[v6]:port`, `host` or `host:port`.
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (h, after) = r.split_once(']').ok_or_else(|| invalid("unclosed '['"))?;
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("bad IPv6 address"));
+        }
+        match after {
+            "" => (h.to_owned(), None),
+            p => (
+                h.to_owned(),
+                Some(p.strip_prefix(':').ok_or_else(|| invalid("bad port"))?),
+            ),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_owned(), Some(p)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("no host"));
+    }
+    let port = match port {
+        Some(p) => match p.parse::<u16>() {
+            Ok(n) if n > 0 => n,
+            _ => return Err(invalid("bad port")),
+        },
+        None if https => 443,
+        None => 80,
+    };
+    let scheme = if https {
+        MailcowApiScheme::Https {
+            ca_file: get("OCEANMAIL_MAILCOW_API_CA_FILE")
+                .filter(|v| !v.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_API_CA_FILE"))?,
+        }
+    } else if literal_loopback(&host) {
+        MailcowApiScheme::Http
+    } else {
+        return Err(invalid(
+            "http is allowed only to a loopback IP address; \
+             the API key must not cross the network in clear",
+        ));
+    };
+    let api_key_file = get("OCEANMAIL_MAILCOW_API_KEY_FILE")
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or(ConfigError::Missing("OCEANMAIL_MAILCOW_API_KEY_FILE"))?;
+    let timeout = bounded(get, "OCEANMAIL_MAILCOW_API_TIMEOUT_SECS", 1..=600)?
+        .map_or(DEFAULT_MAILCOW_API_TIMEOUT_SECS, i64::unsigned_abs);
+    Ok(Some(MailcowApiConfig {
+        host,
+        port,
+        scheme,
+        api_key_file,
+        timeout: std::time::Duration::from_secs(timeout),
+    }))
 }
 
 fn mailcow_smtp_from(
@@ -566,6 +693,79 @@ mod tests {
                 "{mapped} should be refused"
             );
         }
+    }
+
+    #[test]
+    fn mailcow_api_is_off_by_default_and_needs_https_off_loopback() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        let key = (
+            "OCEANMAIL_MAILCOW_API_KEY_FILE",
+            "/etc/oceanmail/mailcow-api-key",
+        );
+        let ca = ("OCEANMAIL_MAILCOW_API_CA_FILE", "/etc/ssl/certs/ca.pem");
+        let api = |url| -> Result<Option<MailcowApiConfig>, ConfigError> {
+            Config::from_lookup(lookup(&[base, key, ca, ("OCEANMAIL_MAILCOW_API_URL", url)]))
+                .map(|c| c.mailcow_api)
+        };
+        assert!(
+            Config::from_lookup(lookup(&[base, key, ca]))
+                .unwrap()
+                .mailcow_api
+                .is_none(),
+            "off by default"
+        );
+
+        let c = api("https://mail.example.org").unwrap().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("mail.example.org", 443));
+        assert!(matches!(c.scheme, MailcowApiScheme::Https { .. }));
+        assert_eq!(c.timeout.as_secs(), DEFAULT_MAILCOW_API_TIMEOUT_SECS);
+        let c = api("https://mail.example.org:8443/").unwrap().unwrap();
+        assert_eq!(c.port, 8443);
+        let c = api("https://[2001:db8::1]:8443").unwrap().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("2001:db8::1", 8443));
+        let c = api("http://127.0.0.1:8080").unwrap().unwrap();
+        assert_eq!((c.scheme, c.port), (MailcowApiScheme::Http, 8080));
+        let c = api("http://[::1]").unwrap().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("::1", 80));
+
+        // The API key never crosses the network in clear.
+        for bad in [
+            "http://mail.example.org",
+            "http://localhost:8080",
+            "http://10.0.0.5",
+            "ftp://mail.example.org",
+            "mail.example.org",
+            "https://mail.example.org/api/v1",
+            "https://user@mail.example.org",
+            "https://mail.example.org:0",
+            "https://mail.example.org:http",
+            "https://[mail.example.org]",
+            "https://",
+        ] {
+            assert!(
+                matches!(
+                    api(bad),
+                    Err(ConfigError::Invalid {
+                        name: "OCEANMAIL_MAILCOW_API_URL",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+
+        // https needs a CA file; every configuration needs the key file.
+        let url = ("OCEANMAIL_MAILCOW_API_URL", "https://mail.example.org");
+        assert!(matches!(
+            Config::from_lookup(lookup(&[base, key, url])),
+            Err(ConfigError::Missing("OCEANMAIL_MAILCOW_API_CA_FILE"))
+        ));
+        assert!(matches!(
+            Config::from_lookup(lookup(&[base, ca, url])),
+            Err(ConfigError::Missing("OCEANMAIL_MAILCOW_API_KEY_FILE"))
+        ));
+        let slow = ("OCEANMAIL_MAILCOW_API_TIMEOUT_SECS", "601");
+        assert!(Config::from_lookup(lookup(&[base, key, ca, url, slow])).is_err());
     }
 
     #[test]

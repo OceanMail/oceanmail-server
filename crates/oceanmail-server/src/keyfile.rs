@@ -4,8 +4,9 @@
 //! Lab and development only (ADR-027 decision 3, owner question Q25): no
 //! production Server keeps keys this way until the HSM custody decision.
 //! Users today: the Station CA (`stations/ca.rs`), the key directory signing
-//! key (`keys/signer.rs`) and the Wharf mail key (`mail/crypto.rs`); the
-//! mailcow master-user credential is next.
+//! key (`keys/signer.rs`), the Wharf mail key (`mail/crypto.rs`), the
+//! mailcow SMTP relay password (`mail/submit.rs`) and the mailcow API key
+//! (`mailcow/api.rs`); the mailcow master-user credential is next.
 //!
 //! The rules:
 //! - a key directory is created `0700`, a key file `0600`, and an existing
