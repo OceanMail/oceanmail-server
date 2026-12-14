@@ -368,38 +368,58 @@ pub async fn logout(db: &PgPool, token: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-async fn recent_failures(db: &PgPool, account_id: Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+/// Start a re-check on a signed-in route (`action`): record the attempt as a
+/// failure first, then count it in, as `login` does. Concurrent attempts each
+/// see at least every attempt recorded before their own, so at most
+/// `MAX_FAILURES` can be checked per window however many arrive at once.
+/// While the account is throttled the attempt is removed again and refused
+/// before any code is spent or password hashed. Returns the attempt's
+/// timestamp for `reauth_release`; an attempt that is neither released nor
+/// refused (an error part-way) stays counted, failing closed.
+async fn reauth_begin(
+    db: &PgPool,
+    account_id: Uuid,
+    action: &str,
+) -> Result<OffsetDateTime, AccountsError> {
+    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
+    let attempt_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
+    )
+    .bind(account_id)
+    .fetch_one(db)
+    .await?;
+    let attempts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
     )
     .bind(account_id)
-    .bind(OffsetDateTime::now_utc() - THROTTLE_WINDOW)
+    .bind(since)
     .fetch_one(db)
-    .await
-}
-
-/// Refuse a re-check on a signed-in route (`action`) while the account is
-/// throttled, before any code is spent or password hashed.
-async fn reauth_allowed(db: &PgPool, account_id: Uuid, action: &str) -> Result<(), AccountsError> {
-    if recent_failures(db, account_id).await? < MAX_FAILURES {
-        return Ok(());
+    .await?;
+    // Failures before this attempt.
+    if attempts - 1 < MAX_FAILURES {
+        return Ok(attempt_at);
     }
+    reauth_release(db, account_id, attempt_at).await?;
     reauth_refused(db, account_id, action, "throttled").await?;
     Err(AccountsError::Throttled)
 }
 
-/// A failed re-check counts toward the account's failure limit.
-async fn reauth_failed(
+/// Remove an attempt recorded by `reauth_begin` that did not fail: the code
+/// or password was right, or nothing was checked.
+async fn reauth_release(
     db: &PgPool,
     account_id: Uuid,
-    action: &str,
-    reason: &str,
+    attempt_at: OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO account_login_failures (account_id) VALUES ($1)")
-        .bind(account_id)
-        .execute(db)
-        .await?;
-    reauth_refused(db, account_id, action, reason).await
+    sqlx::query(
+        "DELETE FROM account_login_failures WHERE ctid = (SELECT ctid FROM \
+         account_login_failures WHERE account_id = $1 AND failed_at = $2 LIMIT 1)",
+    )
+    .bind(account_id)
+    .bind(attempt_at)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 async fn reauth_refused(
@@ -545,12 +565,15 @@ pub async fn regenerate_recovery_codes(
     code: &str,
 ) -> Result<Vec<String>, AccountsError> {
     const ACTION: &str = "recovery_codes_regenerate";
-    reauth_allowed(db, account_id, ACTION).await?;
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
-        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
-        TotpCheck::Ok => {}
+        TotpCheck::NotEnabled => {
+            reauth_release(db, account_id, attempt_at).await?;
+            return Err(AccountsError::TotpNotEnabled);
+        }
+        TotpCheck::Ok => reauth_release(db, account_id, attempt_at).await?,
         TotpCheck::Missing | TotpCheck::Wrong => {
-            reauth_failed(db, account_id, ACTION, "code").await?;
+            reauth_refused(db, account_id, ACTION, "code").await?;
             return Err(AccountsError::BadCode);
         }
     }
@@ -660,12 +683,15 @@ pub async fn totp_confirm(
 /// go with it (foreign-key cascade).
 pub async fn totp_disable(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
     const ACTION: &str = "totp_disable";
-    reauth_allowed(db, account_id, ACTION).await?;
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
-        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
-        TotpCheck::Ok => {}
+        TotpCheck::NotEnabled => {
+            reauth_release(db, account_id, attempt_at).await?;
+            return Err(AccountsError::TotpNotEnabled);
+        }
+        TotpCheck::Ok => reauth_release(db, account_id, attempt_at).await?,
         TotpCheck::Missing | TotpCheck::Wrong => {
-            reauth_failed(db, account_id, ACTION, "code").await?;
+            reauth_refused(db, account_id, ACTION, "code").await?;
             return Err(AccountsError::BadCode);
         }
     }
@@ -695,12 +721,16 @@ pub async fn change_password(
 ) -> Result<(), AccountsError> {
     const ACTION: &str = "password_change";
     password::check_policy(new)?;
-    reauth_allowed(db, account_id, ACTION).await?;
-    let phc: String = sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
-        .bind(account_id)
-        .fetch_optional(db)
-        .await?
-        .ok_or(AccountsError::NotFound)?;
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
+    let phc: Option<String> =
+        sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(phc) = phc else {
+        reauth_release(db, account_id, attempt_at).await?;
+        return Err(AccountsError::NotFound);
+    };
     let (cur, new_owned) = (current.to_owned(), new.to_owned());
     let (ok, new_phc) = tokio::task::spawn_blocking(move || {
         let ok = password::verify(&cur, &phc);
@@ -709,9 +739,10 @@ pub async fn change_password(
     .await
     .map_err(|_| AccountsError::Join)?;
     if !ok {
-        reauth_failed(db, account_id, ACTION, "password").await?;
+        reauth_refused(db, account_id, ACTION, "password").await?;
         return Err(AccountsError::LoginRefused);
     }
+    reauth_release(db, account_id, attempt_at).await?;
     let new_phc = new_phc.ok_or(AccountsError::Join)??;
     let keep = token::digest(keep_token)
         .map(|d| d.to_vec())
