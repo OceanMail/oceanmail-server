@@ -251,12 +251,17 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
 
     // Outbound queue worker, only with mailcow SMTP configured. Fail closed:
     // a bad relay password or CA file stops the start.
-    if let Some(sc) = &config.mailcow_smtp {
-        let submitter = mail::submit::Submitter::from_config(sc)?;
-        tracing::info!(host = %sc.host, port = sc.port, "outbound queue worker started");
-        let worker = mail::outbound::Worker::new(pool.clone(), mail_key.clone(), submitter);
-        tokio::spawn(worker.run(std::time::Duration::from_secs(15), stop_rx.clone()));
-    }
+    let outbound_task = match &config.mailcow_smtp {
+        None => None,
+        Some(sc) => {
+            let submitter = mail::submit::Submitter::from_config(sc)?;
+            tracing::info!(host = %sc.host, port = sc.port, "outbound queue worker started");
+            let worker = mail::outbound::Worker::new(pool.clone(), mail_key.clone(), submitter);
+            Some(tokio::spawn(
+                worker.run(std::time::Duration::from_secs(15), stop_rx.clone()),
+            ))
+        }
+    };
 
     let retention = tokio::spawn(oceanmail_server::retention::run_periodically(
         pool.clone(),
@@ -313,9 +318,22 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         t.await??;
     }
     let _ = retention_task.await;
+    // Let a send in progress finish and store its result. If it is cut off,
+    // its recipients are held as unknown for the operator (mail::outbound).
+    if let Some(t) = outbound_task
+        && tokio::time::timeout(OUTBOUND_STOP_GRACE, t).await.is_err()
+    {
+        tracing::warn!(
+            "outbound queue worker still sending at shutdown; its recipients will be held as \
+             unknown"
+        );
+    }
     tracing::info!("oceanmail-server stopped");
     Ok(())
 }
+
+/// How long shutdown waits for an outbound send in progress.
+const OUTBOUND_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn shutdown_signal() {
     let ctrl_c = async {

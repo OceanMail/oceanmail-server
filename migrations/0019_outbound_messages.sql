@@ -44,14 +44,16 @@ CREATE INDEX outbound_messages_account ON outbound_messages (account_id, queued_
 --   unknown    sent, but no reply to the end of the data: held for the
 --              operator, never resent automatically
 --   setup      the Server's own set-up failed (relay login, TLS, missing
---              extension): held for the operator
+--              extension), or the message cannot be opened: held for the
+--              operator
+--   cancelled  the account was disabled while it was waiting (final)
 CREATE TABLE outbound_recipients (
     message_id    UUID NOT NULL REFERENCES outbound_messages (id) ON DELETE CASCADE,
     idx           SMALLINT NOT NULL CHECK (idx >= 0),
     rcpt_sealed   BYTEA NOT NULL,
     status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
                       'pending', 'deferred', 'sending', 'delivered', 'rejected',
-                      'expired', 'unknown', 'setup')),
+                      'expired', 'unknown', 'setup', 'cancelled')),
     attempts      INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     -- The last SMTP reply code for this recipient, if the last failure was
     -- a reply.

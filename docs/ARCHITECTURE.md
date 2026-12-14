@@ -359,7 +359,8 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
 
 - `outbound::enqueue` stores one message for an account (migration `0019`). The sender
   must be the account's own address, `name@<mail domain>` or a `name+tag@` sub-address,
-  and the account must not be disabled. Recipients are deduplicated, 1 to 1000. The body,
+  and the account must not be disabled. Recipients are deduplicated, 1 to 1000; the
+  message is at most the size limit the caller passes (`OCEANMAIL_MAX_MESSAGE_BYTES`). The body,
   the sender and each recipient are sealed with the account's content key, like stored
   inbound mail; the size, SHA-256 and SMTP reply codes stay in clear. Nothing calls
   `enqueue` yet: the Station-facing transport is a later step.
@@ -371,12 +372,16 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   session broke before the end of the data) is tried again after a backoff of 1 minute
   doubling to 1 hour, for 12 attempts in all, then `expired` (lab placeholders).
   `unknown` (no reply to the end of the data) and `setup` (relay login, TLS, missing
-  extension) are held for the operator and never retried automatically.
+  extension) are held for the operator and never retried automatically. A message that
+  cannot be opened is held as `setup` too. `cancelled` (final): the account was disabled
+  while the recipient was waiting, so a disable also stops mail already queued.
 - Before it connects, the worker marks the recipients `sending` and leases the message
   for 30 minutes, longer than the worst attempt. If it stops mid-send, the next worker to
   take the message after the lease finds rows still `sending` and records them as
   `unknown`: mailcow may already have the message, and a resend could deliver it twice.
-- Audit events `outbound.queued`, `outbound.attempt` and `outbound.interrupted` carry the
+  At shutdown `serve` waits up to 60 seconds for a send in progress to finish.
+- Audit events `outbound.queued`, `outbound.attempt`, `outbound.interrupted`,
+  `outbound.cancelled` and `outbound.unreadable` carry the
   size, SHA-256, attempt number and recipient counts only.
 
 Not implemented: the Station-facing transport that enqueues mail, a copy in the user's

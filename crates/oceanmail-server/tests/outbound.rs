@@ -12,7 +12,7 @@ use oceanmail_server::accounts::{AccountKind, store as accounts};
 use oceanmail_server::config::{MailcowSmtpConfig, MailcowSmtpTls};
 use oceanmail_server::mail::crypto::MailKey;
 use oceanmail_server::mail::outbound::{
-    self, OutboundError, RecipientState, RecipientStatus, Worker,
+    self, Message, OutboundError, RecipientState, RecipientStatus, Worker,
 };
 use oceanmail_server::mail::submit::{RetryPolicy, Submitter};
 use sqlx::PgPool;
@@ -23,6 +23,7 @@ const RELAY: &str = "wharf-relay@oceanmail.test";
 const PASSWORD: &str = "relay-secret";
 const DOMAIN: &str = "oceanmail.test";
 const PW: &str = "correct horse battery staple";
+const MAX: usize = 1 << 20;
 const MSG: &[u8] = b"From: alice@oceanmail.test\r\nSubject: hi\r\n\r\nhello\r\n";
 
 /// Short delays so a deferred message is due again within the test.
@@ -73,16 +74,19 @@ async fn alice(pool: &PgPool) -> Uuid {
         .id
 }
 
+fn msg<'a>(from: &'a str, to: &'a [String]) -> Message<'a> {
+    Message { from, to, raw: MSG }
+}
+
 async fn enqueue(pool: &PgPool, account: Uuid, to: &[&str]) -> Uuid {
     let to: Vec<String> = to.iter().map(|s| (*s).to_string()).collect();
     outbound::enqueue(
         pool,
         &key(),
         DOMAIN,
+        MAX,
         account,
-        "alice@oceanmail.test",
-        &to,
-        MSG,
+        msg("alice@oceanmail.test", &to),
     )
     .await
     .unwrap()
@@ -341,7 +345,7 @@ async fn enqueue_checks_the_sender(pool: PgPool) {
     let to = vec!["x@example.org".to_string()];
     let try_from = |account, from: &'static str, to: Vec<String>| {
         let pool = pool.clone();
-        async move { outbound::enqueue(&pool, &key(), DOMAIN, account, from, &to, MSG).await }
+        async move { outbound::enqueue(&pool, &key(), DOMAIN, MAX, account, msg(from, &to)).await }
     };
 
     // Own address, any case, and a sub-address.
@@ -426,11 +430,94 @@ async fn a_message_that_cannot_be_opened_does_not_stall_the_queue(pool: PgPool) 
     let good = enqueue(&pool, a, &["carol@example.net"]).await;
 
     let w = worker(&pool, &smtp);
-    assert!(matches!(w.run_once().await, Err(OutboundError::Crypto(_))));
+    // The broken one is held for the operator, not retried.
+    let held = w.run_once().await.unwrap().unwrap();
+    assert_eq!((held.message_id, held.setup, held.finished), (bad, 1, true));
     let next = w.run_once().await.unwrap().unwrap();
     assert_eq!((next.message_id, next.delivered), (good, 1));
-    // The broken one stays held under its lease, untouched.
     assert!(w.run_once().await.unwrap().is_none());
-    assert_eq!(states(&pool, bad).await[0].status, RecipientStatus::Pending);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM outbound_recipients WHERE message_id = $1")
+            .bind(bad)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "setup");
     assert_eq!(smtp.messages().len(), 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn disabling_the_account_cancels_waiting_mail(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("carol@example.net", "451 4.3.0 try later");
+    let a = alice(&pool).await;
+    let queued = enqueue(&pool, a, &["dave@example.org"]).await;
+    let first = enqueue(&pool, a, &["bob@example.org", "carol@example.net"]).await;
+    // Send only `first` (bob delivered, carol deferred) before the disable.
+    sqlx::query(
+        "UPDATE outbound_messages SET next_attempt_at = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(queued)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let w = worker(&pool, &smtp);
+    assert_eq!(w.run_once().await.unwrap().unwrap().deferred, 1);
+    sqlx::query("UPDATE outbound_messages SET next_attempt_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    accounts::disable(&pool, "alice").await.unwrap();
+    smtp.accept_rcpt("carol@example.net");
+    let done = w.drain().await.unwrap();
+    assert_eq!(done.len(), 2);
+    assert!(
+        done.iter()
+            .all(|d| d.finished && d.cancelled == 1 && d.attempt == 0)
+    );
+    assert_eq!(
+        statuses(&states(&pool, first).await),
+        [
+            ("bob@example.org", RecipientStatus::Delivered),
+            ("carol@example.net", RecipientStatus::Cancelled)
+        ]
+    );
+    assert_eq!(
+        states(&pool, queued).await[0].status,
+        RecipientStatus::Cancelled
+    );
+    assert_eq!(smtp.messages().len(), 1, "nothing sent after the disable");
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn enqueue_refuses_a_message_over_the_limit(pool: PgPool) {
+    let a = alice(&pool).await;
+    let to = vec!["x@example.org".to_string()];
+    let r = outbound::enqueue(
+        &pool,
+        &key(),
+        DOMAIN,
+        MSG.len() - 1,
+        a,
+        msg("alice@oceanmail.test", &to),
+    )
+    .await;
+    assert!(matches!(
+        r,
+        Err(OutboundError::Invalid {
+            what: "message",
+            ..
+        })
+    ));
+    outbound::enqueue(
+        &pool,
+        &key(),
+        DOMAIN,
+        MSG.len(),
+        a,
+        msg("alice@oceanmail.test", &to),
+    )
+    .await
+    .unwrap();
 }
