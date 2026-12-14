@@ -1,4 +1,4 @@
-//! Minimal LMTP server (RFC 2033) for handoff from the Postfix edge.
+//! Minimal LMTP server (RFC 2033): the intake for copies from the mailcow edge.
 //!
 //! Plaintext and unauthenticated, so it only binds to loopback (see config).
 //! Supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, with PIPELINING,

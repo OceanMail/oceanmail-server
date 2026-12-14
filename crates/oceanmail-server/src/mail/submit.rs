@@ -760,7 +760,7 @@ fn load_password(path: &Path) -> Result<Secret, SubmitError> {
         path: p.clone(),
         source,
     };
-    crate::stations::ca::check_owner_only(path, "mailcow SMTP relay password file")
+    crate::keyfile::check_owner_only(path, "mailcow SMTP relay password file")
         .map_err(io_err)?;
     let text = fs::read_to_string(path).map_err(io_err)?;
     let pw = text.strip_suffix('\n').unwrap_or(&text);

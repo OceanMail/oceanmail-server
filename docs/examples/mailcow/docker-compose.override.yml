@@ -1,0 +1,19 @@
+# Lab example only. mailcow file: docker-compose.override.yml next to mailcow's
+# docker-compose.yml (update-safe: Compose merges it, mailcow updates leave it).
+#
+# Runs the Wharf in postfix-mailcow's network namespace, so Postfix reaches the
+# loopback-only LMTP intake at 127.0.0.1:2424. Not a production layout: the
+# Wharf's other listeners land in the same namespace. Reaching the intake over
+# a private network (LMTP) or across hosts (SMTP with TLS) needs a listener
+# change in the Wharf first (ADR-027 working design); that is not in #38.
+services:
+  oceanmail-wharf:
+    image: oceanmail-server:lab          # built from this repository
+    command: ["serve"]
+    network_mode: "service:postfix-mailcow"
+    depends_on:
+      - postfix-mailcow
+    environment:
+      OCEANMAIL_LMTP_LISTEN: "127.0.0.1:2424"
+      OCEANMAIL_MAIL_DOMAIN: "wharf.oceanmail.test"   # the intake domain, see README.md
+      # DATABASE_URL, OCEANMAIL_MAIL_KEY_FILE and the rest: see docs/ARCHITECTURE.md

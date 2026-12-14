@@ -2,13 +2,14 @@
 //! Server's own certificate for the Station listener. Stations pin its
 //! SHA-256 fingerprint.
 //!
-//! Only `ca.key` and `ca.pem` are kept on disk, in an owner-only directory.
+//! Only `ca.key` and `ca.pem` are kept on disk, in an owner-only directory
+//! (file rules in [`crate::keyfile`]).
 //! Where this key lives in production (HSM, Infrastructure custody) is open:
 //! oceanmail-server #5.
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -25,6 +26,8 @@ use rustls::sign::CertifiedKey;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
+
+use crate::keyfile;
 
 pub const CA_COMMON_NAME: &str = "OceanMail Server Station CA";
 /// Station client certificate lifetime.
@@ -95,59 +98,15 @@ fn random_serial() -> Result<(SerialNumber, String), CaError> {
     Ok((SerialNumber::from_slice(&b), hex(&b)))
 }
 
-fn write_private(path: &Path, contents: &str) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()
-}
-
-#[cfg(unix)]
-pub(crate) fn check_owner_only(path: &Path, what: &str) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(path)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{what} {} must not be accessible to group or others",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn check_owner_only(_path: &Path, _what: &str) -> io::Result<()> {
-    Ok(())
-}
-
 impl StationCa {
     /// Create a new CA in `dir` (created 0700 if missing). Refuses to
     /// overwrite an existing CA.
     pub fn init(dir: &Path) -> Result<Self, CaError> {
-        if !dir.exists() {
-            let mut b = fs::DirBuilder::new();
-            b.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                b.mode(0o700);
-            }
-            b.create(dir)?;
-        }
-        check_owner_only(dir, "Station CA directory")?;
+        keyfile::create_owner_only_dir(dir, "Station CA directory")?;
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let cert = ca_params().self_signed(&key)?;
-        write_private(&dir.join("ca.key"), &key.serialize_pem())?;
-        write_private(&dir.join("ca.pem"), &cert.pem())?;
+        keyfile::write_new(&dir.join("ca.key"), key.serialize_pem().as_bytes())?;
+        keyfile::write_new(&dir.join("ca.pem"), cert.pem().as_bytes())?;
         Self::load(dir)
     }
 
@@ -158,9 +117,8 @@ impl StationCa {
         if !key_path.exists() {
             return Err(CaError::Missing(dir.display().to_string()));
         }
-        check_owner_only(dir, "Station CA directory")?;
-        check_owner_only(&key_path, "Station CA key")?;
-        let key = KeyPair::from_pem(&fs::read_to_string(&key_path)?)?;
+        keyfile::check_owner_only(dir, "Station CA directory")?;
+        let key = KeyPair::from_pem(&keyfile::read_owner_only(&key_path, "Station CA key")?)?;
         let ca_pem = fs::read_to_string(dir.join("ca.pem"))?;
         let ca_der = pem::parse(&ca_pem)
             .map_err(|e| CaError::Tls(e.to_string()))?

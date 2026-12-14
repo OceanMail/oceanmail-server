@@ -1,0 +1,11 @@
+# Lab example only. mailcow file: data/conf/postfix/extra.cf (update-safe
+# additions to Postfix main.cf). After editing:
+#   docker compose restart postfix-mailcow
+#
+# Keep in step with OCEANMAIL_MAX_MESSAGE_BYTES (default 10 MiB), so mailcow
+# never accepts and files a message whose intake copy the Wharf then refuses
+# (552 5.3.4). mailcow's own limit also has to allow it.
+# This is mailcow's global Postfix limit (default 104857600, 100 MiB): it caps
+# all mail on this mailcow, not only the intake copies. To keep mailcow's
+# default, raise OCEANMAIL_MAX_MESSAGE_BYTES to match it instead.
+message_size_limit = 10485760

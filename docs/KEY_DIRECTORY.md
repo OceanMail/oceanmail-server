@@ -69,15 +69,23 @@ format is a new `v`.
 
 1. Check `directory_key_id` against the provisioned directory key, verify the signature, then
    parse. Refuse the record on any failure, and refuse a `key` record whose `key_id` does not
-   match its `sealing_key`.
+   match its `sealing_key`. The shape is strict both ways: a `key` record must carry `key_id`,
+   `sealing_key`, `tls_cert_sha256` and `not_after`, and a `revocation` must have all four
+   `null`. Refuse either kind otherwise.
 2. Keep, per call sign, the record with the **highest serial**. A lower serial never replaces a
    higher one, whatever order records arrive in.
 3. That record gives a sealing key only if it is `kind: key` and `not_before <= now < not_after`.
    Otherwise (revoked, expired, or no record) there is no valid key: seal to the Server only and
    let the Server deliver (ADR-016 §3). Never fall back to an older serial.
+4. Two verified records for one call sign with the **same serial but different bytes** mean the
+   directory is broken or its key is misused. Distrust both: treat the Station as having no valid
+   key at that serial, seal to the Server only, and keep both records as evidence. Only a record
+   with a higher serial clears this. The same bytes received twice are one record, not a
+   conflict.
 
-The reference implementation of these rules is `SignedRecord::verify` and `select_current` in
-`crates/oceanmail-server/src/keys/record.rs`. Station-side fetch and cache are a separate Station
+The reference implementation of rules 1 to 3 is `SignedRecord::verify` and `select_current` in
+`crates/oceanmail-server/src/keys/record.rs`. Rule 4 needs the raw bytes a reader received, so it
+belongs to the Station's record cache; the Server never signs two records with one serial. Station-side fetch and cache are a separate Station
 issue, filed after this contract lands.
 
 ## Station listener endpoints
@@ -134,8 +142,10 @@ Rotation and renewal:
   operator signs it with a higher serial. Senders use the newest valid record they hold.
 - A record never outlives the client certificate it names. After a certificate is reissued, run
   `keys sign` again so the record names the new certificate and gets its full validity.
-- `station revoke` (certificates) does not revoke the key record. For a lost, replaced or
-  compromised Station, run both.
+- `station revoke` (certificates) does not revoke the key record, and neither does
+  `station disable`. The directory keeps serving the Station's last record, and senders keep
+  using its key, until an operator runs `keys revoke`. For a lost, replaced or compromised
+  Station, run `keys revoke` as well as `station revoke` or `station disable`.
 
 ## Open
 
