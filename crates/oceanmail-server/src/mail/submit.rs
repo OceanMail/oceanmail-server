@@ -11,11 +11,18 @@
 //! `crate::config`).
 //!
 //! [`Submitter::submit`] makes one attempt and reports each recipient as
-//! accepted, rejected (5xx) or deferred (4xx). [`Submitter::submit_with_retry`]
+//! accepted, rejected (5xx) or deferred (4xx), at RCPT or at DATA: a DATA
+//! failure covers only the recipients RCPT took. [`Submitter::submit_with_retry`]
 //! retries deferred recipients and temporary failures with exponential
 //! backoff and returns an [`Outcome`] the caller records: permanent failures
 //! belong to the sender, set-up failures (relay login refused, no STARTTLS,
 //! bad certificate) to the operator, and neither is retried.
+//!
+//! The reply to the end of the data gets its own, longer limit
+//! (RFC 5321 4.5.3.2.6: 10 minutes, or the command timeout if that is
+//! longer). If it still does not come, mailcow may have the message, so
+//! those recipients are reported as [`FailureClass::Unknown`] and never
+//! resent automatically: a resend could deliver the message twice.
 //!
 //! Nothing calls this from `serve` yet: there is no outbound queue to read
 //! from. The client is small on purpose: one session per attempt, a limit on
@@ -46,6 +53,9 @@ const MAX_TEXT: usize = 300;
 /// Most recipients in one submission (Postfix's default
 /// `smtpd_recipient_limit` is 1000).
 pub const MAX_RECIPIENTS: usize = 1000;
+/// The least time to wait for the reply to the end of the data
+/// (RFC 5321 4.5.3.2.6).
+pub const FINAL_REPLY_MIN: Duration = Duration::from_secs(10 * 60);
 
 /// One SMTP reply: the code and the text of its lines, joined by spaces and
 /// cut to a few hundred bytes.
@@ -79,9 +89,14 @@ pub enum FailureClass {
     /// DATA, or a message the client cannot send): record it for the sender.
     Permanent,
     /// The Server's own set-up is wrong (relay login refused, no STARTTLS,
-    /// TLS or credential file trouble). Not the sender's fault and not fixed
-    /// by retrying: keep the message and tell the operator.
+    /// no 8BITMIME for a message with 8-bit data, TLS or credential file
+    /// trouble). Not the sender's fault and not fixed by retrying: keep the
+    /// message and tell the operator.
     Setup,
+    /// The whole message was sent but no reply to its end came: mailcow may
+    /// already have it. Not resent automatically, since that could deliver
+    /// it twice: keep the message and tell the operator.
+    Unknown,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,10 +192,19 @@ pub struct Envelope {
 pub struct Submission {
     /// mailcow took the message for these.
     pub accepted: Vec<String>,
-    /// Refused for good at RCPT (5xx).
+    /// Refused for good (5xx): at RCPT, or at DATA for the recipients RCPT
+    /// took.
     pub rejected: Vec<(String, Reply)>,
-    /// Refused for now at RCPT (4xx); try again.
+    /// Refused for now (4xx): at RCPT, or at DATA for the recipients RCPT
+    /// took. Try again.
     pub deferred: Vec<(String, Reply)>,
+    /// Taken at RCPT, but the session failed without a reply before the end
+    /// of the data was sent (connection lost, timeout): nothing was
+    /// delivered. Try again.
+    pub interrupted: Vec<(String, Failure)>,
+    /// Taken at RCPT and the whole message was sent, but no reply to its end
+    /// came ([`FailureClass::Unknown`]). Do not resend automatically.
+    pub unknown: Vec<(String, Failure)>,
 }
 
 /// Backoff for [`Submitter::submit_with_retry`]: `first_delay`, doubling up
@@ -262,6 +286,8 @@ pub struct Submitter {
     mode: TlsMode,
     tls: Option<tokio_rustls::TlsConnector>,
     timeout: Duration,
+    /// Limit on the reply to the end of the data.
+    final_reply_timeout: Duration,
     helo: String,
 }
 
@@ -274,6 +300,7 @@ impl fmt::Debug for Submitter {
             .field("password", &self.password)
             .field("tls", &self.mode)
             .field("timeout", &self.timeout)
+            .field("final_reply_timeout", &self.final_reply_timeout)
             .field("helo", &self.helo)
             .finish()
     }
@@ -302,13 +329,25 @@ impl Submitter {
             mode,
             tls,
             timeout: config.timeout,
+            final_reply_timeout: config.timeout.max(FINAL_REPLY_MIN),
             helo: config.helo.clone(),
         })
     }
 
+    /// Sets the limit on the reply to the end of the data, by default
+    /// [`FINAL_REPLY_MIN`] or the command timeout if that is longer. Keep it
+    /// long: when it runs out the outcome is unknown and the message is not
+    /// resent.
+    pub fn with_final_reply_timeout(mut self, limit: Duration) -> Self {
+        self.final_reply_timeout = limit;
+        self
+    }
+
     /// One attempt: connect, log in, send the message to every recipient
-    /// mailcow accepts. An `Err` applies to every recipient not yet
-    /// reported; [`SubmitError::class`] says how to treat it.
+    /// mailcow accepts. An `Err` means nothing was sent and applies to every
+    /// recipient; [`SubmitError::class`] says how to treat it. A failure
+    /// after the recipients are known is reported per recipient in the
+    /// [`Submission`].
     pub async fn submit(
         &self,
         envelope: &Envelope,
@@ -324,11 +363,11 @@ impl Submitter {
         for to in &envelope.to {
             check_address(to, "recipient")?;
         }
-        let body = encode_data(data);
+        let (body, size) = encode_data(data);
         let eight_bit = data.iter().any(|b| *b >= 0x80);
 
         let mut s = self.connect().await?;
-        let result = s.transaction(envelope, &body, eight_bit).await;
+        let result = s.transaction(envelope, &body, size, eight_bit).await;
         // Best effort: the outcome is already known.
         if !s.broken {
             let _ = s.command("QUIT").await;
@@ -338,8 +377,8 @@ impl Submitter {
 
     /// Submits with retries: deferred recipients and temporary failures are
     /// tried again after `policy`'s backoff, up to its attempt limit.
-    /// Permanent and set-up failures end the loop for the recipients they
-    /// cover.
+    /// Permanent, set-up and unknown failures end the loop for the
+    /// recipients they cover.
     pub async fn submit_with_retry(
         &self,
         envelope: &Envelope,
@@ -367,10 +406,12 @@ impl Submitter {
                         out.failed
                             .push((to, Failure::from_reply(FailureClass::Permanent, reply)));
                     }
+                    out.pending.extend(s.unknown);
                     remaining = s
                         .deferred
                         .into_iter()
                         .map(|(to, r)| (to, Some(Failure::from_reply(FailureClass::Temporary, r))))
+                        .chain(s.interrupted.into_iter().map(|(to, f)| (to, Some(f))))
                         .collect();
                 }
                 Err(e) => {
@@ -385,7 +426,7 @@ impl Submitter {
                             out.failed
                                 .extend(remaining.drain(..).map(|(to, _)| (to, f.clone())));
                         }
-                        FailureClass::Setup => {
+                        FailureClass::Setup | FailureClass::Unknown => {
                             out.pending
                                 .extend(remaining.drain(..).map(|(to, _)| (to, f.clone())));
                         }
@@ -417,6 +458,7 @@ impl Submitter {
         let mut s = Session {
             conn: BufReader::new(stream),
             timeout: self.timeout,
+            final_reply_timeout: self.final_reply_timeout,
             broken: false,
             caps: Caps::default(),
         };
@@ -482,9 +524,33 @@ impl Submitter {
             ServerName::try_from(self.host.clone()).map_err(|e| SubmitError::Tls(e.to_string()))?;
         let tls = within(self.timeout, connector.connect(name, stream))
             .await?
-            .map_err(|e| SubmitError::Tls(e.to_string()))?;
+            .map_err(handshake_error)?;
         Ok(Box::new(tls))
     }
+}
+
+/// A handshake failure is a set-up failure ([`SubmitError::Tls`]) only when
+/// TLS itself refused (untrusted certificate, wrong name, an alert, a peer
+/// that does not speak TLS). A connection dropped or reset mid-handshake is
+/// network trouble, worth another try.
+fn handshake_error(e: io::Error) -> SubmitError {
+    if e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
+        SubmitError::Tls(e.to_string())
+    } else {
+        SubmitError::Io(e)
+    }
+}
+
+/// How the data stage of one transaction ended.
+enum DataEnd {
+    /// 250 to the end of the data.
+    Accepted,
+    /// A 4xx or 5xx to `DATA` or to the end of the data.
+    Refused(Reply),
+    /// Failed before the end of the data was sent: nothing delivered.
+    Interrupted(SubmitError),
+    /// The whole message was sent but no usable reply to its end came.
+    Unknown(SubmitError),
 }
 
 #[derive(Debug, Default)]
@@ -499,6 +565,7 @@ struct Caps {
 struct Session {
     conn: BufReader<Box<dyn Stream>>,
     timeout: Duration,
+    final_reply_timeout: Duration,
     /// Set after a timeout, I/O or protocol error: the stream may be mid
     /// reply, so nothing more is sent on it.
     broken: bool,
@@ -506,19 +573,20 @@ struct Session {
 }
 
 impl Session {
+    /// `body` is the data as sent (see [`encode_data`]); `size` is the
+    /// message's size for `SIZE` (RFC 1870: CRLF line ends, without the
+    /// dot-stuffing and the final `.`).
     async fn transaction(
         &mut self,
         envelope: &Envelope,
         body: &[u8],
+        size: usize,
         eight_bit: bool,
     ) -> Result<Submission, SubmitError> {
         if let Some(limit) = self.caps.size
-            && body.len() > limit
+            && size > limit
         {
-            return Err(SubmitError::TooLarge {
-                size: body.len(),
-                limit,
-            });
+            return Err(SubmitError::TooLarge { size, limit });
         }
         if eight_bit && !self.caps.eight_bit_mime {
             return Err(SubmitError::Missing(
@@ -534,7 +602,7 @@ impl Session {
             });
         }
         if self.caps.size.is_some() {
-            mail.push_str(&format!(" SIZE={}", body.len()));
+            mail.push_str(&format!(" SIZE={size}"));
         }
         let r = self.command(&mail).await?;
         if r.code != 250 {
@@ -561,22 +629,75 @@ impl Session {
             let _ = self.command("RSET").await;
             return Ok(out);
         }
-        let r = self.command("DATA").await?;
-        if r.code != 354 {
-            return Err(SubmitError::Refused {
-                stage: "DATA",
-                reply: r,
-            });
-        }
-        self.write(body).await?;
-        let r = self.reply().await?;
-        if r.code != 250 {
-            return Err(SubmitError::Refused {
-                stage: "DATA",
-                reply: r,
-            });
+        // From here on a failure is the message's, and it covers only the
+        // recipients RCPT took: the RCPT results above stand.
+        match self.data(body).await {
+            DataEnd::Accepted => {}
+            DataEnd::Refused(r) => {
+                let taken = std::mem::take(&mut out.accepted);
+                let to = if r.is_temporary() {
+                    &mut out.deferred
+                } else {
+                    &mut out.rejected
+                };
+                to.extend(taken.into_iter().map(|t| (t, r.clone())));
+            }
+            DataEnd::Interrupted(e) => {
+                let f = Failure::from_error(&e);
+                out.interrupted = std::mem::take(&mut out.accepted)
+                    .into_iter()
+                    .map(|t| (t, f.clone()))
+                    .collect();
+            }
+            DataEnd::Unknown(e) => {
+                let f = Failure {
+                    class: FailureClass::Unknown,
+                    reply: None,
+                    text: cut(&format!(
+                        "no reply to the end of the message ({e}); \
+                         mailcow may have taken it, so it is not resent"
+                    )),
+                };
+                out.unknown = std::mem::take(&mut out.accepted)
+                    .into_iter()
+                    .map(|t| (t, f.clone()))
+                    .collect();
+            }
         }
         Ok(out)
+    }
+
+    /// `DATA`, the message, and the reply to its end, which gets
+    /// `final_reply_timeout`.
+    async fn data(&mut self, body: &[u8]) -> DataEnd {
+        let r = match self.command("DATA").await {
+            Ok(r) => r,
+            Err(e) => return DataEnd::Interrupted(e),
+        };
+        if r.code != 354 {
+            if r.code >= 400 {
+                return DataEnd::Refused(r);
+            }
+            self.broken = true;
+            return DataEnd::Interrupted(SubmitError::Protocol(format!(
+                "unexpected DATA reply {r}"
+            )));
+        }
+        if let Err(e) = self.write(body).await {
+            return DataEnd::Interrupted(e);
+        }
+        let limit = self.final_reply_timeout;
+        match self.reply_within(limit).await {
+            Ok(r) if r.code == 250 => DataEnd::Accepted,
+            Ok(r) if r.code >= 400 => DataEnd::Refused(r),
+            Ok(r) => {
+                self.broken = true;
+                DataEnd::Unknown(SubmitError::Protocol(format!(
+                    "unexpected reply to the end of the data {r}"
+                )))
+            }
+            Err(e) => DataEnd::Unknown(e),
+        }
     }
 
     async fn ehlo(&mut self, helo: &str) -> Result<(), SubmitError> {
@@ -637,15 +758,25 @@ impl Session {
     }
 
     async fn reply(&mut self) -> Result<Reply, SubmitError> {
-        let (code, lines) = self.reply_lines().await?;
+        self.reply_within(self.timeout).await
+    }
+
+    async fn reply_within(&mut self, limit: Duration) -> Result<Reply, SubmitError> {
+        let (code, lines) = self.reply_lines_within(limit).await?;
         Ok(reply_from(code, &lines))
     }
 
     /// Reads one reply, multi-line or not. Returns the code and each line's
     /// text after the code.
     async fn reply_lines(&mut self) -> Result<(u16, Vec<String>), SubmitError> {
-        let timeout = self.timeout;
-        let r = within(timeout, read_reply(&mut self.conn)).await;
+        self.reply_lines_within(self.timeout).await
+    }
+
+    async fn reply_lines_within(
+        &mut self,
+        limit: Duration,
+    ) -> Result<(u16, Vec<String>), SubmitError> {
+        let r = within(limit, read_reply(&mut self.conn)).await;
         let r = r.and_then(|r| r);
         if r.is_err() {
             self.broken = true;
@@ -716,9 +847,11 @@ fn reply_from(code: u16, lines: &[String]) -> Reply {
 
 /// The message as sent after `DATA`: CRLF line ends, dot-stuffed, ending
 /// with `CRLF.CRLF`. A bare LF ends a line too; a missing final line end
-/// is added.
-fn encode_data(data: &[u8]) -> Vec<u8> {
+/// is added. Also returns the message's size for `SIZE` (RFC 1870): CRLF
+/// line ends, without the dot-stuffing and the final `.` line.
+fn encode_data(data: &[u8]) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(data.len() + data.len() / 32 + 5);
+    let mut size = 0;
     let mut lines = data.split(|b| *b == b'\n').peekable();
     while let Some(line) = lines.next() {
         if lines.peek().is_none() && line.is_empty() {
@@ -730,9 +863,10 @@ fn encode_data(data: &[u8]) -> Vec<u8> {
         }
         out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
+        size += line.len() + 2;
     }
     out.extend_from_slice(b".\r\n");
-    out
+    (out, size)
 }
 
 /// A bare ASCII mailbox address for an SMTP path: `local@domain`, no
@@ -760,8 +894,7 @@ fn load_password(path: &Path) -> Result<Secret, SubmitError> {
         path: p.clone(),
         source,
     };
-    crate::keyfile::check_owner_only(path, "mailcow SMTP relay password file")
-        .map_err(io_err)?;
+    crate::keyfile::check_owner_only(path, "mailcow SMTP relay password file").map_err(io_err)?;
     let text = fs::read_to_string(path).map_err(io_err)?;
     let pw = text.strip_suffix('\n').unwrap_or(&text);
     let pw = pw.strip_suffix('\r').unwrap_or(pw);
@@ -859,11 +992,35 @@ mod tests {
 
     #[test]
     fn data_is_crlf_and_dot_stuffed() {
-        assert_eq!(encode_data(b"a\nb"), b"a\r\nb\r\n.\r\n");
-        assert_eq!(encode_data(b"a\r\n.b\r\n"), b"a\r\n..b\r\n.\r\n");
-        assert_eq!(encode_data(b".\n"), b"..\r\n.\r\n");
-        assert_eq!(encode_data(b""), b".\r\n");
-        assert_eq!(encode_data(b"x\r\n\r\ny\r\n"), b"x\r\n\r\ny\r\n.\r\n");
+        let wire = |d: &[u8]| encode_data(d).0;
+        assert_eq!(wire(b"a\nb"), b"a\r\nb\r\n.\r\n");
+        assert_eq!(wire(b"a\r\n.b\r\n"), b"a\r\n..b\r\n.\r\n");
+        assert_eq!(wire(b".\n"), b"..\r\n.\r\n");
+        assert_eq!(wire(b""), b".\r\n");
+        assert_eq!(wire(b"x\r\n\r\ny\r\n"), b"x\r\n\r\ny\r\n.\r\n");
+    }
+
+    #[test]
+    fn size_is_the_message_not_the_wire() {
+        // CRLF line ends count; dot-stuffing and the final `.` line do not.
+        let size = |d: &[u8]| encode_data(d).1;
+        assert_eq!(size(b"a\nb"), 6);
+        assert_eq!(size(b"a\r\nb\r\n"), 6);
+        assert_eq!(size(b".\n..x\n"), 3 + 5);
+        assert_eq!(size(b""), 0);
+    }
+
+    #[test]
+    fn only_a_tls_refusal_is_a_tls_error() {
+        let refused = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert_eq!(handshake_error(refused).class(), FailureClass::Setup);
+        let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "tls handshake eof");
+        assert_eq!(handshake_error(eof).class(), FailureClass::Temporary);
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(handshake_error(reset).class(), FailureClass::Temporary);
     }
 
     #[test]

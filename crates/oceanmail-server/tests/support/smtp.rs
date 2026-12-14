@@ -3,8 +3,9 @@
 //! MAIL before a successful AUTH, as a submission port does.
 //!
 //! A test can also make it refuse recipients or messages (`reject_rcpt`,
-//! `fail_next_data`), advertise `STARTTLS` with a scripted answer
-//! (`starttls`; there is no TLS here), and count `AUTH` attempts.
+//! `fail_next_data`), answer the end of the data late (`delay_next_data`),
+//! advertise `STARTTLS` with a scripted answer (`starttls`; there is no TLS
+//! here), and count `AUTH` attempts.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,8 @@ struct State {
     rcpt_replies: std::collections::HashMap<String, Vec<u8>>,
     /// Replies used, one each, at the end of the next DATAs instead of 250.
     data_replies: std::collections::VecDeque<Vec<u8>>,
+    /// Delays used, one each, before the reply to the end of the next DATAs.
+    data_delays: std::collections::VecDeque<std::time::Duration>,
     /// When set, EHLO offers STARTTLS and the command gets these bytes.
     starttls: Option<Vec<u8>>,
     auth_attempts: usize,
@@ -54,6 +57,7 @@ impl FakeSmtp {
             messages: Vec::new(),
             rcpt_replies: Default::default(),
             data_replies: Default::default(),
+            data_delays: Default::default(),
             starttls: None,
             auth_attempts: 0,
             sessions: 0,
@@ -87,6 +91,12 @@ impl FakeSmtp {
             .unwrap()
             .data_replies
             .push_back(format!("{reply}\r\n").into_bytes());
+    }
+
+    /// Take the next message, then wait `delay` before answering the end of
+    /// its data. The message is recorded whether or not the client waits.
+    pub fn delay_next_data(&self, delay: std::time::Duration) {
+        self.state.lock().unwrap().data_delays.push_back(delay);
     }
 
     /// Offer STARTTLS; the command is answered with `raw` as is.
@@ -207,20 +217,26 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                 let Some(data) = read_data(&mut r).await else {
                     return;
                 };
-                let mut st = state.lock().unwrap();
                 let rcpt_to = std::mem::take(&mut rcpts);
                 let mail_from = from.take().unwrap_or_default();
-                match st.data_replies.pop_front() {
-                    Some(r) => owned = r,
-                    None => {
-                        st.messages.push(Submitted {
-                            auth_user: auth.clone().unwrap_or_default(),
-                            mail_from,
-                            rcpt_to,
-                            data,
-                        });
-                        owned = b"250 2.0.0 queued\r\n".to_vec();
+                let delay = {
+                    let mut st = state.lock().unwrap();
+                    match st.data_replies.pop_front() {
+                        Some(r) => owned = r,
+                        None => {
+                            st.messages.push(Submitted {
+                                auth_user: auth.clone().unwrap_or_default(),
+                                mail_from,
+                                rcpt_to,
+                                data,
+                            });
+                            owned = b"250 2.0.0 queued\r\n".to_vec();
+                        }
                     }
+                    st.data_delays.pop_front()
+                };
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
                 }
                 &owned
             }

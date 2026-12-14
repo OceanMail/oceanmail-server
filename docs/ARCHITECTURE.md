@@ -66,13 +66,13 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
-| `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP, also the TLS name |
+| `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP (no port: a colon only in an IPv6 address), also the TLS name |
 | `OCEANMAIL_MAILCOW_SMTP_TLS` | `starttls` | `starttls` (required: a server that does not offer it is refused), `tls` (implicit), or `off` for a literal loopback IP only (not `localhost`) |
 | `OCEANMAIL_MAILCOW_SMTP_PORT` | `587` (`465` with `tls`) | submission port |
 | `OCEANMAIL_MAILCOW_SMTP_CA_FILE` | none, required with TLS | PEM CA certificates trusted for mailcow's certificate (the system bundle for a public certificate) |
 | `OCEANMAIL_MAILCOW_SMTP_USER` | none, required with the host | dedicated mailcow relay account |
 | `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE` | none, required with the host | owner-only file holding the relay password (Server key, lab only under Q25) |
-| `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS` | `30` | limit on each connect, handshake and command, 1 to 600 |
+| `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS` | `30` | limit on each connect, handshake and command, 1 to 600; the reply to the end of the data waits at least 10 minutes (RFC 5321) |
 
 The binary applies pending migrations on start.
 

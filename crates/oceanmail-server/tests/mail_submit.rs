@@ -369,3 +369,170 @@ async fn the_password_file_must_be_owner_only() {
         Err(SubmitError::PasswordFormat(_))
     ));
 }
+
+#[tokio::test]
+async fn a_data_failure_covers_only_the_recipients_rcpt_took() {
+    // Server #80 B1: the RCPT results stand when DATA fails.
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("busy@example.org", "450 4.2.1 mailbox busy");
+    smtp.reject_rcpt("nobody@example.org", "550 5.1.1 no such user");
+    smtp.fail_next_data("554 5.7.1 rejected by policy");
+    let dir = tmpdir();
+    let client = Submitter::from_config(&config(smtp.addr, &dir, PASSWORD)).unwrap();
+    let to = ["a@example.org", "busy@example.org", "nobody@example.org"];
+
+    let s = client.submit(&envelope(&to), b"x\r\n").await.unwrap();
+    assert!(s.accepted.is_empty());
+    let codes = |v: &[(String, oceanmail_server::mail::submit::Reply)]| {
+        v.iter()
+            .map(|(t, r)| (t.clone(), r.code))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        codes(&s.rejected),
+        [
+            ("nobody@example.org".into(), 550),
+            ("a@example.org".into(), 554)
+        ]
+    );
+    assert_eq!(codes(&s.deferred), [("busy@example.org".into(), 450)]);
+
+    // With retries: the deferred recipient stays deferred (and is tried
+    // again), the rejected ones are failed once each.
+    smtp.fail_next_data("554 5.7.1 rejected by policy");
+    let out = client
+        .submit_with_retry(&envelope(&to), b"x\r\n", FAST)
+        .await;
+    assert_eq!(out.attempts, 3);
+    assert!(out.delivered.is_empty());
+    let mut failed: Vec<_> = out
+        .failed
+        .iter()
+        .map(|(t, f)| (t.as_str(), f.reply.as_ref().unwrap().code))
+        .collect();
+    failed.sort();
+    assert_eq!(
+        failed,
+        [("a@example.org", 554), ("nobody@example.org", 550)]
+    );
+    assert_eq!(out.pending.len(), 1);
+    assert_eq!(out.pending[0].0, "busy@example.org");
+    assert_eq!(out.pending[0].1.class, FailureClass::Temporary);
+    assert_eq!(out.pending[0].1.reply.as_ref().unwrap().code, 450);
+    assert!(smtp.messages().is_empty());
+}
+
+#[tokio::test]
+async fn a_temporary_data_refusal_defers_only_the_taken_recipients() {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("nobody@example.org", "550 5.1.1 no such user");
+    smtp.fail_next_data("451 4.3.0 queue full");
+    let dir = tmpdir();
+    let client = Submitter::from_config(&config(smtp.addr, &dir, PASSWORD)).unwrap();
+    let s = client
+        .submit(
+            &envelope(&["a@example.org", "nobody@example.org"]),
+            b"x\r\n",
+        )
+        .await
+        .unwrap();
+    assert!(s.accepted.is_empty());
+    assert_eq!(s.rejected.len(), 1);
+    assert_eq!(s.rejected[0].0, "nobody@example.org");
+    assert_eq!(s.deferred.len(), 1);
+    assert_eq!(s.deferred[0].0, "a@example.org");
+    assert_eq!(s.deferred[0].1.code, 451);
+}
+
+#[tokio::test]
+async fn a_tls_connection_dropped_mid_handshake_is_temporary() {
+    // Server #80 B2: a listener that accepts and closes is network trouble,
+    // not the Server's set-up, so it is retried.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(Ok((s, _))) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+        {
+            drop(s);
+            n += 1;
+        }
+        n
+    });
+    let dir = tmpdir();
+    let mut c = config(addr, &dir, PASSWORD);
+    c.tls = MailcowSmtpTls::Implicit {
+        ca_file: ca_file(&dir),
+    };
+    let client = Submitter::from_config(&c).unwrap();
+    let err = client
+        .submit(&envelope(&["bob@example.org"]), b"x\r\n")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SubmitError::Io(_)), "{err}");
+    assert_eq!(err.class(), FailureClass::Temporary);
+
+    let out = client
+        .submit_with_retry(&envelope(&["bob@example.org"]), b"x\r\n", FAST)
+        .await;
+    assert_eq!(out.attempts, 3);
+    assert_eq!(out.pending.len(), 1);
+    assert_eq!(out.pending[0].1.class, FailureClass::Temporary);
+    assert_eq!(accepts.await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn a_slow_final_reply_is_waited_for_not_resent() {
+    // Server #80 B3: the reply to the end of the data may take longer than
+    // the command timeout (RFC 5321 4.5.3.2.6). Waiting delivers once.
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.delay_next_data(Duration::from_millis(1500));
+    let dir = tmpdir();
+    let mut c = config(smtp.addr, &dir, PASSWORD);
+    c.timeout = Duration::from_secs(1);
+    let client = Submitter::from_config(&c).unwrap();
+    let out = client
+        .submit_with_retry(&envelope(&["bob@example.org"]), b"x\r\n", FAST)
+        .await;
+    assert_eq!(out.attempts, 1);
+    assert_eq!(out.delivered, ["bob@example.org"]);
+    assert!(out.pending.is_empty() && out.failed.is_empty());
+    assert_eq!(smtp.messages().len(), 1, "delivered exactly once");
+}
+
+#[tokio::test]
+async fn no_final_reply_is_unknown_and_not_resent() {
+    // When even the long limit runs out, mailcow may have the message:
+    // report it as unknown and do not send it again.
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("nobody@example.org", "550 5.1.1 no such user");
+    smtp.delay_next_data(Duration::from_secs(3));
+    let dir = tmpdir();
+    let mut c = config(smtp.addr, &dir, PASSWORD);
+    c.timeout = Duration::from_millis(200);
+    let client = Submitter::from_config(&c)
+        .unwrap()
+        .with_final_reply_timeout(Duration::from_millis(300));
+    let out = client
+        .submit_with_retry(
+            &envelope(&["bob@example.org", "nobody@example.org"]),
+            b"x\r\n",
+            FAST,
+        )
+        .await;
+    assert_eq!(out.attempts, 1, "never resent");
+    assert!(out.delivered.is_empty());
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, "nobody@example.org");
+    assert_eq!(out.pending.len(), 1);
+    assert_eq!(out.pending[0].0, "bob@example.org");
+    assert_eq!(out.pending[0].1.class, FailureClass::Unknown);
+    assert!(
+        out.pending[0].1.text.contains("not resent"),
+        "{}",
+        out.pending[0].1.text
+    );
+    assert_eq!(smtp.messages().len(), 1, "the server did take it");
+    assert_eq!(smtp.sessions(), 1);
+}

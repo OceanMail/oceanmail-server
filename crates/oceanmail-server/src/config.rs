@@ -275,6 +275,15 @@ fn mailcow_smtp_from(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
+    // A colon is allowed only in an IPv6 address: `name:587` is a port.
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAILCOW_SMTP_HOST",
+            reason: "expected a host name or IP address, without port or scheme; \
+                     set the port in OCEANMAIL_MAILCOW_SMTP_PORT"
+                .into(),
+        });
+    }
     let ca_file = || {
         get("OCEANMAIL_MAILCOW_SMTP_CA_FILE")
             .filter(|v| !v.trim().is_empty())
@@ -652,6 +661,8 @@ mod tests {
         for (k, bad) in [
             ("OCEANMAIL_MAILCOW_SMTP_HOST", "smtp://mail.example.org"),
             ("OCEANMAIL_MAILCOW_SMTP_HOST", "mail example"),
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "mail.example.org:587"),
+            ("OCEANMAIL_MAILCOW_SMTP_HOST", "[mail.example.org]:587"),
             ("OCEANMAIL_MAILCOW_SMTP_TLS", "ssl"),
             ("OCEANMAIL_MAILCOW_SMTP_PORT", "0"),
             ("OCEANMAIL_MAILCOW_SMTP_PORT", "65536"),
