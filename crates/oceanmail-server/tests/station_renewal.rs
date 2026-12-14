@@ -425,6 +425,70 @@ async fn a_renewal_that_reuses_the_current_key_is_refused_and_audited(pool: PgPo
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn reused_key_refusals_count_against_the_daily_limit(pool: PgPool) {
+    // Crashdown's note on #86: a Station repeating a same-key CSR gets the
+    // daily limit, not one audit row per request.
+    let lab = lab(pool).await;
+    let old = lab.registered("kd7abc").await;
+    let old_serial = lab.serial(&old).await;
+    lab.set_not_after(&old_serial, 30 * 24 * 60).await;
+    let refusals = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE action = 'certificate.renewal_refused'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    for i in 0..MAX_RENEWALS_PER_DAY {
+        let csr = csr_for(&old.key);
+        let (s, body, _) = lab.renew_with(Some(&old), same_key(&old.key), csr).await;
+        assert_eq!(s, 422, "attempt {i}: {body}");
+    }
+    assert_eq!(refusals(lab.pool.clone()).await, MAX_RENEWALS_PER_DAY);
+    for _ in 0..3 {
+        let csr = csr_for(&old.key);
+        let (s, body, _) = lab.renew_with(Some(&old), same_key(&old.key), csr).await;
+        assert_eq!(s, 429, "{body}");
+    }
+    assert_eq!(
+        refusals(lab.pool.clone()).await,
+        MAX_RENEWALS_PER_DAY,
+        "no audit row once limited"
+    );
+    // The limit covers a good CSR too, until the day has passed.
+    let (s, _, _) = lab.renew(Some(&old)).await;
+    assert_eq!(s, 429);
+    assert_eq!(certificate_count(&lab.pool, "kd7abc").await, 1);
+
+    // The limit is per certificate: another Station renews meanwhile.
+    let other = lab.registered("wkrp").await;
+    let serial = lab.serial(&other).await;
+    lab.set_not_after(&serial, 30 * 24 * 60).await;
+    let (s, body, _) = lab.renew(Some(&other)).await;
+    assert_eq!(s, 200, "{body}");
+
+    // Refusals more than 24 hours old no longer count. The audit log is
+    // append-only, so the test dates the rows back with its trigger off.
+    sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_update_delete")
+        .execute(&lab.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE audit_events SET occurred_at = occurred_at - interval '25 hours'")
+        .execute(&lab.pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE audit_events ENABLE TRIGGER audit_events_no_update_delete")
+        .execute(&lab.pool)
+        .await
+        .unwrap();
+    let (s, body, new) = lab.renew(Some(&old)).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(new.is_some());
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn a_lost_response_can_be_retried_with_the_same_new_key(pool: PgPool) {
     // Only the current certificate's key is refused. A Station whose first
     // renewal response was lost may ask again with the new key it made.
