@@ -30,6 +30,8 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 - Station registration: each source address may file at most 10 requests an hour (IPv6 counted per /64); more get `429`. Retention removes requests still pending after `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` (default 7), and `retention run` reports them as `registrations`.
 
+- Account re-checks share the login failure limit: wrong codes on `DELETE /v0/me/mfa/totp` and `POST /v0/me/mfa/recovery-codes`, and wrong current passwords on `POST /v0/me/password`, count as failures, and each attempt is recorded before it is counted, so a parallel burst cannot get past the limit; while throttled these routes answer `429 {"error":"too many failed attempts"}`. Refusals are audited as `reauth.refused`.
+
 ### Fixed
 
 - Station key directory (#35): a `revocation` record must now have `key_id`, `tls_cert_sha256` and `not_after` `null` as well as `sealing_key`, or readers refuse it. `docs/KEY_DIRECTORY.md` adds two reader rules: two records with one serial and different bytes are both distrusted, and `station disable` (like `station revoke`) does not revoke the key record.

@@ -407,3 +407,289 @@ async fn concurrent_confirmations_enable_totp_once(pool: PgPool) {
     .unwrap();
     assert_eq!(enabled, 1);
 }
+
+async fn refusals(pool: &PgPool, action: &str) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'reauth.refused' \
+         AND detail->>'action' = $1 ORDER BY id",
+    )
+    .bind(action)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn wrong_codes_on_totp_disable_are_limited(pool: PgPool) {
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
+    let (token, secret, _) = bob_with_totp(&pool, &app).await;
+
+    for _ in 0..store::MAX_FAILURES {
+        let (s, _) = call(
+            &app,
+            "DELETE",
+            "/v0/me/mfa/totp",
+            Some(&token),
+            json!({"code": "000000"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    // The right code is now refused too, and TOTP stays on.
+    let (s, v) = call(
+        &app,
+        "DELETE",
+        "/v0/me/mfa/totp",
+        Some(&token),
+        json!({"code": code_at(&secret, 1)}),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"].as_str()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("too many failed attempts")
+        )
+    );
+    assert!(matches!(
+        store::login(&pool, "bob", PW, None).await,
+        Err(AccountsError::LoginRefused)
+    ));
+    let audited = refusals(&pool, "totp_disable").await;
+    assert_eq!(audited.len() as i64, store::MAX_FAILURES + 1);
+    assert_eq!(audited[0]["reason"], "code");
+    assert_eq!(audited.last().unwrap()["reason"], "throttled");
+
+    // Failures age out; the code (not spent while throttled) then works.
+    sqlx::query("UPDATE account_login_failures SET failed_at = now() - interval '16 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        "/v0/me/mfa/totp",
+        Some(&token),
+        json!({"code": code_at(&secret, 1)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn wrong_codes_on_recovery_regenerate_are_limited(pool: PgPool) {
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
+    let (token, _, codes) = bob_with_totp(&pool, &app).await;
+
+    for _ in 0..store::MAX_FAILURES {
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v0/me/mfa/recovery-codes",
+            Some(&token),
+            json!({"code": "000000"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    // A valid recovery code is refused and not spent.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v0/me/mfa/recovery-codes",
+        Some(&token),
+        json!({"code": codes[0]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let unused: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM account_recovery_codes WHERE used_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unused, 10);
+    let audited = refusals(&pool, "recovery_codes_regenerate").await;
+    assert_eq!(audited.len() as i64, store::MAX_FAILURES + 1);
+    assert_eq!(audited.last().unwrap()["reason"], "throttled");
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn wrong_current_passwords_are_limited(pool: PgPool) {
+    store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
+    let token = store::login(&pool, "bob", PW, None).await.unwrap().token;
+
+    for _ in 0..store::MAX_FAILURES {
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v0/me/password",
+            Some(&token),
+            json!({"current_password": "nope nope nope", "new_password": "another long password"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    // The right current password is refused while throttled; nothing changes.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/v0/me/password",
+        Some(&token),
+        json!({"current_password": PW, "new_password": "another long password"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let audited = refusals(&pool, "password_change").await;
+    assert_eq!(audited.len() as i64, store::MAX_FAILURES + 1);
+    assert_eq!(audited[0]["reason"], "password");
+    assert_eq!(audited.last().unwrap()["reason"], "throttled");
+
+    sqlx::query("UPDATE account_login_failures SET failed_at = now() - interval '16 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store::login(&pool, "bob", PW, None).await.is_ok());
+    assert!(
+        store::login(&pool, "bob", "another long password", None)
+            .await
+            .is_err()
+    );
+}
+
+async fn failures(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_parallel_burst_of_wrong_codes_stays_within_the_limit(pool: PgPool) {
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
+    let (_, secret, codes) = bob_with_totp(&pool, &app).await;
+    let bob: uuid::Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE name = 'bob'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Three times the limit, all at once, on both code routes. Each attempt
+    // is recorded before it is counted, so at most `MAX_FAILURES` codes are
+    // ever checked; the rest are throttled.
+    let burst = 3 * store::MAX_FAILURES;
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..burst {
+        let pool = pool.clone();
+        set.spawn(async move {
+            if i % 2 == 0 {
+                store::totp_disable(&pool, bob, "000000").await.map(|_| ())
+            } else {
+                store::regenerate_recovery_codes(&pool, bob, "000000")
+                    .await
+                    .map(|_| ())
+            }
+        });
+    }
+    let (mut checked, mut throttled) = (0, 0);
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            Err(AccountsError::BadCode) => checked += 1,
+            Err(AccountsError::Throttled) => throttled += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        (1..=store::MAX_FAILURES).contains(&checked),
+        "{checked} codes were checked"
+    );
+    assert_eq!(checked + throttled, burst);
+    // Throttled attempts are not left counted; wrong codes are.
+    assert_eq!(failures(&pool).await, checked);
+
+    // An attempt that saw a concurrent one in flight may have been throttled
+    // early, so top up to the limit one at a time. Then a right code is
+    // refused and not spent.
+    while failures(&pool).await < store::MAX_FAILURES {
+        assert!(matches!(
+            store::totp_disable(&pool, bob, "000000").await,
+            Err(AccountsError::BadCode)
+        ));
+    }
+    assert!(matches!(
+        store::totp_disable(&pool, bob, &code_at(&secret, 1)).await,
+        Err(AccountsError::Throttled)
+    ));
+    assert!(matches!(
+        store::regenerate_recovery_codes(&pool, bob, &codes[0]).await,
+        Err(AccountsError::Throttled)
+    ));
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_parallel_burst_of_wrong_passwords_stays_within_the_limit(pool: PgPool) {
+    let bob = store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let burst = 2 * store::MAX_FAILURES;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..burst {
+        let pool = pool.clone();
+        set.spawn(async move {
+            store::change_password(&pool, bob, "nope nope nope", "another long password", "").await
+        });
+    }
+    let (mut checked, mut throttled) = (0, 0);
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            Err(AccountsError::LoginRefused) => checked += 1,
+            Err(AccountsError::Throttled) => throttled += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        (1..=store::MAX_FAILURES).contains(&checked),
+        "{checked} passwords were hashed"
+    );
+    assert_eq!(checked + throttled, burst);
+    assert_eq!(failures(&pool).await, checked);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn right_answers_and_no_totp_do_not_count(pool: PgPool) {
+    let bob = store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    // TOTP is off: nothing is checked, so nothing counts, however often.
+    for _ in 0..=store::MAX_FAILURES {
+        assert!(matches!(
+            store::totp_disable(&pool, bob, "000000").await,
+            Err(AccountsError::TotpNotEnabled)
+        ));
+        assert!(matches!(
+            store::regenerate_recovery_codes(&pool, bob, "000000").await,
+            Err(AccountsError::TotpNotEnabled)
+        ));
+    }
+    assert_eq!(failures(&pool).await, 0);
+    // A right current password is not left counted either.
+    store::change_password(&pool, bob, PW, "another long password", "")
+        .await
+        .unwrap();
+    assert_eq!(failures(&pool).await, 0);
+}
