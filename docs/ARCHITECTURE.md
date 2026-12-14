@@ -35,7 +35,8 @@ into its own crate and process without a rewrite.
 | Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
 | Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
-| Grid coordination and publishing (incl. Station key directory) | `grid` | not started |
+| Grid coordination and publishing | `grid` | not started |
+| Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
 | Shared: config, database, HTTP, audit | `config`, `db`, `http`, `audit` | bootstrap |
@@ -54,16 +55,24 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
 | `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
-| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP listener for the Postfix edge; loopback only |
+| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback only |
 | `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
 | `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
-| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting |
+| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting and in `EHLO` to mailcow |
 | `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
 | `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` | `7` | remove Station registration requests still pending after this many days, 1 to 365 |
 | `OCEANMAIL_RETENTION_TELEMETRY_DAYS` | unset (keep) | delete acknowledged Station telemetry older than this; `0` or unset keeps it |
+| `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
+| `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP (no port: a colon only in an IPv6 address), also the TLS name |
+| `OCEANMAIL_MAILCOW_SMTP_TLS` | `starttls` | `starttls` (required: a server that does not offer it is refused), `tls` (implicit), or `off` for a literal loopback IP only (not `localhost`) |
+| `OCEANMAIL_MAILCOW_SMTP_PORT` | `587` (`465` with `tls`) | submission port |
+| `OCEANMAIL_MAILCOW_SMTP_CA_FILE` | none, required with TLS | PEM CA certificates trusted for mailcow's certificate (the system bundle for a public certificate) |
+| `OCEANMAIL_MAILCOW_SMTP_USER` | none, required with the host | dedicated mailcow relay account |
+| `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE` | none, required with the host | owner-only file holding the relay password (Server key, lab only under Q25) |
+| `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS` | `30` | limit on each connect, handshake and command, 1 to 600; the reply to the end of the data waits at least 10 minutes (RFC 5321) |
 
 The binary applies pending migrations on start.
 
@@ -73,6 +82,7 @@ The binary applies pending migrations on start.
 |---|---|
 | `GET /healthz` | liveness; never touches the database |
 | `GET /readyz` | readiness; 503 when the database does not answer within 2 s |
+| `GET /statusz` | operator status: the Station listener's Server certificate and its rotations (`null` when that listener is off) |
 | `GET /v0/version` | name, version, API generation |
 | `POST /v0/sessions` | password login; returns a 1-hour bearer token |
 | `DELETE /v0/sessions/current` | log out the presented token |
@@ -164,7 +174,13 @@ Station                                   Server (Station listener, TLS 1.3)
 - **The Server certificate** lasts 90 days and is reissued in memory 30 days before it
   expires, without a restart: new handshakes get the new certificate, open connections keep
   the old one. Each rotation is logged at `info` with the new certificate's SHA-256 and
-  expiry; a failed rotation is logged at `error` and retried every minute.
+  expiry; a failed rotation is logged at `error` and retried every minute. `GET /statusz` on
+  the client listener shows the served certificate's SHA-256, `not_after` and `renew_at`, the
+  last rotation attempt and success, failures in a row and since when, and a `state` of `ok`,
+  `rotation_failing` (the old certificate is still served) or `expired`. Alert on `state`, or
+  on `renew_at` passing without a new success, well before `not_after`; Stations refuse an
+  expired certificate. `/statusz` has no authentication: it shows only the public certificate
+  fingerprint and timestamps, and the client listener stays on loopback (`OCEANMAIL_LISTEN`).
 - **Failed accepts and TLS handshakes** (wrong CA, timeout after 10 s, not TLS) are logged at
   `warn` with the peer address and reason, at most 10 lines a minute for each of the two
   kinds, so a flood of bad handshakes cannot hide accept errors (such as running out of file
@@ -193,11 +209,15 @@ Station                                   Server (Station listener, TLS 1.3)
   Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
   working until the Station first connects with the new one, when it is revoked, or until it
   expires, so a lost response does not lock the Station out. Renewing again from the old
-  certificate revokes an earlier renewal that was never used; at most 5 renewals per
-  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  certificate revokes an earlier renewal that was never used; at most 5 renewals or
+  reused-key refusals per certificate a day (`429`, not audited). An expired or revoked certificate cannot renew (`403`): the
   Station registers again. Both steps are audited (`certificate.renewed`,
   `certificate.renewal_completed`). During the overlap `station status` counts two live
-  certificates.
+  certificates. A renewal needs a new key pair (#59): each certificate records the SHA-256 of
+  its subjectPublicKey bits (`station_certificates.public_key_sha256`, migration `0018`), and a
+  CSR for the current certificate's key gets `422` and an audited
+  `certificate.renewal_refused` (`reason: key_reused`). A certificate issued before `0018` has
+  no hash, so its first renewal is not checked; the certificate that renewal issues is.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
   `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
   `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its
@@ -264,14 +284,25 @@ the section below describes today's lab mailbox.
 ## Inbound Internet mail (lab only)
 
 ```text
-Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
+Internet --SMTP--> mailcow (public MX edge, filtering)
+                     |-- mailcow mailbox (Dovecot) = never-deleted Server copy
+                     `-- copy --LMTP, loopback--> oceanmail-server
                                                      -> account-home mailbox (PostgreSQL)
                                                      -> station_delivery_queue, one row per
                                                         active Station of the account
 ```
 
-- Postfix stays the public SMTP/MX edge (oceanmail-project #47 D8 option A). Example settings:
-  [examples/postfix-main.cf.snippet](examples/postfix-main.cf.snippet).
+- mailcow is the public SMTP/MX edge (ADR-027, proposed; it replaces the Postfix edge of
+  oceanmail-project #47 D8 option A). mailcow files every message it accepts in the user's
+  mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b), and a
+  per-account recipient BCC map sends a copy to the intake; the public domain is never
+  routed away from the mailbox. That BCC is an Rspamd postfilter, sent independently of
+  Dovecot delivery, so the intake copy can exist without a mailbox copy (full quota, Sieve
+  discard, failure after the milter); the example lists this gap, and decision 5 needs it
+  closed before production. mailcow runs unmodified, with update-safe override files
+  only. Example and setup: [examples/mailcow/](examples/mailcow/README.md).
+- `OCEANMAIL_MAIL_DOMAIN` is the domain of those intake copies (`wharf.oceanmail.test` in
+  the example), not a mailcow domain.
 - The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
   PIPELINING, ENHANCEDSTATUSCODES, 8BITMIME and SIZE, and answers once per recipient after
   DATA. It is plaintext and unauthenticated, so configuration refuses a non-loopback address.
@@ -280,7 +311,7 @@ Internet --SMTP--> Postfix (public MX edge) --LMTP, loopback--> oceanmail-server
 - Messages over `OCEANMAIL_MAX_MESSAGE_BYTES` are refused (`552 5.3.4`) at MAIL (declared
   SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
 - Each message is stored and queued in one transaction, so a database failure returns
-  `451` and Postfix retries; nothing half-delivered is acknowledged.
+  `451` and mailcow's Postfix retries; nothing half-delivered is acknowledged.
 - The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
   holder, cancels that account's queued rows at that Station. `station revoke` cancels the
   Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and
@@ -336,6 +367,16 @@ must never carry message content or credentials. Retention is not decided.
 `oceanmail-server station status` lists each Station's live certificates, last contact
 (updated at most once a minute on authenticated requests), telemetry cursor and number of
 active accounts.
+
+## Station key directory (provisional, lab only)
+
+The Server signs Station key records (ADR-016 §2): call sign, sealing public key, the SHA-256
+of the Station's client certificate, a reserved OCP link key slot, validity and serial. Stations
+submit their sealing key with `PUT /v0/station/keys/sealing` and read every Station's newest
+record with `GET /v0/station/key-directory`, both on the Station listener. An operator signs,
+renews and revokes with `oceanmail-server keys ...`; the Ed25519 signing key is used only by
+those commands, never by `serve`. Built on ADR-027, which is PROPOSED. The signing key on disk
+is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 
 ## Retention and cleanup (provisional)
 

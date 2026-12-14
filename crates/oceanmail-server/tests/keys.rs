@@ -1,0 +1,371 @@
+//! Station key directory (oceanmail-server #21): submission over the Station
+//! listener, operator signing, rotation, renewal, revocation and the read
+//! endpoint, checked the way a Station would check it.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use oceanmail_server::keys::record::{RecordKind, b64, sealing_key_id, select_current};
+use oceanmail_server::keys::store::{self, KeysError};
+use oceanmail_server::keys::{DirectorySigner, KeyRecord, SignedRecord};
+use oceanmail_server::stations::StationCa;
+use oceanmail_server::stations::api::{StationState, router};
+use oceanmail_server::stations::ca::hex;
+use oceanmail_server::stations::store as stations;
+use oceanmail_server::stations::tls::StationPeer;
+use rcgen::{CertificateParams, KeyPair};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Fixture {
+    ca: Arc<StationCa>,
+    signer: DirectorySigner,
+    dirs: Vec<std::path::PathBuf>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for d in &self.dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+fn fixture() -> Fixture {
+    let ca_dir = std::env::temp_dir().join(format!("om-keys-ca-{}", Uuid::new_v4()));
+    let key_dir = std::env::temp_dir().join(format!("om-keys-dir-{}", Uuid::new_v4()));
+    Fixture {
+        ca: Arc::new(StationCa::init(&ca_dir).unwrap()),
+        signer: DirectorySigner::init(&key_dir).unwrap(),
+        dirs: vec![ca_dir, key_dir],
+    }
+}
+
+/// Register and approve a Station; returns (station id, certificate SHA-256).
+async fn station(pool: &PgPool, ca: &StationCa, call_sign: &str) -> (Uuid, [u8; 32]) {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr = CertificateParams::default()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let r = stations::request(pool, call_sign, &csr).await.unwrap();
+    let a = stations::approve(pool, ca, r.id).await.unwrap();
+    let p = stations::poll(pool, r.id, &r.poll_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let der = pem::parse(p.certificate_pem.unwrap())
+        .unwrap()
+        .into_contents();
+    (a.station_id, Sha256::digest(&der).into())
+}
+
+fn from_station(
+    method: &str,
+    uri: &str,
+    cert: Option<[u8; 32]>,
+    body: Option<Value>,
+) -> Request<Body> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(StationPeer {
+        addr: "127.0.0.1:1".parse().unwrap(),
+        cert_sha256: cert,
+    }));
+    req
+}
+
+async fn call(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn submit(app: &Router, cert: [u8; 32], key: [u8; 32]) -> (StatusCode, Value) {
+    call(
+        app,
+        from_station(
+            "PUT",
+            "/v0/station/keys/sealing",
+            Some(cert),
+            Some(json!({"alg": "x25519", "public_key": b64(&key)})),
+        ),
+    )
+    .await
+}
+
+/// Read the directory as `cert` and verify every record against `public_key`.
+async fn read_directory(app: &Router, cert: [u8; 32], public_key: &[u8]) -> Vec<KeyRecord> {
+    let (s, v) = call(
+        app,
+        from_station("GET", "/v0/station/key-directory", Some(cert), None),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let signed: Vec<SignedRecord> = serde_json::from_value(v["records"].clone()).unwrap();
+    signed
+        .iter()
+        .map(|r| r.verify(public_key).expect("every served record verifies"))
+        .collect()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn submit_sign_rotate_renew_revoke(pool: PgPool) {
+    let f = fixture();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let (_, other_cert) = station(&pool, &f.ca, "kx9zz").await;
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let pk = f.signer.public_key().to_vec();
+    let now = OffsetDateTime::now_utc();
+
+    // Empty directory; nothing to sign yet.
+    assert!(read_directory(&app, cert, &pk).await.is_empty());
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NothingToSign)
+    ));
+
+    // The Station submits its sealing key; an operator signs it.
+    let (s, v) = submit(&app, cert, [1; 32]).await;
+    assert_eq!(
+        (s, v["status"].as_str()),
+        (StatusCode::ACCEPTED, Some("pending"))
+    );
+    let pending = store::pending(&pool).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].call_sign, "wdx1234");
+    assert_eq!(pending[0].key_id, sealing_key_id(&[1; 32]));
+
+    let signed = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((signed.serial, signed.rotated), (1, true));
+    assert!(store::pending(&pool).await.unwrap().is_empty());
+
+    // Any Station reads it and checks it against the provisioned key.
+    let records = read_directory(&app, other_cert, &pk).await;
+    assert_eq!(records.len(), 1);
+    let r = &records[0];
+    assert_eq!(
+        (r.kind, r.serial, r.call_sign.as_str()),
+        (RecordKind::Key, 1, "wdx1234")
+    );
+    assert_eq!(r.sealing_public_key().unwrap(), vec![1; 32]);
+    assert_eq!(r.tls_cert_sha256.as_deref(), Some(hex(&cert).as_str()));
+    assert_eq!(r.ocp_link_key, None);
+    assert!(r.is_valid_at(now));
+    // Never longer than the record lifetime, nor past the client certificate.
+    let not_after = r.not_after.unwrap();
+    assert!(not_after <= now + Duration::days(365));
+    let cert_expiry = stations::identify(&pool, &cert)
+        .await
+        .unwrap()
+        .unwrap()
+        .certificate_not_after;
+    assert!(not_after <= cert_expiry);
+
+    // Submitting the key already published changes nothing.
+    let (s, v) = submit(&app, cert, [1; 32]).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("current")));
+    assert!(store::pending(&pool).await.unwrap().is_empty());
+
+    // Rotation: a new key gets a higher serial and replaces the old record.
+    submit(&app, cert, [2; 32]).await;
+    let signed = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((signed.serial, signed.rotated), (2, true));
+    let records = read_directory(&app, cert, &pk).await;
+    let current = select_current(&records, "wdx1234", now).unwrap();
+    assert_eq!(current.serial, 2);
+    assert_eq!(current.sealing_public_key().unwrap(), vec![2; 32]);
+
+    // Renewal: nothing pending, so the current key is re-signed.
+    let signed = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((signed.serial, signed.rotated), (3, false));
+    let records = read_directory(&app, cert, &pk).await;
+    assert_eq!(records[0].serial, 3);
+    assert_eq!(records[0].sealing_public_key().unwrap(), vec![2; 32]);
+
+    // Revocation withdraws the key and drops a pending submission.
+    submit(&app, cert, [3; 32]).await;
+    let rev = store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    assert_eq!((rev.serial, rev.kind), (4, RecordKind::Revocation));
+    assert!(store::pending(&pool).await.unwrap().is_empty());
+    let records = read_directory(&app, cert, &pk).await;
+    assert_eq!(records[0].kind, RecordKind::Revocation);
+    assert!(select_current(&records, "wdx1234", now).is_none());
+    assert!(matches!(
+        store::revoke(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NothingToRevoke)
+    ));
+    // After a revocation only a new submission can be signed.
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NothingToSign)
+    ));
+    submit(&app, cert, [4; 32]).await;
+    let signed = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!(signed.serial, 5);
+
+    // Every step left an audit event.
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_events WHERE domain = 'keys' ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| *a == "keys.record_signed")
+            .count(),
+        4
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| *a == "keys.record_revoked")
+            .count(),
+        1
+    );
+    assert_eq!(actions.iter().filter(|a| *a == "keys.submitted").count(), 4);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn endpoints_require_a_registered_certificate_and_a_valid_key(pool: PgPool) {
+    let f = fixture();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+
+    for (method, uri) in [
+        ("GET", "/v0/station/key-directory"),
+        ("PUT", "/v0/station/keys/sealing"),
+    ] {
+        let body = Some(json!({"alg": "x25519", "public_key": b64(&[1; 32])}));
+        let (s, _) = call(&app, from_station(method, uri, None, body.clone())).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri} without a certificate");
+        let (s, _) = call(&app, from_station(method, uri, Some([9; 32]), body)).await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "{uri} with an unknown certificate"
+        );
+    }
+
+    for body in [
+        json!({"alg": "ed25519", "public_key": b64(&[1; 32])}),
+        json!({"alg": "x25519", "public_key": b64(&[1; 31])}),
+        json!({"alg": "x25519", "public_key": b64(&[0; 32])}),
+        json!({"alg": "x25519", "public_key": "not base64url!"}),
+    ] {
+        let (s, _) = call(
+            &app,
+            from_station(
+                "PUT",
+                "/v0/station/keys/sealing",
+                Some(cert),
+                Some(body.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert!(store::pending(&pool).await.unwrap().is_empty());
+
+    // A revoked certificate can no longer submit or read.
+    stations::revoke(&pool, "wdx1234").await.unwrap();
+    let (s, _) = submit(&app, cert, [1; 32]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn signing_needs_a_live_station_and_certificate(pool: PgPool) {
+    let f = fixture();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "w9zzz", now).await,
+        Err(KeysError::NoStation)
+    ));
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "Not A Call Sign!", now).await,
+        Err(KeysError::CallSign(_))
+    ));
+
+    // No valid client certificate at signing time: refused, and the
+    // submission stays pending.
+    submit(&app, cert, [1; 32]).await;
+    stations::revoke(&pool, "wdx1234").await.unwrap();
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NoCertificate)
+    ));
+    assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
+
+    // A disabled Station is never signed for, but can still be revoked.
+    let (_, cert2) = station(&pool, &f.ca, "kx9zz").await;
+    submit(&app, cert2, [2; 32]).await;
+    store::sign(&pool, &f.signer, "kx9zz", now).await.unwrap();
+    sqlx::query("UPDATE stations SET disabled_at = now() WHERE call_sign = 'kx9zz'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store::sign(&pool, &f.signer, "kx9zz", now).await,
+        Err(KeysError::StationDisabled)
+    ));
+    store::revoke(&pool, &f.signer, "kx9zz", now).await.unwrap();
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn records_from_another_directory_key_are_refused(pool: PgPool) {
+    let f = fixture();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    submit(&app, cert, [1; 32]).await;
+    store::sign(&pool, &f.signer, "wdx1234", OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+
+    let other_dir = std::env::temp_dir().join(format!("om-keys-other-{}", Uuid::new_v4()));
+    let other = DirectorySigner::init(&other_dir).unwrap();
+    let (_, v) = call(
+        &app,
+        from_station("GET", "/v0/station/key-directory", Some(cert), None),
+    )
+    .await;
+    let signed: Vec<SignedRecord> = serde_json::from_value(v["records"].clone()).unwrap();
+    assert_eq!(signed.len(), 1);
+    assert!(signed[0].verify(other.public_key()).is_err());
+    assert!(signed[0].verify(f.signer.public_key()).is_ok());
+    let _ = std::fs::remove_dir_all(other_dir);
+}

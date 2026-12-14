@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use oceanmail_server::accounts::{self, AccountKind};
 use std::sync::Arc;
 
+use oceanmail_server::keys::{self, DirectorySigner};
 use oceanmail_server::stations::{
     self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
 };
@@ -40,7 +41,12 @@ const USAGE: &str = "usage:
   oceanmail-server station reject-all-pending
   oceanmail-server station revoke CALL_SIGN
   oceanmail-server station disable CALL_SIGN
-  oceanmail-server station enable CALL_SIGN";
+  oceanmail-server station enable CALL_SIGN
+  oceanmail-server key-directory init
+  oceanmail-server key-directory show
+  oceanmail-server keys pending
+  oceanmail-server keys sign CALL_SIGN
+  oceanmail-server keys revoke CALL_SIGN";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -137,6 +143,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        ["key-directory", "init"] => {
+            let signer = DirectorySigner::init(key_directory_dir(&config)?)?;
+            print_directory_key(&signer);
+            Ok(())
+        }
+        ["key-directory", "show"] => {
+            print_directory_key(&DirectorySigner::load(key_directory_dir(&config)?)?);
+            Ok(())
+        }
+        ["keys", "pending"] => {
+            for k in keys::store::pending(&pool).await? {
+                println!("{}", serde_json::to_string(&k)?);
+            }
+            Ok(())
+        }
+        ["keys", "sign", call_sign] => {
+            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let s = keys::store::sign(&pool, &signer, call_sign, now).await?;
+            println!("{}", serde_json::to_string(&s)?);
+            Ok(())
+        }
+        ["keys", "revoke", call_sign] => {
+            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let s = keys::store::revoke(&pool, &signer, call_sign, now).await?;
+            println!("{}", serde_json::to_string(&s)?);
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -156,6 +191,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         let _ = rx.wait_for(|v| *v).await;
     };
 
+    let mut station_certs = None;
     let station_task = match &config.station {
         None => None,
         Some(sc) => {
@@ -175,6 +211,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
                 "Station mutual-TLS listener started"
             );
             // Reissue the in-memory Server certificate before it expires.
+            station_certs = Some(tls.certs.clone());
             tokio::spawn(tls.certs.run(stop_rx.clone()));
             let app = stations::api::router(StationState {
                 db: pool.clone(),
@@ -225,7 +262,8 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     });
 
-    let app = http::router(http::AppState { db: pool, mail_key });
+    let app = http::router(http::AppState { db: pool, mail_key })
+        .merge(http::status_router(station_certs));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oceanmail-server started");
     let mut main_task = tokio::spawn(async move {
@@ -286,4 +324,21 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { () = ctrl_c => {}, () = term => {} }
+}
+
+fn key_directory_dir(config: &Config) -> Result<&std::path::Path, &'static str> {
+    config
+        .key_directory_dir
+        .as_deref()
+        .ok_or("OCEANMAIL_KEY_DIRECTORY_DIR is not set")
+}
+
+/// Print what Stations are provisioned with to verify key records.
+fn print_directory_key(signer: &DirectorySigner) {
+    println!(
+        "Key directory signing key (lab only, Q25). key_id: {}, alg: {}, public_key: {}",
+        signer.key_id(),
+        keys::signer::DIRECTORY_ALG,
+        keys::record::b64(signer.public_key())
+    );
 }

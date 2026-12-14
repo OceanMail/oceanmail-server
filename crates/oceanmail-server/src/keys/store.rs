@@ -1,0 +1,373 @@
+//! Key directory persistence: Station submissions, operator signing and
+//! revocation, and the directory as served.
+
+use serde::Serialize;
+use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::record::{
+    self, KEY_RECORD_DAYS, KeyRecord, RECORD_FORMAT, RECORD_VERSION, RecordKind, SEALING_ALG,
+    SealingKey, SignedRecord, sealing_key_id,
+};
+use super::signer::DirectorySigner;
+use crate::accounts::names::NameError;
+use crate::audit;
+use crate::stations::ca::hex;
+use crate::stations::store::station_name;
+
+#[derive(Debug, thiserror::Error)]
+pub enum KeysError {
+    #[error("call sign is not a valid Station name: {0}")]
+    CallSign(#[from] NameError),
+    #[error("no such station")]
+    NoStation,
+    #[error("station is disabled")]
+    StationDisabled,
+    #[error("sealing key is invalid: {0}")]
+    BadKey(&'static str),
+    #[error("nothing to sign: no submitted sealing key and no current key record")]
+    NothingToSign,
+    #[error("station has no valid client certificate")]
+    NoCertificate,
+    #[error("station has no key record to revoke")]
+    NothingToRevoke,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// Outcome of a Station submitting its sealing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Submitted {
+    /// Waiting for an operator to sign it.
+    Pending,
+    /// Already in this Station's current key record; nothing to do.
+    Current,
+}
+
+/// Store a Station's sealing public key for signing. Replaces any earlier
+/// pending submission of the same Station.
+pub async fn submit(
+    db: &PgPool,
+    station_id: Uuid,
+    alg: &str,
+    public_key_b64: &str,
+) -> Result<Submitted, KeysError> {
+    if alg != SEALING_ALG {
+        return Err(KeysError::BadKey("unsupported algorithm; expected x25519"));
+    }
+    let pk = record::unb64(public_key_b64).ok_or(KeysError::BadKey(
+        "public_key is not base64url without padding",
+    ))?;
+    if pk.len() != 32 {
+        return Err(KeysError::BadKey("an x25519 public key is 32 bytes"));
+    }
+    if pk.iter().all(|b| *b == 0) {
+        return Err(KeysError::BadKey("all-zero public key"));
+    }
+
+    let mut tx = db.begin().await?;
+    let latest: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT kind, sealing_key FROM station_key_records \
+         WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
+    )
+    .bind(station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if matches!(&latest, Some((kind, Some(current))) if kind == "key" && *current == pk) {
+        sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
+            .bind(station_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(Submitted::Current);
+    }
+    sqlx::query(
+        "INSERT INTO station_key_submissions (station_id, alg, public_key) VALUES ($1, $2, $3) \
+         ON CONFLICT (station_id) DO UPDATE \
+         SET alg = EXCLUDED.alg, public_key = EXCLUDED.public_key, submitted_at = now()",
+    )
+    .bind(station_id)
+    .bind(alg)
+    .bind(&pk)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        "keys",
+        "keys.submitted",
+        Some(&station_id.to_string()),
+        serde_json::json!({ "alg": alg, "key_id": sealing_key_id(&pk) }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Submitted::Pending)
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingKey {
+    pub call_sign: String,
+    pub alg: String,
+    pub key_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub submitted_at: OffsetDateTime,
+}
+
+/// Operator view of submissions waiting to be signed.
+pub async fn pending(db: &PgPool) -> Result<Vec<PendingKey>, sqlx::Error> {
+    let rows: Vec<(String, String, Vec<u8>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT s.call_sign, k.alg, k.public_key, k.submitted_at \
+         FROM station_key_submissions k JOIN stations s ON s.id = k.station_id \
+         ORDER BY k.submitted_at",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(call_sign, alg, pk, submitted_at)| PendingKey {
+            call_sign,
+            alg,
+            key_id: sealing_key_id(&pk),
+            submitted_at,
+        })
+        .collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct Signed {
+    pub call_sign: String,
+    pub serial: i64,
+    pub kind: RecordKind,
+    pub key_id: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub not_after: Option<OffsetDateTime>,
+    /// Whether a new submission was signed (rotation) rather than the current
+    /// key re-signed (renewal). Always false for a revocation.
+    pub rotated: bool,
+}
+
+/// Lock the Station row and return its id and the latest record's serial,
+/// kind and sealing key.
+async fn lock_station(
+    tx: &mut sqlx::PgConnection,
+    call_sign: &str,
+) -> Result<(Uuid, Option<(i64, String, Option<Vec<u8>>)>), KeysError> {
+    let row: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, disabled_at IS NOT NULL FROM stations WHERE call_sign = $1 FOR UPDATE",
+    )
+    .bind(call_sign)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (station_id, disabled) = row.ok_or(KeysError::NoStation)?;
+    if disabled {
+        return Err(KeysError::StationDisabled);
+    }
+    let latest = sqlx::query_as(
+        "SELECT serial, kind, sealing_key FROM station_key_records \
+         WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
+    )
+    .bind(station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok((station_id, latest))
+}
+
+async fn insert_record(
+    tx: &mut sqlx::PgConnection,
+    station_id: Uuid,
+    record: &KeyRecord,
+    sealing_key: Option<&[u8]>,
+    signer: &DirectorySigner,
+) -> Result<(), KeysError> {
+    let bytes = serde_json::to_vec(record).expect("key record serializes");
+    let signature = signer.sign(&bytes);
+    sqlx::query(
+        "INSERT INTO station_key_records \
+           (station_id, serial, kind, sealing_alg, sealing_key, key_id, not_after, \
+            record, signature, directory_key_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(station_id)
+    .bind(record.serial)
+    .bind(record.kind.as_str())
+    .bind(record.sealing_key.as_ref().map(|k| k.alg.as_str()))
+    .bind(sealing_key)
+    .bind(record.key_id.as_deref())
+    .bind(record.not_after)
+    .bind(&bytes)
+    .bind(&signature)
+    .bind(&record.directory_key_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Sign a key record for `call_sign`: the pending submission if there is one
+/// (rotation), otherwise the current key again with a fresh validity
+/// (renewal). The record names the Station's newest valid client certificate
+/// and never outlives it.
+pub async fn sign(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+) -> Result<Signed, KeysError> {
+    let call_sign = station_name(call_sign)?;
+    let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
+    let mut tx = db.begin().await?;
+    let (station_id, latest) = lock_station(&mut tx, &call_sign).await?;
+
+    let submitted: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "DELETE FROM station_key_submissions WHERE station_id = $1 RETURNING alg, public_key",
+    )
+    .bind(station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let rotated = submitted.is_some();
+    let (alg, pk) = match (submitted, &latest) {
+        (Some(s), _) => s,
+        (None, Some((_, kind, Some(pk)))) if kind == "key" => (SEALING_ALG.to_owned(), pk.clone()),
+        _ => return Err(KeysError::NothingToSign),
+    };
+
+    let cert: Option<(Vec<u8>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT sha256, not_after FROM station_certificates \
+         WHERE station_id = $1 AND revoked_at IS NULL AND not_before <= $2 AND not_after > $2 \
+         ORDER BY not_after DESC LIMIT 1",
+    )
+    .bind(station_id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (cert_sha256, cert_not_after) = cert.ok_or(KeysError::NoCertificate)?;
+    let not_after = (now + Duration::days(KEY_RECORD_DAYS))
+        .min(cert_not_after.replace_nanosecond(0).expect("valid"));
+
+    let serial = latest.as_ref().map_or(0, |l| l.0) + 1;
+    let key_id = sealing_key_id(&pk);
+    let record = KeyRecord {
+        format: RECORD_FORMAT.into(),
+        v: RECORD_VERSION,
+        kind: RecordKind::Key,
+        call_sign: call_sign.clone(),
+        serial,
+        key_id: Some(key_id.clone()),
+        sealing_key: Some(SealingKey {
+            alg,
+            public_key: record::b64(&pk),
+        }),
+        tls_cert_sha256: Some(hex(&cert_sha256)),
+        ocp_link_key: None,
+        issued_at: now,
+        not_before: now,
+        not_after: Some(not_after),
+        directory_key_id: signer.key_id(),
+    };
+    insert_record(&mut tx, station_id, &record, Some(&pk), signer).await?;
+    audit::record(
+        &mut *tx,
+        "keys",
+        "keys.record_signed",
+        Some(&station_id.to_string()),
+        serde_json::json!({
+            "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Signed {
+        call_sign,
+        serial,
+        kind: RecordKind::Key,
+        key_id: Some(key_id),
+        not_after: Some(not_after),
+        rotated,
+    })
+}
+
+/// Sign a revocation record for `call_sign` (replaced, lost or compromised
+/// Station, ADR-016 §7) and drop any pending submission. A new key record
+/// needs a new submission after this.
+pub async fn revoke(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+) -> Result<Signed, KeysError> {
+    let call_sign = station_name(call_sign)?;
+    let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
+    let mut tx = db.begin().await?;
+    // A disabled Station may still need its key withdrawn.
+    let station_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM stations WHERE call_sign = $1 FOR UPDATE")
+            .bind(&call_sign)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(KeysError::NoStation)?;
+    let latest: Option<(i64, String)> = sqlx::query_as(
+        "SELECT serial, kind FROM station_key_records \
+         WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
+    )
+    .bind(station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let serial = match latest {
+        Some((serial, kind)) if kind == "key" => serial + 1,
+        _ => return Err(KeysError::NothingToRevoke),
+    };
+    sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
+    let record = KeyRecord {
+        format: RECORD_FORMAT.into(),
+        v: RECORD_VERSION,
+        kind: RecordKind::Revocation,
+        call_sign: call_sign.clone(),
+        serial,
+        key_id: None,
+        sealing_key: None,
+        tls_cert_sha256: None,
+        ocp_link_key: None,
+        issued_at: now,
+        not_before: now,
+        not_after: None,
+        directory_key_id: signer.key_id(),
+    };
+    insert_record(&mut tx, station_id, &record, None, signer).await?;
+    audit::record(
+        &mut *tx,
+        "keys",
+        "keys.record_revoked",
+        Some(&station_id.to_string()),
+        serde_json::json!({ "call_sign": call_sign, "serial": serial }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Signed {
+        call_sign,
+        serial,
+        kind: RecordKind::Revocation,
+        key_id: None,
+        not_after: None,
+        rotated: false,
+    })
+}
+
+/// The directory as served: the newest record of every Station that has one,
+/// revocations and expired records included, ordered by call sign.
+pub async fn directory(db: &PgPool) -> Result<Vec<SignedRecord>, sqlx::Error> {
+    let rows: Vec<(Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT r.record, r.signature, r.directory_key_id FROM ( \
+           SELECT DISTINCT ON (station_id) station_id, record, signature, directory_key_id \
+           FROM station_key_records ORDER BY station_id, serial DESC \
+         ) r JOIN stations s ON s.id = r.station_id ORDER BY s.call_sign",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(record, signature, key_id)| SignedRecord::from_parts(&record, &signature, &key_id))
+        .collect())
+}

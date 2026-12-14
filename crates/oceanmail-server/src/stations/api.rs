@@ -6,6 +6,8 @@
 //! - `GET  /v0/station/whoami` (registered client certificate required)
 //! - `POST /v0/station/certificate/renew` (current client certificate and a
 //!   new CSR; see [`super::renew`])
+//!
+//! Key directory routes are in `crate::keys::api`.
 
 use std::sync::Arc;
 
@@ -43,6 +45,7 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/station/whoami", get(whoami))
         .route("/v0/station/certificate/renew", post(renew_certificate))
         .merge(crate::home::api::station_router())
+        .merge(crate::keys::api::station_router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         // Telemetry batches carry their own, larger limit.
         .merge(super::telemetry::router())
@@ -220,7 +223,9 @@ async fn renew_certificate(
         )
             .into_response(),
         Err(RenewError::TooMany) => err(StatusCode::TOO_MANY_REQUESTS, "try again later"),
-        Err(e @ RenewError::BadCsr) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e @ (RenewError::BadCsr | RenewError::KeyReused)) => {
+            err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         Err(e) => {
             tracing::error!(error = %e, "certificate renewal failed");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
