@@ -1,6 +1,10 @@
-//! The Wharf's side of mailcow (ADR-027): mailcow is the Internet mailbox,
-//! and the Wharf reaches it only through the interfaces decision 6 names.
+//! mailcow, the Wharf's mail edge (ADR-027).
 //!
-//! - [`api`]: the mailcow REST API, for provisioning only (server #40).
+//! mailcow runs unmodified; the Wharf talks to it only over the interfaces
+//! decision 6 names:
+//!
+//! - [`imap`] reads mailboxes as the Dovecot master user (#36);
+//! - [`api`] is the mailcow REST API, for provisioning only (#40).
 
 pub mod api;
+pub mod imap;
