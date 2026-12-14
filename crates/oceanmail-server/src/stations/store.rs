@@ -217,8 +217,9 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
     let issued = ca.issue_station_cert(&csr_pem, &call_sign)?;
     sqlx::query(
         "INSERT INTO station_certificates \
-           (sha256, station_id, registration_id, serial_hex, not_before, not_after) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+           (sha256, station_id, registration_id, serial_hex, not_before, not_after, \
+            public_key_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&issued.sha256[..])
     .bind(station_id)
@@ -226,6 +227,7 @@ pub async fn approve(db: &PgPool, ca: &StationCa, id: Uuid) -> Result<Approved, 
     .bind(&issued.serial_hex)
     .bind(issued.not_before)
     .bind(issued.not_after)
+    .bind(&issued.public_key_sha256[..])
     .execute(&mut *tx)
     .await?;
     sqlx::query(

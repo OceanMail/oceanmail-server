@@ -202,7 +202,11 @@ Station                                   Server (Station listener, TLS 1.3)
   certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
   Station registers again. Both steps are audited (`certificate.renewed`,
   `certificate.renewal_completed`). During the overlap `station status` counts two live
-  certificates.
+  certificates. A renewal needs a new key pair (#59): each certificate records the SHA-256 of
+  its subjectPublicKey bits (`station_certificates.public_key_sha256`, migration `0018`), and a
+  CSR for the current certificate's key gets `422` and an audited
+  `certificate.renewal_refused` (`reason: key_reused`). A certificate issued before `0018` has
+  no hash, so its first renewal is not checked; the certificate that renewal issues is.
 - Operator commands: `station pending`, `station approve ID`, `station reject ID`,
   `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
   `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its

@@ -114,6 +114,16 @@ impl Lab {
 
     async fn renew(&self, held: Option<&Held>) -> (u16, Value, Option<Held>) {
         let (key, csr) = key_and_csr();
+        self.renew_with(held, key, csr).await
+    }
+
+    /// Renew with this key and CSR (oceanmail-server #59 reuses a key).
+    async fn renew_with(
+        &self,
+        held: Option<&Held>,
+        key: KeyPair,
+        csr: String,
+    ) -> (u16, Value, Option<Held>) {
         let (s, v) = self
             .call(held, "POST", RENEW, Some(json!({ "csr_pem": csr })))
             .await;
@@ -342,6 +352,130 @@ async fn renewing_again_replaces_an_unused_renewal_and_is_limited(pool: PgPool) 
     .await
     .unwrap();
     assert_eq!(live, 2, "the current certificate and one unused renewal");
+}
+
+/// A CSR for `key`.
+fn csr_for(key: &KeyPair) -> String {
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, "anything");
+    p.serialize_request(key).unwrap().pem().unwrap()
+}
+
+/// The same key in a second `KeyPair` value, for a renewal that reuses it.
+fn same_key(key: &KeyPair) -> KeyPair {
+    KeyPair::try_from(key.serialize_der().as_slice()).unwrap()
+}
+
+async fn certificate_count(pool: &PgPool, call_sign: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM station_certificates c JOIN stations s ON s.id = c.station_id \
+         WHERE s.call_sign = $1",
+    )
+    .bind(call_sign)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_renewal_that_reuses_the_current_key_is_refused_and_audited(pool: PgPool) {
+    let lab = lab(pool).await;
+    let old = lab.registered("kd7abc").await;
+    let old_serial = lab.serial(&old).await;
+    lab.set_not_after(&old_serial, 30 * 24 * 60).await;
+
+    let csr = csr_for(&old.key);
+    let (s, body, new) = lab.renew_with(Some(&old), same_key(&old.key), csr).await;
+    assert_eq!(s, 422, "{body}");
+    assert!(new.is_none());
+    assert!(
+        body["error"].as_str().unwrap().contains("new key pair"),
+        "{body}"
+    );
+    assert_eq!(
+        certificate_count(&lab.pool, "kd7abc").await,
+        1,
+        "nothing issued"
+    );
+    assert_eq!(lab.audit_actions().await, ["certificate.renewal_refused"]);
+    let (reason, serial): (String, String) = sqlx::query_as(
+        "SELECT detail->>'reason', detail->>'serial' FROM audit_events \
+         WHERE action = 'certificate.renewal_refused'",
+    )
+    .fetch_one(&lab.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (reason.as_str(), serial.as_str()),
+        ("key_reused", old_serial.as_str())
+    );
+    // The current certificate still works, and a new key renews.
+    assert_eq!(lab.serial(&old).await, old_serial);
+    let (s, body, new) = lab.renew(Some(&old)).await;
+    assert_eq!(s, 200, "{body}");
+
+    // The renewed certificate records its own key: renewing from it with
+    // that key again is refused too.
+    let new = new.unwrap();
+    let new_serial = lab.serial(&new).await;
+    lab.set_not_after(&new_serial, 30 * 24 * 60).await;
+    let csr = csr_for(&new.key);
+    let (s, body, _) = lab.renew_with(Some(&new), same_key(&new.key), csr).await;
+    assert_eq!(s, 422, "{body}");
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_lost_response_can_be_retried_with_the_same_new_key(pool: PgPool) {
+    // Only the current certificate's key is refused. A Station whose first
+    // renewal response was lost may ask again with the new key it made.
+    let lab = lab(pool).await;
+    let old = lab.registered("kd7abc").await;
+    let old_serial = lab.serial(&old).await;
+    lab.set_not_after(&old_serial, 30 * 24 * 60).await;
+    let (key, csr) = key_and_csr();
+    let (s, body, _) = lab
+        .renew_with(Some(&old), same_key(&key), csr.clone())
+        .await;
+    assert_eq!(s, 200, "{body}");
+    let (s, body, kept) = lab.renew_with(Some(&old), key, csr).await;
+    assert_eq!(s, 200, "{body}");
+    lab.serial(&kept.unwrap()).await;
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_certificate_from_before_the_key_hash_renews_once_with_any_key(pool: PgPool) {
+    // Certificates issued before migration 0018 have no key hash.
+    let lab = lab(pool).await;
+    let old = lab.registered("kd7abc").await;
+    let old_serial = lab.serial(&old).await;
+    lab.set_not_after(&old_serial, 30 * 24 * 60).await;
+    sqlx::query("UPDATE station_certificates SET public_key_sha256 = NULL WHERE serial_hex = $1")
+        .bind(&old_serial)
+        .execute(&lab.pool)
+        .await
+        .unwrap();
+
+    let csr = csr_for(&old.key);
+    let (s, body, new) = lab.renew_with(Some(&old), same_key(&old.key), csr).await;
+    assert_eq!(s, 200, "allowed as before: {body}");
+    let new = new.unwrap();
+    let new_serial = lab.serial(&new).await;
+    let recorded: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT public_key_sha256 FROM station_certificates WHERE serial_hex = $1",
+    )
+    .bind(&new_serial)
+    .fetch_one(&lab.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded.map(|h| h.len()),
+        Some(32),
+        "the new certificate has the hash"
+    );
+    lab.set_not_after(&new_serial, 30 * 24 * 60).await;
+    let csr = csr_for(&new.key);
+    let (s, body, _) = lab.renew_with(Some(&new), same_key(&new.key), csr).await;
+    assert_eq!(s, 422, "{body}");
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
