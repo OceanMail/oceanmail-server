@@ -28,7 +28,10 @@ use crate::audit;
 
 /// A certificate may be renewed once it is this close to expiry.
 pub const RENEWAL_WINDOW_DAYS: i64 = 90;
-/// Most renewals issued from one certificate in 24 hours.
+/// Most renewal attempts from one certificate in 24 hours that end in a
+/// new certificate or in an audited refusal (a reused key). Counting the
+/// refusals too keeps a Station that repeats a bad CSR from writing an
+/// audit row on every request.
 pub const MAX_RENEWALS_PER_DAY: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
@@ -117,10 +120,16 @@ pub async fn renew(
         return Err(RenewError::NotDue { renewable_from });
     }
     let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM station_certificates \
-         WHERE renewed_from = $1 AND issued_at > now() - interval '24 hours'",
+        "SELECT (SELECT count(*) FROM station_certificates \
+                 WHERE renewed_from = $1 AND issued_at > now() - interval '24 hours') \
+              + (SELECT count(*) FROM audit_events \
+                 WHERE domain = 'stations' AND action = 'certificate.renewal_refused' \
+                   AND subject = $2 AND detail->>'serial' = $3 \
+                   AND occurred_at > now() - interval '24 hours')",
     )
     .bind(&current[..])
+    .bind(station_id.to_string())
+    .bind(&previous_serial)
     .fetch_one(&mut *tx)
     .await?;
     if recent >= MAX_RENEWALS_PER_DAY {

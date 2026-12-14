@@ -205,8 +205,8 @@ Station                                   Server (Station listener, TLS 1.3)
   Station and call sign; earlier it gets `409` with `renewable_from`. The old certificate keeps
   working until the Station first connects with the new one, when it is revoked, or until it
   expires, so a lost response does not lock the Station out. Renewing again from the old
-  certificate revokes an earlier renewal that was never used; at most 5 renewals per
-  certificate a day (`429`). An expired or revoked certificate cannot renew (`403`): the
+  certificate revokes an earlier renewal that was never used; at most 5 renewals or
+  reused-key refusals per certificate a day (`429`, not audited). An expired or revoked certificate cannot renew (`403`): the
   Station registers again. Both steps are audited (`certificate.renewed`,
   `certificate.renewal_completed`). During the overlap `station status` counts two live
   certificates. A renewal needs a new key pair (#59): each certificate records the SHA-256 of
