@@ -390,7 +390,8 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   cannot be opened is held as `setup` too. `cancelled` (final): the account was disabled
   while the recipient was waiting, so a disable also stops mail already queued.
 - Before it connects, the worker marks the recipients `sending` and leases the message
-  for 30 minutes, longer than the worst attempt. If it stops mid-send, the next worker to
+  for 30 minutes, renewed every 10 minutes while the attempt runs (an attempt can be
+  longer than any fixed lease). If it stops mid-send, the next worker to
   take the message after the lease finds rows still `sending` and records them as
   `unknown`: mailcow may already have the message, and a resend could deliver it twice.
   At shutdown `serve` waits up to 60 seconds for a send in progress to finish.

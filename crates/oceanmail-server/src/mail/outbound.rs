@@ -32,9 +32,12 @@
 //! to as `sending` and holds a lease on the message. If the worker stops
 //! mid-send, the next worker to take the message after the lease runs out
 //! finds those rows still `sending` and records them as unknown: mailcow may
-//! already have the message, and resending could deliver it twice. The lease
-//! must therefore outlast one whole attempt, including the long wait for the
-//! reply to the end of the data ([`super::submit::FINAL_REPLY_MIN`]).
+//! already have the message, and resending could deliver it twice. An
+//! attempt can take longer than any fixed lease (up to 1000 RCPT commands,
+//! each with its own timeout, then the long wait for the reply to the end of
+//! the data, [`super::submit::FINAL_REPLY_MIN`]), so the worker renews the
+//! lease every third of its length while the attempt runs. A lease runs out
+//! only when its worker has stopped (or cannot reach the database).
 //!
 //! Audit rows carry size, SHA-256, attempt number and recipient counts only:
 //! never addresses, reply text or the body.
@@ -62,9 +65,9 @@ pub const DEFAULT_RETRY: RetryPolicy = RetryPolicy {
     max_delay: Duration::from_secs(60 * 60),
 };
 
-/// How long a worker holds a message during one attempt. Longer than the
-/// worst attempt: connect and commands, plus the 10-minute wait for the
-/// reply to the end of the data.
+/// How long a worker's lease on a message lasts without renewal. The worker
+/// renews it every third of this while an attempt runs, so it bounds how
+/// long a stopped worker's message waits before it is recorded as unknown.
 pub const DEFAULT_LEASE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, thiserror::Error)]
@@ -493,7 +496,19 @@ impl Worker {
             max_attempts: 1,
             ..self.policy
         };
-        let outcome = self.submitter.submit_with_retry(&envelope, &raw, one).await;
+        let outcome = {
+            let send = self.submitter.submit_with_retry(&envelope, &raw, one);
+            tokio::pin!(send);
+            let mut renew = tokio::time::interval(self.lease / 3);
+            renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            renew.tick().await; // the first tick is immediate
+            loop {
+                tokio::select! {
+                    o = &mut send => break o,
+                    _ = renew.tick() => self.renew_lease(id).await,
+                }
+            }
+        };
 
         let last = u32::try_from(attempt).unwrap_or(u32::MAX) >= self.policy.max_attempts.max(1);
         let mut result: HashMap<&str, (RecipientStatus, Option<&Failure>)> = HashMap::new();
@@ -601,6 +616,26 @@ impl Worker {
             .await?;
         tx.commit().await?;
         Ok(report)
+    }
+
+    /// Extend this worker's lease on `id` while an attempt runs. Only a lease
+    /// that has not run out is extended: once it has, another worker may own
+    /// the message. A failure is logged; the attempt goes on, and if the
+    /// lease is lost its results are counted as superseded.
+    async fn renew_lease(&self, id: Uuid) {
+        let r = sqlx::query(
+            "UPDATE outbound_messages SET lease_until = now() + make_interval(secs => $2) \
+             WHERE id = $1 AND finished_at IS NULL AND lease_until > now()",
+        )
+        .bind(id)
+        .bind(self.lease.as_secs_f64())
+        .execute(&self.db)
+        .await;
+        match r {
+            Ok(r) if r.rows_affected() == 1 => {}
+            Ok(_) => tracing::warn!(message = %id, "outbound lease lost during a send"),
+            Err(e) => tracing::warn!(message = %id, "outbound lease renewal failed: {e}"),
+        }
     }
 
     /// [`Self::run_once`] until no message is due. Returns the attempts.

@@ -521,3 +521,33 @@ async fn enqueue_refuses_a_message_over_the_limit(pool: PgPool) {
     .await
     .unwrap();
 }
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_long_send_keeps_its_lease(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    // The reply to the end of the data takes several lease lengths.
+    smtp.delay_next_data(Duration::from_millis(1200));
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org"]).await;
+
+    let lease = Duration::from_millis(300);
+    let w = worker(&pool, &smtp).with_lease(lease);
+    let running = tokio::spawn(async move { w.run_once().await });
+    // Well past the first lease: another worker must not take the message.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        worker(&pool, &smtp)
+            .with_lease(lease)
+            .run_once()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let r = running.await.unwrap().unwrap().unwrap();
+    assert_eq!((r.delivered, r.superseded, r.finished), (1, 0, true));
+    assert_eq!(
+        states(&pool, id).await[0].status,
+        RecipientStatus::Delivered
+    );
+    assert_eq!(smtp.messages().len(), 1);
+}
