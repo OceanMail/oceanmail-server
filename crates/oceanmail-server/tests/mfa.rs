@@ -587,9 +587,10 @@ async fn a_parallel_burst_of_wrong_codes_stays_within_the_limit(pool: PgPool) {
         .await
         .unwrap();
 
-    // Three times the limit, all at once, on both code routes. Each attempt
-    // is recorded before it is counted, so at most `MAX_FAILURES` codes are
-    // ever checked; the rest are throttled.
+    // Three times the limit, all at once, on both code routes. Attempts are
+    // recorded one after another under a per-account lock, so exactly
+    // `MAX_FAILURES` codes are checked and the rest are throttled
+    // (Forgejo server #30: without the lock, all could be throttled).
     let burst = 3 * store::MAX_FAILURES;
     let mut set = tokio::task::JoinSet::new();
     for i in 0..burst {
@@ -612,23 +613,12 @@ async fn a_parallel_burst_of_wrong_codes_stays_within_the_limit(pool: PgPool) {
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(
-        (1..=store::MAX_FAILURES).contains(&checked),
-        "{checked} codes were checked"
-    );
+    assert_eq!(checked, store::MAX_FAILURES, "{checked} codes were checked");
     assert_eq!(checked + throttled, burst);
     // Throttled attempts are not left counted; wrong codes are.
     assert_eq!(failures(&pool).await, checked);
 
-    // An attempt that saw a concurrent one in flight may have been throttled
-    // early, so top up to the limit one at a time. Then a right code is
-    // refused and not spent.
-    while failures(&pool).await < store::MAX_FAILURES {
-        assert!(matches!(
-            store::totp_disable(&pool, bob, "000000").await,
-            Err(AccountsError::BadCode)
-        ));
-    }
+    // A right code is now refused and not spent.
     assert!(matches!(
         store::totp_disable(&pool, bob, &code_at(&secret, 1)).await,
         Err(AccountsError::Throttled)
@@ -661,8 +651,9 @@ async fn a_parallel_burst_of_wrong_passwords_stays_within_the_limit(pool: PgPool
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(
-        (1..=store::MAX_FAILURES).contains(&checked),
+    assert_eq!(
+        checked,
+        store::MAX_FAILURES,
         "{checked} passwords were hashed"
     );
     assert_eq!(checked + throttled, burst);
@@ -692,4 +683,54 @@ async fn right_answers_and_no_totp_do_not_count(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(failures(&pool).await, 0);
+}
+
+/// Forgejo server #30: attempts on one account are recorded under a
+/// per-account advisory lock, so a burst is numbered one after another.
+/// While another session holds that lock, an attempt on the account waits,
+/// and one on another account does not.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn attempts_wait_for_the_per_account_lock(pool: PgPool) {
+    let bob = store::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    store::create(&pool, "carol", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(store::ATTEMPT_LOCK_CLASS)
+        .bind(bob.to_string())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let waiting = {
+        let pool = pool.clone();
+        tokio::spawn(async move { store::login(&pool, "bob", "wrong password!!", None).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Nothing is recorded for bob while the lock is held, and his password
+    // is not checked: that comes after the record.
+    assert!(
+        !waiting.is_finished(),
+        "bob's attempt did not wait for the lock"
+    );
+    assert_eq!(
+        failures(&pool).await,
+        0,
+        "bob's attempt did not wait for the lock"
+    );
+    assert!(matches!(
+        store::login(&pool, "carol", "wrong password!!", None).await,
+        Err(AccountsError::LoginRefused)
+    ));
+
+    holder.commit().await.unwrap();
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(AccountsError::LoginRefused)
+    ));
+    assert_eq!(failures(&pool).await, 2, "carol's, then bob's");
 }
