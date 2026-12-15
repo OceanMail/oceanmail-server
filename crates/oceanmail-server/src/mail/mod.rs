@@ -17,6 +17,7 @@
 //! not implemented.
 
 pub mod address;
+pub mod allow;
 pub mod api;
 pub mod crypto;
 pub mod lmtp;

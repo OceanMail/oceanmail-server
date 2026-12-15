@@ -233,12 +233,18 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         None => None,
         Some(lc) => {
             let listener = tokio::net::TcpListener::bind(lc.listen).await?;
-            tracing::info!(listen = %lc.listen, domain = %lc.mail_domain, "LMTP listener started");
+            tracing::info!(
+                listen = %lc.listen,
+                domain = %lc.mail_domain,
+                allow = lc.allow.entries().len(),
+                "LMTP listener started"
+            );
             let cfg = mail::lmtp::LmtpConfig {
                 hostname: lc.hostname.clone(),
                 mail_domain: lc.mail_domain.clone(),
                 max_message_bytes: lc.max_message_bytes,
                 mail_key: mail_key.clone(),
+                allow: lc.allow.clone(),
             };
             Some(tokio::spawn(mail::lmtp::serve(
                 listener,
