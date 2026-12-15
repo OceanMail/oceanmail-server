@@ -37,6 +37,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Login and account re-check attempts on one account are now recorded one after another under a per-account advisory lock (Forgejo server #30). Before, every insert in a burst could land before any count, so every attempt was throttled and the `mfa` parallel-burst tests were flaky. Now exactly `MAX_FAILURES` attempts in a burst are checked. Attempts on other accounts don't wait.
 - Retention: registration cleanup re-checks `status = 'pending'` and the age cutoff on each row it deletes (Forgejo server #28, from the GH #66 review). An approval that committed while cleanup waited on the row's lock was deleted, or, once its certificate existed, failed the whole batch on the certificate's foreign key.
 - `GET /statusz` reads the Server certificate and the rotation record under one lock, in the order a rotation takes them, so one response always describes one certificate generation (Forgejo server #29).
 - Key directory: a Station's key submission takes the Station row lock, as signing and revocation do, so a revoke or sign that commits meanwhile is not missed and a no-longer-current key is not answered `current` (Forgejo server #27).

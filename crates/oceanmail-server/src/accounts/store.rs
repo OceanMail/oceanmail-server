@@ -225,27 +225,10 @@ pub async fn login(
         return Err(AccountsError::LoginRefused);
     };
 
-    // Record this attempt as a failure before counting or verifying, and
-    // count it in. Concurrent attempts each see at least every attempt recorded
-    // before their own, so at most `MAX_FAILURES` can be verified per
-    // window however many arrive at once. A successful attempt removes its
-    // row below; an interrupted one stays counted (fail closed).
-    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
-    let attempt_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
-    )
-    .bind(id)
-    .fetch_one(db)
-    .await?;
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
-    )
-    .bind(id)
-    .bind(since)
-    .fetch_one(db)
-    .await?;
-    // Failures before this attempt.
-    let failures = attempts - 1;
+    // Record this attempt as a failure before verifying (see
+    // `record_attempt`). A successful attempt removes its row below; an
+    // interrupted one stays counted (fail closed).
+    let (attempt_at, failures) = record_attempt(db, id).await?;
 
     let ok = tokio::task::spawn_blocking(move || password::verify(&pw_owned, &phc))
         .await
@@ -261,6 +244,8 @@ pub async fn login(
         .execute(db)
         .await?;
     } else {
+        // Failures older than the window no longer count; drop them.
+        let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
         sqlx::query("DELETE FROM account_login_failures WHERE account_id = $1 AND failed_at <= $2")
             .bind(id)
             .bind(since)
@@ -368,10 +353,55 @@ pub async fn logout(db: &PgPool, token: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Record one attempt on `account_id` as a failure and return its timestamp
+/// with the number of failures recorded before it in `THROTTLE_WINDOW`.
+///
+/// The count and the insert run in one transaction under a per-account
+/// advisory lock, so concurrent attempts on one account are numbered one
+/// after another: in a burst, exactly the first `MAX_FAILURES` see fewer
+/// than `MAX_FAILURES` failures before them. Without the lock, every insert
+/// of a burst could land before any count, and every attempt would be
+/// throttled (Forgejo server #30). Attempts on other accounts are not held up.
+async fn record_attempt(
+    db: &PgPool,
+    account_id: Uuid,
+) -> Result<(OffsetDateTime, i64), sqlx::Error> {
+    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(ATTEMPT_LOCK_CLASS)
+        .bind(account_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
+    )
+    .bind(account_id)
+    .bind(since)
+    .fetch_one(&mut *tx)
+    .await?;
+    // `clock_timestamp()`, not the transaction's start time: an attempt that
+    // waited for the lock is dated after the ones it waited for.
+    let attempt_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_login_failures (account_id, failed_at) \
+         VALUES ($1, clock_timestamp()) RETURNING failed_at",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((attempt_at, failures))
+}
+
+/// First key of the advisory lock `record_attempt` takes; the second is
+/// `hashtext` of the account id as text. A hash collision only makes two
+/// accounts wait for each other. Public for tests.
+pub const ATTEMPT_LOCK_CLASS: i32 = 0x4f4d_4131; // "OMA1"
+
 /// Start a re-check on a signed-in route (`action`): record the attempt as a
-/// failure first, then count it in, as `login` does. Concurrent attempts each
-/// see at least every attempt recorded before their own, so at most
-/// `MAX_FAILURES` can be checked per window however many arrive at once.
+/// failure before anything is checked, as `login` does (`record_attempt`),
+/// so exactly `MAX_FAILURES` wrong answers are checked per window however
+/// many arrive at once.
 /// While the account is throttled the attempt is removed again and refused
 /// before any code is spent or password hashed. Returns the attempt's
 /// timestamp for `reauth_release`; an attempt that is neither released nor
@@ -381,22 +411,8 @@ async fn reauth_begin(
     account_id: Uuid,
     action: &str,
 ) -> Result<OffsetDateTime, AccountsError> {
-    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
-    let attempt_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
-    )
-    .bind(account_id)
-    .fetch_one(db)
-    .await?;
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
-    )
-    .bind(account_id)
-    .bind(since)
-    .fetch_one(db)
-    .await?;
-    // Failures before this attempt.
-    if attempts - 1 < MAX_FAILURES {
+    let (attempt_at, failures) = record_attempt(db, account_id).await?;
+    if failures < MAX_FAILURES {
         return Ok(attempt_at);
     }
     reauth_release(db, account_id, attempt_at).await?;
