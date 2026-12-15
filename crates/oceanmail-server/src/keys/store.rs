@@ -68,6 +68,18 @@ pub async fn submit(
     }
 
     let mut tx = db.begin().await?;
+    // The same Station row lock as `sign` and `revoke` (Forgejo server #27):
+    // without it a sign or revoke could commit between the read below and
+    // this commit, and a key the directory no longer treats as current would
+    // be answered `Current` and its submission dropped.
+    let station: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM stations WHERE id = $1 FOR UPDATE")
+            .bind(station_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if station.is_none() {
+        return Err(KeysError::NoStation);
+    }
     let latest: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT kind, sealing_key FROM station_key_records \
          WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
