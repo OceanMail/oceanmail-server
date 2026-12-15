@@ -373,11 +373,15 @@ impl ServerCertResolver {
 
     /// The certificate now served and how its rotations have gone.
     pub fn status(&self, now: OffsetDateTime) -> ServerCertStatus {
+        // Both under one lock, taken in the order `rotate_with` takes them
+        // (rotations, then the certificate): a rotation writes the new
+        // certificate while it holds `rotations`, so one response always
+        // describes one certificate generation (Forgejo server #29).
+        let r = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
         let (sha256, not_after) = {
             let c = self.read();
             (c.sha256, c.not_after)
         };
-        let r = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
         let state = if now >= not_after {
             "expired"
         } else if r.consecutive_failures > 0 {
@@ -648,6 +652,47 @@ mod tests {
         tls.certs.rotate().unwrap();
         assert_ne!(tls.certs.current_sha256(), first, "a new certificate");
         assert!(tls.certs.not_after() >= first_not_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Forgejo server #29: `status` never pairs one certificate with another
+    /// rotation's success time. Each test certificate expires exactly `D`
+    /// after it was issued, and issuing happens after the rotation's own
+    /// timestamp, so in a consistent status `not_after - D` is never before
+    /// `last_rotation_success_at`.
+    #[test]
+    fn status_describes_one_certificate_generation() {
+        const D: time::Duration = time::Duration::days(30);
+        let dir = tmpdir("status-gen");
+        let ca = Arc::new(StationCa::init(&dir).unwrap());
+        let tls = server_tls(ca, &["server.test".into()], ServerCertLifetime::default()).unwrap();
+        let certs = tls.certs.clone();
+        let key = certs.read().key.clone();
+        let rotating = std::thread::spawn(move || {
+            for i in 0u32..3000 {
+                let mut sha256 = [0u8; 32];
+                sha256[..4].copy_from_slice(&i.to_be_bytes());
+                certs
+                    .rotate_with(|| {
+                        Ok(CurrentCert {
+                            key: key.clone(),
+                            sha256,
+                            not_after: OffsetDateTime::now_utc() + D,
+                        })
+                    })
+                    .unwrap();
+            }
+        });
+        while !rotating.is_finished() {
+            let s = tls.certs.status(OffsetDateTime::now_utc());
+            if let Some(success) = s.last_rotation_success_at {
+                assert!(
+                    s.not_after - D >= success,
+                    "certificate from before the reported rotation: {s:?}"
+                );
+            }
+        }
+        rotating.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

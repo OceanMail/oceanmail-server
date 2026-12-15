@@ -81,6 +81,10 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_SMTP_USER` | none, required with the host | dedicated mailcow relay account |
 | `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE` | none, required with the host | owner-only file holding the relay password (Server key, lab only under Q25) |
 | `OCEANMAIL_MAILCOW_SMTP_TIMEOUT_SECS` | `30` | limit on each connect, handshake and command, 1 to 600; the reply to the end of the data waits at least 10 minutes (RFC 5321) |
+| `OCEANMAIL_MAILCOW_API_URL` | none (off) | mailcow REST API for provisioning only (server #40): `https://host[:port]`, no path; `http` only to a literal loopback IP (not `localhost`) |
+| `OCEANMAIL_MAILCOW_API_CA_FILE` | none, required with `https` | PEM CA certificates trusted for mailcow's certificate |
+| `OCEANMAIL_MAILCOW_API_KEY_FILE` | none, required with the URL | owner-only file holding the mailcow API key, sent only as `X-API-Key` (Server key, lab only under Q25) |
+| `OCEANMAIL_MAILCOW_API_TIMEOUT_SECS` | `30` | limit on each API call, 1 to 600 |
 
 The binary applies pending migrations on start.
 
