@@ -14,6 +14,7 @@
 //! for it yet. Conversion for HF (#47 D12) is not implemented.
 
 pub mod address;
+pub mod allow;
 pub mod api;
 pub mod crypto;
 pub mod lmtp;

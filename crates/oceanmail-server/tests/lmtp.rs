@@ -9,6 +9,7 @@ use http_body_util::BodyExt;
 use oceanmail_server::accounts::{AccountKind, store as accounts};
 use oceanmail_server::home::store::{self as home, EventKind};
 use oceanmail_server::http::{AppState, router};
+use oceanmail_server::mail::allow::AllowList;
 use oceanmail_server::mail::lmtp::{self, LmtpConfig};
 use oceanmail_server::stations::StationCa;
 use oceanmail_server::stations::store as stations;
@@ -25,6 +26,10 @@ const PW: &str = "correct horse battery staple";
 const DOMAIN: &str = "oceanmail.test";
 
 async fn start(pool: PgPool, max: usize) -> SocketAddr {
+    start_allowing(pool, max, AllowList::default()).await
+}
+
+async fn start_allowing(pool: PgPool, max: usize, allow: AllowList) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -33,6 +38,7 @@ async fn start(pool: PgPool, max: usize) -> SocketAddr {
         mail_domain: DOMAIN.into(),
         max_message_bytes: max,
         mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+        allow,
     };
     tokio::spawn(async move {
         let _keep = _tx;
@@ -336,4 +342,30 @@ async fn size_limits_and_protocol_errors(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn allow_list_closes_other_clients_before_the_greeting(pool: PgPool) {
+    // The test client connects from 127.0.0.1, which this list leaves out.
+    let only_private = AllowList::parse("10.0.0.0/8, fd00::/8").unwrap();
+    let addr = start_allowing(pool.clone(), 1 << 20, only_private).await;
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf),
+        )
+        .await
+        .expect("closed promptly")
+        .unwrap_or(0);
+        assert_eq!(n, 0, "no greeting: {:?}", String::from_utf8_lossy(&buf));
+    }
+
+    // A listed client gets the normal session.
+    let loopback = AllowList::parse("127.0.0.1").unwrap();
+    let addr = start_allowing(pool, 1 << 20, loopback).await;
+    let mut c = Client::connect(addr).await;
+    assert!(c.cmd("LHLO mailcow.test").await.starts_with("250 "));
+    assert!(c.cmd("QUIT").await.starts_with("221 "));
 }
