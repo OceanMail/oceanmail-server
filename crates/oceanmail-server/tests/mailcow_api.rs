@@ -76,6 +76,10 @@ async fn create_mailbox_sends_the_key_and_a_random_password() {
     assert_eq!(body["domain"], "oceanmail.test");
     assert_eq!(body["quota"], "2048");
     assert_eq!(body["active"], "1");
+    // No per-mailbox TLS enforcement: mailcow's domain defaults apply, so
+    // Internet mail from servers without TLS is not refused.
+    assert!(body.get("tls_enforce_in").is_none());
+    assert!(body.get("tls_enforce_out").is_none());
     let pw = body["password"].as_str().unwrap();
     assert!(pw.len() >= 40, "random password, {} chars", pw.len());
     assert_eq!(body["password2"], body["password"]);

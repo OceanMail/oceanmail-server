@@ -165,8 +165,6 @@ impl MailcowApi {
             "password2": password,
             "active": "1",
             "force_pw_update": "0",
-            "tls_enforce_in": "1",
-            "tls_enforce_out": "1",
         });
         let answer = self
             .call("POST", "/api/v1/add/mailbox", Some(&body))
@@ -497,11 +495,15 @@ fn percent_encode(address: &str) -> String {
     address.replace('+', "%2B").replace('@', "%40")
 }
 
+/// 256 random bits in base64url, behind a fixed `Aa1-` so that every
+/// character class a mailcow password policy can require (lower and upper
+/// case, digit, special character) is always present. The fixed part adds
+/// no strength and takes none away.
 fn random_password() -> Result<String, MailcowApiError> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b)
         .map_err(|_| MailcowApiError::Protocol("random number generator failed"))?;
-    Ok(B64URL.encode(b))
+    Ok(format!("Aa1-{}", B64URL.encode(b)))
 }
 
 fn load_key(path: &Path) -> Result<Secret, MailcowApiError> {
@@ -592,6 +594,19 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn passwords_always_meet_every_character_class() {
+        for _ in 0..200 {
+            let pw = random_password().unwrap();
+            assert!(pw.len() >= 47, "{} chars", pw.len());
+            assert!(pw.bytes().any(|b| b.is_ascii_lowercase()));
+            assert!(pw.bytes().any(|b| b.is_ascii_uppercase()));
+            assert!(pw.bytes().any(|b| b.is_ascii_digit()));
+            assert!(pw.bytes().any(|b| !b.is_ascii_alphanumeric()));
+        }
+        assert_ne!(random_password().unwrap(), random_password().unwrap());
     }
 
     #[test]
