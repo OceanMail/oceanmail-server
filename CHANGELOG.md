@@ -36,6 +36,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Login and account re-check attempts on one account are now recorded one after another under a per-account advisory lock (Forgejo server #30). Before, every insert in a burst could land before any count, so every attempt was throttled and the `mfa` parallel-burst tests were flaky. Now exactly `MAX_FAILURES` attempts in a burst are checked. Attempts on other accounts don't wait.
 - `GET /statusz` reads the Server certificate and the rotation record under one lock, in the order a rotation takes them, so one response always describes one certificate generation (Forgejo server #29).
 - Key directory: a Station's key submission takes the Station row lock, as signing and revocation do, so a revoke or sign that commits meanwhile is not missed and a no-longer-current key is not answered `current` (Forgejo server #27).
 - Station key directory (#35): a `revocation` record must now have `key_id`, `tls_cert_sha256` and `not_after` `null` as well as `sealing_key`, or readers refuse it. `docs/KEY_DIRECTORY.md` adds two reader rules: two records with one serial and different bytes are both distrusted, and `station disable` (like `station revoke`) does not revoke the key record.
