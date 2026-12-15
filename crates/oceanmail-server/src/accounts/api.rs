@@ -157,6 +157,7 @@ fn accounts_error(e: AccountsError) -> Response {
         AccountsError::TotpAlreadyEnabled => (StatusCode::CONFLICT, "totp already enabled"),
         AccountsError::TotpNotEnabled => (StatusCode::CONFLICT, "totp not enabled"),
         AccountsError::BadCode => (StatusCode::FORBIDDEN, "code is wrong or already used"),
+        AccountsError::Throttled => (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts"),
         other => {
             tracing::error!(error = %other, "account operation failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
