@@ -125,9 +125,14 @@ pub async fn run_once(
     let cutoff = now - cfg.registrations_after;
     loop {
         let n = sqlx::query(
+            // The outer conditions repeat the inner ones (server #28): if an
+            // approval commits while this waits on the row's lock, PostgreSQL
+            // re-checks only the outer WHERE on the new row version, so
+            // without them the just-approved registration would be deleted.
             "DELETE FROM station_registrations WHERE id IN ( \
                SELECT id FROM station_registrations \
-               WHERE status = 'pending' AND created_at < $1 LIMIT $2)",
+               WHERE status = 'pending' AND created_at < $1 LIMIT $2) \
+             AND status = 'pending' AND created_at < $1",
         )
         .bind(cutoff)
         .bind(BATCH)
