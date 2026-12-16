@@ -41,6 +41,12 @@
 //!
 //! Audit rows carry size, SHA-256, attempt number and recipient counts only:
 //! never addresses, reply text or the body.
+//!
+//! [`purge_finished`] (run by the retention pass, Forgejo server #26) deletes
+//! a message and its recipient rows a while after it finished. The copy that
+//! is kept is mailcow's (ADR-027 decision 5); the Wharf keeps state only. A
+//! message with a recipient still held for the operator (unknown or setup) is
+//! kept until the operator acts on it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -823,6 +829,47 @@ impl AuditBase {
         }
         audit::record(conn, "mail", action, Some(&self.id.to_string()), detail).await?;
         Ok(())
+    }
+}
+
+/// Delete outbound messages (and their recipient rows) that finished at
+/// least `after` before `now`, in batches of `batch`. A message with a
+/// recipient still held for the operator (`unknown` or `setup`) is kept,
+/// however old. Returns how many messages were deleted.
+///
+/// The outer conditions repeat the inner ones, and a message locked by
+/// another transaction is skipped, so a message that something else is
+/// changing right now is left for the next pass. A command that changes a
+/// held recipient must lock its message row first.
+pub async fn purge_finished(
+    db: &PgPool,
+    after: time::Duration,
+    now: time::OffsetDateTime,
+    batch: i64,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = now - after;
+    let mut total = 0;
+    loop {
+        let n = sqlx::query(
+            "DELETE FROM outbound_messages m WHERE m.id IN ( \
+               SELECT o.id FROM outbound_messages o \
+               WHERE o.finished_at IS NOT NULL AND o.finished_at <= $1 \
+                 AND NOT EXISTS (SELECT 1 FROM outbound_recipients r \
+                   WHERE r.message_id = o.id AND r.status IN ('unknown', 'setup')) \
+               LIMIT $2 FOR UPDATE SKIP LOCKED) \
+             AND m.finished_at IS NOT NULL AND m.finished_at <= $1 \
+             AND NOT EXISTS (SELECT 1 FROM outbound_recipients r \
+               WHERE r.message_id = m.id AND r.status IN ('unknown', 'setup'))",
+        )
+        .bind(cutoff)
+        .bind(batch)
+        .execute(db)
+        .await?
+        .rows_affected();
+        total += n;
+        if n < batch.max(1) as u64 {
+            return Ok(total);
+        }
     }
 }
 

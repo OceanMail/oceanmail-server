@@ -693,6 +693,9 @@ fn retention_from(
     if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", 1..=3650)? {
         r.flagged_mail_after = Duration::days(d);
     }
+    if let Some(d) = bounded(get, "OCEANMAIL_RETENTION_OUTBOUND_DAYS", 1..=3650)? {
+        r.outbound_after = Duration::days(d);
+    }
     Ok(r)
 }
 
@@ -857,6 +860,7 @@ mod tests {
             ("OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", "3"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "90"),
             ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "14"),
+            ("OCEANMAIL_RETENTION_OUTBOUND_DAYS", "2"),
         ]))
         .unwrap()
         .retention;
@@ -866,6 +870,7 @@ mod tests {
         assert_eq!(r.registrations_after, time::Duration::days(3));
         assert_eq!(r.telemetry_after, Some(time::Duration::days(90)));
         assert_eq!(r.flagged_mail_after, time::Duration::days(14));
+        assert_eq!(r.outbound_after, time::Duration::days(2));
         for (k, bad) in [
             ("OCEANMAIL_RETENTION_INTERVAL_SECS", "59"),
             ("OCEANMAIL_RETENTION_SESSIONS_DAYS", "0"),
@@ -874,6 +879,7 @@ mod tests {
             ("OCEANMAIL_RETENTION_REGISTRATIONS_DAYS", "366"),
             ("OCEANMAIL_RETENTION_TELEMETRY_DAYS", "-1"),
             ("OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS", "0"),
+            ("OCEANMAIL_RETENTION_OUTBOUND_DAYS", "0"),
         ] {
             assert!(
                 Config::from_lookup(lookup(&[base, (k, bad)])).is_err(),

@@ -551,3 +551,94 @@ async fn a_long_send_keeps_its_lease(pool: PgPool) {
     );
     assert_eq!(smtp.messages().len(), 1);
 }
+
+async fn exists(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM outbound_messages WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Forgejo server #26: the retention pass deletes a finished message and its
+/// recipient rows after `OCEANMAIL_RETENTION_OUTBOUND_DAYS`, and keeps mail
+/// still waiting or held for the operator (unknown or setup), however old.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn retention_deletes_finished_mail_and_keeps_held_mail(pool: PgPool) {
+    use oceanmail_server::retention::{self, RetentionConfig};
+
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.reject_rcpt("gone@example.org", "550 5.1.1 no such user");
+    smtp.reject_rcpt("busy@example.org", "452 4.2.2 mailbox full");
+    let a = alice(&pool).await;
+
+    // Held as setup: the relay login fails.
+    let setup = enqueue(&pool, a, &["bob@example.org"]).await;
+    let wrong = Worker::new(pool.clone(), key(), submitter(&smtp, "wrong")).with_policy(FAST);
+    assert!(wrong.run_once().await.unwrap().unwrap().finished);
+
+    let done = enqueue(&pool, a, &["bob@example.org", "gone@example.org"]).await;
+    let waiting = enqueue(&pool, a, &["busy@example.org"]).await;
+    let unknown = enqueue(&pool, a, &["carol@example.net"]).await;
+    worker(&pool, &smtp).drain().await.unwrap();
+    // No reply to the end of the data is hard to stage with the fake; record
+    // the outcome directly.
+    sqlx::query("UPDATE outbound_recipients SET status = 'unknown' WHERE message_id = $1")
+        .bind(unknown)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&states(&pool, done).await),
+        [
+            ("bob@example.org", RecipientStatus::Delivered),
+            ("gone@example.org", RecipientStatus::Rejected)
+        ]
+    );
+    assert_eq!(
+        states(&pool, waiting).await[0].status,
+        RecipientStatus::Deferred
+    );
+
+    // Not old enough yet.
+    let cfg = RetentionConfig::default();
+    assert_eq!(cfg.outbound_after, time::Duration::days(7));
+    let now = time::OffsetDateTime::now_utc();
+    let r = retention::run_once(&pool, &cfg, now + time::Duration::days(6))
+        .await
+        .unwrap();
+    assert_eq!(r.outbound, 0);
+
+    let r = retention::run_once(&pool, &cfg, now + time::Duration::days(8))
+        .await
+        .unwrap();
+    assert_eq!(r.outbound, 1);
+    assert!(!exists(&pool, done).await, "finished mail is deleted");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbound_recipients WHERE message_id = $1")
+            .bind(done)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "with its recipient rows");
+    for (id, why) in [
+        (setup, "held as setup"),
+        (unknown, "held as unknown"),
+        (waiting, "still waiting"),
+    ] {
+        assert!(exists(&pool, id).await, "{why}: kept");
+    }
+
+    // Audited with counts only.
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail::text FROM audit_events WHERE action = 'retention.run' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(detail.contains("\"outbound\": 1"), "{detail}");
+    for plain in ["alice", "bob", "gone", &done.to_string()] {
+        assert!(!detail.contains(plain), "{plain} in audit: {detail}");
+    }
+}
