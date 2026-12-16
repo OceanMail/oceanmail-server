@@ -52,6 +52,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Security
 
+- mailcow IMAP master password (Forgejo server #24, follow-up to GH #79): the password, the file buffer it is read from and the `AUTHENTICATE PLAIN` line built from it are zeroized when dropped, on every path, including a timeout or error before the login finishes. The buffers are sized exactly, so no reallocation leaves an unwiped copy. Copies made by the TLS library or the kernel are not covered.
 - `OCEANMAIL_LISTEN` must now be a loopback address. The client API is plaintext HTTP, so configuration refuses a non-loopback address (the same rule as `OCEANMAIL_LMTP_LISTEN`) instead of serving passwords, tokens and mail in clear.
 
 ### Security
