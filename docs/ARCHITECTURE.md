@@ -409,6 +409,9 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   stores its results and touches the message only while the token is still its own, so a
   worker that overran its lease and comes back later cannot finish a message that was
   taken over or released in the meantime: its results count as `superseded`.
+  A renewal that finds the token gone stops the send at once and stores nothing (Forgejo
+  server #32): the connection is closed, so a message whose data has not ended is not
+  taken by mailcow.
 - Operator commands (Forgejo server #25) act on held recipients:
   - `outbound held` prints one JSON line per `unknown` or `setup` recipient: message id,
     account name, status, attempts, reply code and time. `--show-addresses` opens the
