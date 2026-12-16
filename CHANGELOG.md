@@ -39,6 +39,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Mail that arrives while the account holder confirms a Station join now always reaches that Station's delivery queue (Forgejo server #33). Inbound delivery takes the account row `FOR SHARE` and confirmation takes it `FOR NO KEY UPDATE` first, so one of them commits before the other reads: before, the delivery could see the grant as pending while the confirmation's queue fill could not see the message yet. Deliveries to one account do not wait for each other.
 - Login and account re-check attempts on one account are now recorded one after another under a per-account advisory lock (Forgejo server #30). Before, every insert in a burst could land before any count, so every attempt was throttled and the `mfa` parallel-burst tests were flaky. Now exactly `MAX_FAILURES` attempts in a burst are checked. Attempts on other accounts don't wait.
 - Retention: registration cleanup re-checks `status = 'pending'` and the age cutoff on each row it deletes (Forgejo server #28, from the GH #66 review). An approval that committed while cleanup waited on the row's lock was deleted, or, once its certificate existed, failed the whole batch on the certificate's foreign key.
 - `GET /statusz` reads the Server certificate and the rotation record under one lock, in the order a rotation takes them, so one response always describes one certificate generation (Forgejo server #29).

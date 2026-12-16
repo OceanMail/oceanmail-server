@@ -89,6 +89,17 @@ pub async fn deliver_inbound(
     let sha: [u8; 32] = Sha256::digest(raw).into();
     let size = i32::try_from(raw.len()).unwrap_or(i32::MAX);
     let mut tx = db.begin().await?;
+    // Serialize with a grant confirmation for this account (Forgejo server
+    // #33): `home::store::confirm` takes this row `FOR NO KEY UPDATE` before
+    // it activates the grant and fills the queue. Either this delivery
+    // commits first and the fill sees the message, or the confirmation
+    // commits first and the grant query below sees the active grant.
+    // Deliveries to one account share the lock and do not wait for each
+    // other.
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR SHARE")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     let ck = content_key(&mut tx, key, account_id).await?;
     let from_sealed = ck.seal(
         Field::EnvelopeFrom,
