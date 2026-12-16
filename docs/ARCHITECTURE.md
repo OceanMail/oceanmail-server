@@ -403,13 +403,27 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   take the message after the lease finds rows still `sending` and records them as
   `unknown`: mailcow may already have the message, and a resend could deliver it twice.
   At shutdown `serve` waits up to 60 seconds for a send in progress to finish.
+- Operator commands (Forgejo server #25) act on held recipients:
+  - `outbound held` prints one JSON line per `unknown` or `setup` recipient: message id,
+    account name, status, attempts, reply code and time. `--show-addresses` opens the
+    address and last failure text with the mail key and adds them.
+  - `outbound release MESSAGE_ID` puts its `setup` recipients back to `deferred`, due now,
+    once the set-up is fixed. `outbound release --unknown MESSAGE_ID` releases `unknown`
+    ones too, only after the operator types `not in mailcow`: mailcow may already have
+    the message, and a resend can deliver it twice. The message keeps its attempt count,
+    so a message released after its last allowed attempt gets one more.
+  - `outbound give-up MESSAGE_ID` marks every recipient without a final result
+    `expired` (final).
+  - `release` and `give-up` refuse a message a worker holds (unexpired lease, or rows
+    still `sending`); try again after the attempt.
 - Audit events `outbound.queued`, `outbound.attempt`, `outbound.interrupted`,
-  `outbound.cancelled` and `outbound.unreadable` carry the
-  size, SHA-256, attempt number and recipient counts only.
+  `outbound.cancelled`, `outbound.unreadable`, `outbound.held_listed`,
+  `outbound.released` and `outbound.given_up` carry the size, SHA-256, attempt number
+  and recipient counts only.
 
 Not implemented: the Station-facing transport that enqueues mail, a copy in the user's
-mailcow Sent folder (open in `docs/SYNC.md`), operator commands to release `setup` or
-`unknown` recipients, bounces to the sender, and removing finished rows.
+mailcow Sent folder (open in `docs/SYNC.md`), bounces to the sender, and removing
+finished rows.
 
 ## Station telemetry (provisional)
 

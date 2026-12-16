@@ -39,6 +39,11 @@
 //! lease every third of its length while the attempt runs. A lease runs out
 //! only when its worker has stopped (or cannot reach the database).
 //!
+//! The operator decides what happens to held recipients (Forgejo server
+//! #25): [`held`] lists them, [`release`] puts them back in the queue
+//! (`unknown` only when the operator has confirmed mailcow does not have the
+//! message) and [`give_up`] marks them expired.
+//!
 //! Audit rows carry size, SHA-256, attempt number and recipient counts only:
 //! never addresses, reply text or the body.
 
@@ -82,6 +87,10 @@ pub enum OutboundError {
     AccountDisabled,
     #[error("sender is not the account's own address")]
     NotOwnAddress,
+    #[error("no such outbound message")]
+    NoMessage,
+    #[error("a worker is sending this message now; try again when it is done")]
+    Busy,
     #[error("invalid {what}: {reason}")]
     Invalid {
         what: &'static str,
@@ -791,6 +800,253 @@ async fn hold_unreadable(db: &PgPool, audit_base: &AuditBase) -> Result<Attempt,
         setup: held as usize,
         finished: true,
         ..Attempt::default()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Operator commands (Forgejo server #25): see what is held and decide.
+// ---------------------------------------------------------------------------
+
+/// One recipient held for the operator (`unknown` or `setup`). The address
+/// and the last failure text are filled in only when asked for.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HeldRecipient {
+    pub message_id: Uuid,
+    pub account: String,
+    pub idx: i16,
+    pub status: &'static str,
+    pub attempts: i32,
+    pub reply_code: Option<i16>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: time::OffsetDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+type HeldRow = (
+    Uuid,
+    Uuid,
+    String,
+    i16,
+    String,
+    i32,
+    Option<i16>,
+    time::OffsetDateTime,
+    Vec<u8>,
+    Option<Vec<u8>>,
+);
+
+/// Every recipient held as `unknown` or `setup`, oldest first. With `key`,
+/// each address and failure text is opened and included; without it, none
+/// is. Audited as `outbound.held_listed` with counts only.
+pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipient>, OutboundError> {
+    let mut conn = db.acquire().await?;
+    let rows: Vec<HeldRow> = sqlx::query_as(
+        "SELECT m.id, m.account_id, a.name, r.idx, r.status, r.attempts, r.reply_code, \
+           r.updated_at, r.rcpt_sealed, r.detail_sealed \
+         FROM outbound_recipients r \
+         JOIN outbound_messages m ON m.id = r.message_id \
+         JOIN accounts a ON a.id = m.account_id \
+         WHERE r.status IN ('unknown', 'setup') \
+         ORDER BY r.updated_at, m.id, r.idx",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut keys: HashMap<Uuid, ContentKey> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (
+        message_id,
+        account_id,
+        account,
+        idx,
+        status,
+        attempts,
+        reply_code,
+        updated_at,
+        rcpt,
+        detail,
+    ) in rows
+    {
+        let status = RecipientStatus::parse(&status)
+            .ok_or(CryptoError::Open)?
+            .as_str();
+        let (address, detail) = match key {
+            None => (None, None),
+            Some(key) => {
+                if let std::collections::hash_map::Entry::Vacant(e) = keys.entry(account_id) {
+                    e.insert(content_key(&mut conn, key, account_id).await?);
+                }
+                let ck = &keys[&account_id];
+                let address =
+                    open_text(ck, Field::OutboundRcpt, account_id, message_id, idx, &rcpt)?;
+                let detail = match detail {
+                    Some(d) => Some(open_text(
+                        ck,
+                        Field::OutboundDetail,
+                        account_id,
+                        message_id,
+                        idx,
+                        &d,
+                    )?),
+                    None => None,
+                };
+                (Some(address), detail)
+            }
+        };
+        out.push(HeldRecipient {
+            message_id,
+            account,
+            idx,
+            status,
+            attempts,
+            reply_code,
+            updated_at,
+            address,
+            detail,
+        });
+    }
+    let messages = out
+        .iter()
+        .map(|h| h.message_id)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    audit::record(
+        &mut *conn,
+        "mail",
+        "outbound.held_listed",
+        None,
+        serde_json::json!({
+            "recipients": out.len(),
+            "messages": messages,
+            "addresses_shown": key.is_some(),
+        }),
+    )
+    .await?;
+    Ok(out)
+}
+
+/// Which held recipients [`release`] puts back in the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// `setup` only: for use once the Server's set-up is fixed.
+    Setup,
+    /// `setup` and `unknown`. mailcow may already have the message for an
+    /// `unknown` recipient, so a resend can deliver it twice: the caller
+    /// must have the operator confirm that mailcow does not have it.
+    SetupAndUnknown,
+}
+
+/// Put the held recipients of `message_id` back to `deferred`, due now.
+/// Returns how many were released; with none to release, nothing changes.
+/// The message's attempt count is kept, so a message released after its
+/// last allowed attempt gets one more and then expires if refused for now.
+/// Refused with [`OutboundError::Busy`] while a worker holds the message.
+pub async fn release(db: &PgPool, message_id: Uuid, which: Release) -> Result<u64, OutboundError> {
+    let statuses: &[&str] = match which {
+        Release::Setup => &["setup"],
+        Release::SetupAndUnknown => &["setup", "unknown"],
+    };
+    let mut tx = db.begin().await?;
+    let base = lock_for_operator(&mut tx, message_id).await?;
+    let released = sqlx::query(
+        "UPDATE outbound_recipients SET status = 'deferred', updated_at = now() \
+         WHERE message_id = $1 AND status = ANY($2)",
+    )
+    .bind(message_id)
+    .bind(statuses)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if released > 0 {
+        sqlx::query(
+            "UPDATE outbound_messages SET finished_at = NULL, lease_until = NULL, \
+               next_attempt_at = now() \
+             WHERE id = $1",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    base.record(
+        &mut tx,
+        "outbound.released",
+        serde_json::json!({
+            "released": released,
+            "unknown_included": which == Release::SetupAndUnknown,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(released)
+}
+
+/// Mark every recipient of `message_id` without a final result (waiting or
+/// held) as `expired`, which is final, and stop taking the message. Returns
+/// how many were marked. Refused with [`OutboundError::Busy`] while a worker
+/// holds the message.
+pub async fn give_up(db: &PgPool, message_id: Uuid) -> Result<u64, OutboundError> {
+    let mut tx = db.begin().await?;
+    let base = lock_for_operator(&mut tx, message_id).await?;
+    let expired = sqlx::query(
+        "UPDATE outbound_recipients SET status = 'expired', updated_at = now() \
+         WHERE message_id = $1 AND status IN ('pending', 'deferred', 'unknown', 'setup')",
+    )
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = NULL, finished_at = coalesce(finished_at, now()) \
+         WHERE id = $1",
+    )
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?;
+    base.record(
+        &mut tx,
+        "outbound.given_up",
+        serde_json::json!({ "expired": expired }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(expired)
+}
+
+/// Lock `message_id` for an operator change. A message a worker holds (an
+/// unexpired lease, or recipients still `sending`) is refused: the worker
+/// stores its own results when its attempt ends and would overwrite the
+/// change. A `sending` row left by a stopped worker turns `unknown` on the
+/// next pass after its lease passes; the operator acts after that.
+async fn lock_for_operator(
+    tx: &mut PgConnection,
+    message_id: Uuid,
+) -> Result<AuditBase, OutboundError> {
+    let row: Option<(i32, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT size_bytes, sha256, (lease_until IS NOT NULL AND lease_until > now()) \
+         FROM outbound_messages WHERE id = $1 FOR UPDATE",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((size, sha, leased)) = row else {
+        return Err(OutboundError::NoMessage);
+    };
+    let sending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM outbound_recipients \
+                        WHERE message_id = $1 AND status = 'sending')",
+    )
+    .bind(message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if leased || sending {
+        return Err(OutboundError::Busy);
+    }
+    Ok(AuditBase {
+        id: message_id,
+        size,
+        sha256: crate::stations::ca::hex(&sha),
     })
 }
 

@@ -551,3 +551,221 @@ async fn a_long_send_keeps_its_lease(pool: PgPool) {
     );
     assert_eq!(smtp.messages().len(), 1);
 }
+
+// --- Operator commands (Forgejo server #25) -------------------------------
+
+/// A message whose one recipient is held as `setup` (wrong relay password).
+async fn held_setup(pool: &PgPool, smtp: &FakeSmtp) -> Uuid {
+    let a = alice(pool).await;
+    let id = enqueue(pool, a, &["bob@example.org"]).await;
+    let w = Worker::new(pool.clone(), key(), submitter(smtp, "wrong")).with_policy(FAST);
+    assert_eq!(w.run_once().await.unwrap().unwrap().setup, 1);
+    id
+}
+
+/// Audit details of `action`, oldest first.
+async fn audit_details(pool: &PgPool, action: &str) -> Vec<serde_json::Value> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT detail::text FROM audit_events WHERE action = $1 ORDER BY id")
+            .bind(action)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    rows.iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .collect()
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn held_lists_without_addresses_unless_asked(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let id = held_setup(&pool, &smtp).await;
+
+    let h = outbound::held(&pool, None).await.unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(
+        (
+            h[0].message_id,
+            h[0].account.as_str(),
+            h[0].status,
+            h[0].attempts
+        ),
+        (id, "alice", "setup", 1)
+    );
+    assert_eq!(
+        (h[0].address.as_deref(), h[0].detail.as_deref()),
+        (None, None)
+    );
+    let line = serde_json::to_string(&h[0]).unwrap();
+    assert!(!line.contains("bob@"), "no address in the listing: {line}");
+
+    let h = outbound::held(&pool, Some(&key())).await.unwrap();
+    assert_eq!(h[0].address.as_deref(), Some("bob@example.org"));
+    assert!(h[0].detail.is_some());
+
+    let audit = audit_details(&pool, "outbound.held_listed").await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["recipients"], 1);
+    assert_eq!(audit[0]["addresses_shown"], false);
+    assert_eq!(audit[1]["addresses_shown"], true);
+    assert!(!audit[1].to_string().contains("bob@"));
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn release_puts_setup_back_and_it_is_delivered(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let id = held_setup(&pool, &smtp).await;
+    assert!(worker(&pool, &smtp).run_once().await.unwrap().is_none());
+
+    // The set-up is fixed (right password); the operator releases it.
+    let n = outbound::release(&pool, id, outbound::Release::Setup)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Deferred);
+    let r = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    assert_eq!((r.delivered, r.finished), (1, true));
+    assert_eq!(smtp.messages().len(), 1);
+    assert!(outbound::held(&pool, None).await.unwrap().is_empty());
+
+    // Nothing left to release: nothing changes.
+    let n = outbound::release(&pool, id, outbound::Release::Setup)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(worker(&pool, &smtp).run_once().await.unwrap().is_none());
+
+    let audit = audit_details(&pool, "outbound.released").await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["released"], 1);
+    assert_eq!(audit[0]["unknown_included"], false);
+    assert_eq!(audit[1]["released"], 0);
+    assert!(!audit[0].to_string().contains("bob@"));
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn unknown_is_released_only_when_asked(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org", "carol@example.org"]).await;
+    // As a worker leaves it after a send with no reply to the end of the
+    // data (see worker_stopped_mid_send_never_resends).
+    sqlx::query(
+        "UPDATE outbound_recipients SET status = 'unknown', attempts = 1 WHERE message_id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbound_messages SET attempts = 1, finished_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let n = outbound::release(&pool, id, outbound::Release::Setup)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a plain release leaves unknown alone");
+    assert!(worker(&pool, &smtp).run_once().await.unwrap().is_none());
+
+    let n = outbound::release(&pool, id, outbound::Release::SetupAndUnknown)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    let r = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    assert_eq!((r.delivered, r.attempt), (2, 2));
+    let audit = audit_details(&pool, "outbound.released").await;
+    assert_eq!(audit[1]["unknown_included"], true);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn give_up_expires_held_and_waiting_recipients(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let id = held_setup(&pool, &smtp).await;
+    assert_eq!(outbound::give_up(&pool, id).await.unwrap(), 1);
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Expired);
+    assert!(outbound::held(&pool, None).await.unwrap().is_empty());
+    // Final: a release finds nothing.
+    assert_eq!(
+        outbound::release(&pool, id, outbound::Release::SetupAndUnknown)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // A deferred message stops being tried, and delivered stays delivered.
+    let a: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE name = 'alice'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    smtp.reject_rcpt("carol@example.org", "450 4.2.1 try later");
+    let id = enqueue(&pool, a, &["bob@example.org", "carol@example.org"]).await;
+    let r = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    assert_eq!((r.delivered, r.deferred), (1, 1));
+    assert_eq!(outbound::give_up(&pool, id).await.unwrap(), 1);
+    assert_eq!(
+        statuses(&states(&pool, id).await),
+        vec![
+            ("bob@example.org", RecipientStatus::Delivered),
+            ("carol@example.org", RecipientStatus::Expired),
+        ]
+    );
+    past_backoff().await;
+    assert!(worker(&pool, &smtp).run_once().await.unwrap().is_none());
+    let audit = audit_details(&pool, "outbound.given_up").await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1]["expired"], 1);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn operator_commands_leave_a_message_in_flight_alone(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let id = held_setup(&pool, &smtp).await;
+    // A worker holds the message.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        outbound::release(&pool, id, outbound::Release::Setup).await,
+        Err(OutboundError::Busy)
+    ));
+    assert!(matches!(
+        outbound::give_up(&pool, id).await,
+        Err(OutboundError::Busy)
+    ));
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Setup);
+    // A worker that stopped mid-send: its lease has passed, but its row is
+    // still `sending` until the next pass records it as unknown.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbound_recipients SET status = 'sending' WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        outbound::give_up(&pool, id).await,
+        Err(OutboundError::Busy)
+    ));
+    assert!(audit_details(&pool, "outbound.released").await.is_empty());
+    assert!(audit_details(&pool, "outbound.given_up").await.is_empty());
+
+    assert!(matches!(
+        outbound::release(&pool, Uuid::new_v4(), outbound::Release::Setup).await,
+        Err(OutboundError::NoMessage)
+    ));
+    assert!(matches!(
+        outbound::give_up(&pool, Uuid::new_v4()).await,
+        Err(OutboundError::NoMessage)
+    ));
+}

@@ -46,7 +46,10 @@ const USAGE: &str = "usage:
   oceanmail-server key-directory show
   oceanmail-server keys pending
   oceanmail-server keys sign CALL_SIGN
-  oceanmail-server keys revoke CALL_SIGN";
+  oceanmail-server keys revoke CALL_SIGN
+  oceanmail-server outbound held [--show-addresses]
+  oceanmail-server outbound release [--unknown] MESSAGE_ID
+  oceanmail-server outbound give-up MESSAGE_ID";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -170,6 +173,53 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let now = time::OffsetDateTime::now_utc();
             let s = keys::store::revoke(&pool, &signer, call_sign, now).await?;
             println!("{}", serde_json::to_string(&s)?);
+            Ok(())
+        }
+        ["outbound", "held", rest @ ..] => {
+            let show = match rest {
+                [] => false,
+                ["--show-addresses"] => true,
+                _ => return Err(USAGE.into()),
+            };
+            let key = if show {
+                Some(mail::crypto::MailKey::from_config(&config)?)
+            } else {
+                None
+            };
+            let held = mail::outbound::held(&pool, key.as_ref()).await?;
+            for h in &held {
+                println!("{}", serde_json::to_string(h)?);
+            }
+            eprintln!("{} recipient(s) held", held.len());
+            Ok(())
+        }
+        ["outbound", "release", id] => {
+            let n =
+                mail::outbound::release(&pool, id.parse()?, mail::outbound::Release::Setup).await?;
+            println!("{n} recipient(s) released (setup)");
+            Ok(())
+        }
+        ["outbound", "release", "--unknown", id] => {
+            let id: uuid::Uuid = id.parse()?;
+            eprintln!(
+                "Recipients held as unknown were sent, but mailcow never answered the end of \
+                 the data: mailcow may already have the message, and releasing them can \
+                 deliver it twice. Check mailcow's log for message {id} first.\n\
+                 Type `not in mailcow` to confirm that mailcow does not have it:"
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "not in mailcow" {
+                return Err("not confirmed; nothing released".into());
+            }
+            let n = mail::outbound::release(&pool, id, mail::outbound::Release::SetupAndUnknown)
+                .await?;
+            println!("{n} recipient(s) released (setup and unknown)");
+            Ok(())
+        }
+        ["outbound", "give-up", id] => {
+            let n = mail::outbound::give_up(&pool, id.parse()?).await?;
+            println!("{n} recipient(s) marked expired");
             Ok(())
         }
         _ => Err(USAGE.into()),
