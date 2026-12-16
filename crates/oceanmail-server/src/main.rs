@@ -204,7 +204,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "Recipients held as unknown were sent, but mailcow never answered the end of \
                  the data: mailcow may already have the message, and releasing them can \
-                 deliver it twice. Check mailcow's log for message {id} first.\n\
+                 deliver it twice. The queue id {id} is not sent to mailcow. Look for the \
+                 message's Message-ID header and recipients, which `outbound held \
+                 --show-addresses` prints, in mailcow's Postfix log first.\n\
                  Type `not in mailcow` to confirm that mailcow does not have it:"
             );
             let mut answer = String::new();

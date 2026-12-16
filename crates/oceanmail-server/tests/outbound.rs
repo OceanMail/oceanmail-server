@@ -601,6 +601,7 @@ async fn held_lists_without_addresses_unless_asked(pool: PgPool) {
 
     let h = outbound::held(&pool, Some(&key())).await.unwrap();
     assert_eq!(h[0].address.as_deref(), Some("bob@example.org"));
+    assert_eq!(h[0].message_id_header, None, "MSG has no Message-ID");
     assert!(h[0].detail.is_some());
 
     let audit = audit_details(&pool, "outbound.held_listed").await;
@@ -897,6 +898,19 @@ async fn give_up_starts_the_retention_period(pool: PgPool) {
         0
     );
     assert!(exists(&pool, id).await, "kept right after the decision");
+    // A second give-up has nothing to mark and does not restart the period.
+    let finished = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT finished_at FROM outbound_messages WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let first = finished(pool.clone()).await;
+    assert_eq!(outbound::give_up(&pool, id).await.unwrap(), 0);
+    assert_eq!(finished(pool.clone()).await, first);
     let later = now + cfg.outbound_after + time::Duration::days(1);
     assert_eq!(
         retention::run_once(&pool, &cfg, later)
@@ -906,4 +920,63 @@ async fn give_up_starts_the_retention_period(pool: PgPool) {
         1
     );
     assert!(!exists(&pool, id).await);
+}
+
+/// A worker that overran its lease must not finish a message the operator
+/// has released since (review of GitHub server #97): its results are
+/// superseded and the released recipients stay in the queue.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_stale_worker_cannot_finish_a_released_message(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    // mailcow answers the end of the data late, so worker A is still
+    // waiting when it loses the message.
+    smtp.delay_next_data(Duration::from_millis(1500));
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org"]).await;
+    let w = worker(&pool, &smtp);
+    let stale = tokio::spawn(async move { w.run_once().await });
+    for _ in 0..200 {
+        if !smtp.messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Sending);
+
+    // What worker B does after A's lease has run out: A's row becomes
+    // unknown and the message is finished.
+    sqlx::query("UPDATE outbound_recipients SET status = 'unknown' WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL, \
+           finished_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The operator has checked mailcow and releases it.
+    let n = outbound::release(&pool, id, outbound::Release::SetupAndUnknown)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+
+    // A comes back: everything it has is superseded, and the message stays
+    // due.
+    let r = stale.await.unwrap().unwrap().unwrap();
+    assert_eq!((r.superseded, r.delivered, r.finished), (1, 0, false));
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Deferred);
+    let finished: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT finished_at FROM outbound_messages WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(finished, None, "still in the queue");
+
+    let r = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    assert_eq!((r.delivered, r.finished), (1, true));
 }

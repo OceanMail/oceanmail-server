@@ -404,14 +404,22 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   take the message after the lease finds rows still `sending` and records them as
   `unknown`: mailcow may already have the message, and a resend could deliver it twice.
   At shutdown `serve` waits up to 60 seconds for a send in progress to finish.
+- Each claim writes a fresh lease token (migration `0020`); finishing or rescheduling the
+  message, and an operator's `release` or `give-up`, clear it. A worker renews its lease,
+  stores its results and touches the message only while the token is still its own, so a
+  worker that overran its lease and comes back later cannot finish a message that was
+  taken over or released in the meantime: its results count as `superseded`.
 - Operator commands (Forgejo server #25) act on held recipients:
   - `outbound held` prints one JSON line per `unknown` or `setup` recipient: message id,
     account name, status, attempts, reply code and time. `--show-addresses` opens the
-    address and last failure text with the mail key and adds them.
+    address, last failure text and the message's `Message-ID` header with the mail key
+    and adds them.
   - `outbound release MESSAGE_ID` puts its `setup` recipients back to `deferred`, due now,
     once the set-up is fixed. `outbound release --unknown MESSAGE_ID` releases `unknown`
     ones too, only after the operator types `not in mailcow`: mailcow may already have
-    the message, and a resend can deliver it twice. The message keeps its attempt count,
+    the message, and a resend can deliver it twice. The queue id is never sent to
+    mailcow; look the message up in mailcow's Postfix log by its `Message-ID` header
+    and recipients. The message keeps its attempt count,
     so a message released after its last allowed attempt gets one more.
   - `outbound give-up MESSAGE_ID` marks every recipient without a final result
     `expired` (final).
