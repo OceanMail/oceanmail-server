@@ -450,6 +450,16 @@ async fn station_id(
 /// section 4); confirming an active grant again changes nothing.
 pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
+    // Wait for inbound deliveries to this account that are in flight, and
+    // hold new ones until this commits (Forgejo server #33): otherwise a
+    // delivery that still saw the grant as pending, and that `fill` below
+    // cannot see yet, would reach no Station queue. `deliver_inbound` takes
+    // this row `FOR SHARE`. Taken first, before the grant row, so both take
+    // their locks in the same order.
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     let station_id = station_id(&mut tx, call_sign).await?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM account_station_grants \
