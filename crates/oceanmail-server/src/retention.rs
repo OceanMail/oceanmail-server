@@ -13,7 +13,9 @@
 //!   telemetry retention is not decided (oceanmail-project #47);
 //! - mailbox messages the user flagged for deletion more than
 //!   `flagged_mail_after` ago (ADR-015, server #25). Unflagged mail is never
-//!   deleted.
+//!   deleted;
+//! - outbound messages that finished more than `outbound_after` ago (server
+//!   #26), except those with a recipient still held for the operator.
 //!
 //! The periods are policy, so they are settings (see `docs/ARCHITECTURE.md`).
 //! Audit events are never deleted here.
@@ -44,6 +46,9 @@ pub struct RetentionConfig {
     /// `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`: how long a message flagged for
     /// deletion stays (and can be unflagged) before it is purged.
     pub flagged_mail_after: Duration,
+    /// `OCEANMAIL_RETENTION_OUTBOUND_DAYS`: keep a finished outbound message
+    /// (sealed body and per-recipient results) this long.
+    pub outbound_after: Duration,
 }
 
 impl Default for RetentionConfig {
@@ -55,6 +60,8 @@ impl Default for RetentionConfig {
             registrations_after: Duration::days(7),
             telemetry_after: None,
             flagged_mail_after: Duration::days(30),
+            // Lab placeholder: the retention periods are not decided.
+            outbound_after: Duration::days(7),
         }
     }
 }
@@ -66,6 +73,7 @@ pub struct RetentionReport {
     pub registrations: u64,
     pub telemetry: u64,
     pub flagged_mail: u64,
+    pub outbound: u64,
 }
 
 impl RetentionReport {
@@ -75,6 +83,7 @@ impl RetentionReport {
             + self.registrations
             + self.telemetry
             + self.flagged_mail
+            + self.outbound
     }
 }
 
@@ -168,6 +177,8 @@ pub async fn run_once(
 
     report.flagged_mail =
         crate::mail::store::purge_flagged(db, cfg.flagged_mail_after, now, BATCH).await?;
+    report.outbound =
+        crate::mail::outbound::purge_finished(db, cfg.outbound_after, now, BATCH).await?;
 
     if report.total() > 0 {
         audit::record(
@@ -203,6 +214,7 @@ pub async fn run_periodically(
                 registrations = r.registrations,
                 telemetry = r.telemetry,
                 flagged_mail = r.flagged_mail,
+                outbound = r.outbound,
                 "retention cleanup"
             ),
             Ok(_) => {}
