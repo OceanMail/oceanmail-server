@@ -980,3 +980,105 @@ async fn a_stale_worker_cannot_finish_a_released_message(pool: PgPool) {
     let r = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
     assert_eq!((r.delivered, r.finished), (1, true));
 }
+
+/// Forgejo server #32: worker A stalls past its lease (as a paused process
+/// would: no renewal runs), worker B really claims the message, and A's
+/// later writes are rejected. B records A's recipient as unknown and never
+/// resends it; A's result for it does not overwrite that.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_worker_past_its_lease_cannot_write_after_another_claims(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    // mailcow answers the end of the data late, so A is still waiting when
+    // B claims.
+    smtp.delay_next_data(Duration::from_millis(1500));
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org"]).await;
+
+    // A long lease: no renewal tick comes during the test, so A behaves like
+    // a worker that stalled.
+    let wa = worker(&pool, &smtp).with_lease(Duration::from_secs(60));
+    let stalled = tokio::spawn(async move { wa.run_once().await });
+    for _ in 0..200 {
+        if !smtp.messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Sending);
+    let token_a: Option<Uuid> =
+        sqlx::query_scalar("SELECT lease_token FROM outbound_messages WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // A's lease runs out.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // B claims it for real: A's row becomes unknown, nothing is resent, and
+    // the message is finished.
+    let rb = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    assert_eq!(rb.message_id, id);
+    assert_eq!((rb.interrupted, rb.unknown, rb.finished), (1, 1, true));
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Unknown);
+    let token_after: Option<Uuid> =
+        sqlx::query_scalar("SELECT lease_token FROM outbound_messages WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(token_after, token_a, "B's claim replaced A's token");
+
+    // A comes back with "delivered": rejected, B's record stands.
+    let ra = stalled.await.unwrap().unwrap().unwrap();
+    assert_eq!((ra.superseded, ra.delivered, ra.finished), (1, 0, false));
+    let s = states(&pool, id).await;
+    assert_eq!((s[0].status, s[0].attempts), (RecipientStatus::Unknown, 1));
+    assert_eq!(smtp.messages().len(), 1, "sent once, by A only");
+    let attempts = audit_details(&pool, "outbound.attempt").await;
+    assert_eq!(attempts.last().unwrap()["superseded"], 1);
+}
+
+/// Forgejo server #32: a renewal that finds the message is no longer this
+/// worker's stops the send at once instead of waiting for mailcow, and the
+/// worker stores nothing.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_worker_stops_sending_once_its_claim_is_gone(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    smtp.delay_next_data(Duration::from_secs(5));
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org"]).await;
+
+    let lease = Duration::from_millis(300);
+    let w = worker(&pool, &smtp).with_lease(lease);
+    let started = std::time::Instant::now();
+    let running = tokio::spawn(async move { w.run_once().await });
+    for _ in 0..200 {
+        if !smtp.messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Another claim replaces the token, as `run_once` does.
+    sqlx::query("UPDATE outbound_messages SET lease_token = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let r = running.await.unwrap().unwrap().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "stopped at the next renewal, not after mailcow's reply: {:?}",
+        started.elapsed()
+    );
+    assert_eq!((r.superseded, r.delivered, r.finished), (1, 0, false));
+    // Nothing stored: the row is left for whoever holds the message now.
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Sending);
+}
