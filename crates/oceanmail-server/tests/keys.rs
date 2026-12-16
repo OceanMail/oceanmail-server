@@ -369,3 +369,54 @@ async fn records_from_another_directory_key_are_refused(pool: PgPool) {
     assert!(signed[0].verify(f.signer.public_key()).is_ok());
     let _ = std::fs::remove_dir_all(other_dir);
 }
+
+/// Forgejo server #27: `submit` takes the Station row lock, so a revoke
+/// that commits while it waits is seen and the current-key shortcut is not
+/// taken on a stale read.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn submit_waits_for_a_concurrent_revoke(pool: PgPool) {
+    let f = fixture();
+    let (station_id, _) = station(&pool, &f.ca, "wdx1234").await;
+    let now = OffsetDateTime::now_utc();
+    store::submit(&pool, station_id, "x25519", &b64(&[1; 32]))
+        .await
+        .unwrap();
+    store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+
+    // A revoke in progress: it holds the Station row lock and has written
+    // its revocation record, not yet committed.
+    let mut revoke = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM stations WHERE id = $1 FOR UPDATE")
+        .bind(station_id)
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO station_key_records \
+           (station_id, serial, kind, record, signature, directory_key_id) \
+         VALUES ($1, 2, 'revocation', '\\x7b7d', $2, 'test')",
+    )
+    .bind(station_id)
+    .bind(vec![0u8; 64])
+    .execute(&mut *revoke)
+    .await
+    .unwrap();
+
+    // The Station resubmits the key that is current before the revoke.
+    let p = pool.clone();
+    let submitting =
+        tokio::spawn(async move { store::submit(&p, station_id, "x25519", &b64(&[1; 32])).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !submitting.is_finished(),
+        "submit waits for the Station lock"
+    );
+    revoke.commit().await.unwrap();
+
+    // After the revoke the key is no longer current: it is pending again.
+    assert_eq!(
+        submitting.await.unwrap().unwrap(),
+        store::Submitted::Pending
+    );
+    assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
+}

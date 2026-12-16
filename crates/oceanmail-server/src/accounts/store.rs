@@ -12,7 +12,8 @@ use crate::audit;
 
 /// Session lifetime. One hour, matching Station access tokens (ADR-013).
 pub const SESSION_TTL: time::Duration = time::Duration::hours(1);
-/// Failed logins allowed per account within `THROTTLE_WINDOW`.
+/// Failed logins allowed per account within `THROTTLE_WINDOW`. Wrong codes or
+/// current passwords on signed-in account routes count toward the same limit.
 pub const MAX_FAILURES: i64 = 10;
 pub const THROTTLE_WINDOW: time::Duration = time::Duration::minutes(15);
 
@@ -71,6 +72,9 @@ pub enum AccountsError {
     TotpNotEnabled,
     #[error("code is wrong or already used")]
     BadCode,
+    /// Too many failed attempts on this account within `THROTTLE_WINDOW`.
+    #[error("too many failed attempts")]
+    Throttled,
     #[error("random number generator failed")]
     Rng,
     #[error("internal task failed")]
@@ -221,27 +225,10 @@ pub async fn login(
         return Err(AccountsError::LoginRefused);
     };
 
-    // Record this attempt as a failure before counting or verifying, and
-    // count it in. Concurrent attempts each see at least every attempt recorded
-    // before their own, so at most `MAX_FAILURES` can be verified per
-    // window however many arrive at once. A successful attempt removes its
-    // row below; an interrupted one stays counted (fail closed).
-    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
-    let attempt_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO account_login_failures (account_id) VALUES ($1) RETURNING failed_at",
-    )
-    .bind(id)
-    .fetch_one(db)
-    .await?;
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
-    )
-    .bind(id)
-    .bind(since)
-    .fetch_one(db)
-    .await?;
-    // Failures before this attempt.
-    let failures = attempts - 1;
+    // Record this attempt as a failure before verifying (see
+    // `record_attempt`). A successful attempt removes its row below; an
+    // interrupted one stays counted (fail closed).
+    let (attempt_at, failures) = record_attempt(db, id).await?;
 
     let ok = tokio::task::spawn_blocking(move || password::verify(&pw_owned, &phc))
         .await
@@ -257,6 +244,8 @@ pub async fn login(
         .execute(db)
         .await?;
     } else {
+        // Failures older than the window no longer count; drop them.
+        let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
         sqlx::query("DELETE FROM account_login_failures WHERE account_id = $1 AND failed_at <= $2")
             .bind(id)
             .bind(since)
@@ -361,6 +350,108 @@ pub async fn logout(db: &PgPool, token: &str) -> Result<(), sqlx::Error> {
         .execute(db)
         .await?;
     }
+    Ok(())
+}
+
+/// Record one attempt on `account_id` as a failure and return its timestamp
+/// with the number of failures recorded before it in `THROTTLE_WINDOW`.
+///
+/// The count and the insert run in one transaction under a per-account
+/// advisory lock, so concurrent attempts on one account are numbered one
+/// after another: in a burst, exactly the first `MAX_FAILURES` see fewer
+/// than `MAX_FAILURES` failures before them. Without the lock, every insert
+/// of a burst could land before any count, and every attempt would be
+/// throttled (Forgejo server #30). Attempts on other accounts are not held up.
+async fn record_attempt(
+    db: &PgPool,
+    account_id: Uuid,
+) -> Result<(OffsetDateTime, i64), sqlx::Error> {
+    let since = OffsetDateTime::now_utc() - THROTTLE_WINDOW;
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(ATTEMPT_LOCK_CLASS)
+        .bind(account_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_login_failures WHERE account_id = $1 AND failed_at > $2",
+    )
+    .bind(account_id)
+    .bind(since)
+    .fetch_one(&mut *tx)
+    .await?;
+    // `clock_timestamp()`, not the transaction's start time: an attempt that
+    // waited for the lock is dated after the ones it waited for.
+    let attempt_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_login_failures (account_id, failed_at) \
+         VALUES ($1, clock_timestamp()) RETURNING failed_at",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((attempt_at, failures))
+}
+
+/// First key of the advisory lock `record_attempt` takes; the second is
+/// `hashtext` of the account id as text. A hash collision only makes two
+/// accounts wait for each other. Public for tests.
+pub const ATTEMPT_LOCK_CLASS: i32 = 0x4f4d_4131; // "OMA1"
+
+/// Start a re-check on a signed-in route (`action`): record the attempt as a
+/// failure before anything is checked, as `login` does (`record_attempt`),
+/// so exactly `MAX_FAILURES` wrong answers are checked per window however
+/// many arrive at once.
+/// While the account is throttled the attempt is removed again and refused
+/// before any code is spent or password hashed. Returns the attempt's
+/// timestamp for `reauth_release`; an attempt that is neither released nor
+/// refused (an error part-way) stays counted, failing closed.
+async fn reauth_begin(
+    db: &PgPool,
+    account_id: Uuid,
+    action: &str,
+) -> Result<OffsetDateTime, AccountsError> {
+    let (attempt_at, failures) = record_attempt(db, account_id).await?;
+    if failures < MAX_FAILURES {
+        return Ok(attempt_at);
+    }
+    reauth_release(db, account_id, attempt_at).await?;
+    reauth_refused(db, account_id, action, "throttled").await?;
+    Err(AccountsError::Throttled)
+}
+
+/// Remove an attempt recorded by `reauth_begin` that did not fail: the code
+/// or password was right, or nothing was checked.
+async fn reauth_release(
+    db: &PgPool,
+    account_id: Uuid,
+    attempt_at: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM account_login_failures WHERE ctid = (SELECT ctid FROM \
+         account_login_failures WHERE account_id = $1 AND failed_at = $2 LIMIT 1)",
+    )
+    .bind(account_id)
+    .bind(attempt_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn reauth_refused(
+    db: &PgPool,
+    account_id: Uuid,
+    action: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    audit::record(
+        db,
+        "accounts",
+        "reauth.refused",
+        Some(&account_id.to_string()),
+        serde_json::json!({ "action": action, "reason": reason }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -489,10 +580,18 @@ pub async fn regenerate_recovery_codes(
     account_id: Uuid,
     code: &str,
 ) -> Result<Vec<String>, AccountsError> {
+    const ACTION: &str = "recovery_codes_regenerate";
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
-        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
-        TotpCheck::Ok => {}
-        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+        TotpCheck::NotEnabled => {
+            reauth_release(db, account_id, attempt_at).await?;
+            return Err(AccountsError::TotpNotEnabled);
+        }
+        TotpCheck::Ok => reauth_release(db, account_id, attempt_at).await?,
+        TotpCheck::Missing | TotpCheck::Wrong => {
+            reauth_refused(db, account_id, ACTION, "code").await?;
+            return Err(AccountsError::BadCode);
+        }
     }
     let codes = store_new_recovery_codes(db, account_id).await?;
     audit::record(
@@ -599,10 +698,18 @@ pub async fn totp_confirm(
 /// Turn TOTP off; needs a current code or a recovery code. Recovery codes
 /// go with it (foreign-key cascade).
 pub async fn totp_disable(db: &PgPool, account_id: Uuid, code: &str) -> Result<(), AccountsError> {
+    const ACTION: &str = "totp_disable";
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
     match check_totp_for_login(db, account_id, Some(code)).await? {
-        TotpCheck::NotEnabled => return Err(AccountsError::TotpNotEnabled),
-        TotpCheck::Ok => {}
-        TotpCheck::Missing | TotpCheck::Wrong => return Err(AccountsError::BadCode),
+        TotpCheck::NotEnabled => {
+            reauth_release(db, account_id, attempt_at).await?;
+            return Err(AccountsError::TotpNotEnabled);
+        }
+        TotpCheck::Ok => reauth_release(db, account_id, attempt_at).await?,
+        TotpCheck::Missing | TotpCheck::Wrong => {
+            reauth_refused(db, account_id, ACTION, "code").await?;
+            return Err(AccountsError::BadCode);
+        }
     }
     sqlx::query("DELETE FROM account_totp WHERE account_id = $1")
         .bind(account_id)
@@ -628,12 +735,18 @@ pub async fn change_password(
     new: &str,
     keep_token: &str,
 ) -> Result<(), AccountsError> {
+    const ACTION: &str = "password_change";
     password::check_policy(new)?;
-    let phc: String = sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
-        .bind(account_id)
-        .fetch_optional(db)
-        .await?
-        .ok_or(AccountsError::NotFound)?;
+    let attempt_at = reauth_begin(db, account_id, ACTION).await?;
+    let phc: Option<String> =
+        sqlx::query_scalar("SELECT phc FROM account_passwords WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(phc) = phc else {
+        reauth_release(db, account_id, attempt_at).await?;
+        return Err(AccountsError::NotFound);
+    };
     let (cur, new_owned) = (current.to_owned(), new.to_owned());
     let (ok, new_phc) = tokio::task::spawn_blocking(move || {
         let ok = password::verify(&cur, &phc);
@@ -642,8 +755,10 @@ pub async fn change_password(
     .await
     .map_err(|_| AccountsError::Join)?;
     if !ok {
+        reauth_refused(db, account_id, ACTION, "password").await?;
         return Err(AccountsError::LoginRefused);
     }
+    reauth_release(db, account_id, attempt_at).await?;
     let new_phc = new_phc.ok_or(AccountsError::Join)??;
     let keep = token::digest(keep_token)
         .map(|d| d.to_vec())

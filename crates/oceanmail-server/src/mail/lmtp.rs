@@ -1,6 +1,8 @@
 //! Minimal LMTP server (RFC 2033): the intake for copies from the mailcow edge.
 //!
-//! Plaintext and unauthenticated, so it only binds to loopback (see config).
+//! Plaintext and unauthenticated, so it binds to loopback, or to a private
+//! address with a required client allow-list (see config and `super::allow`).
+//! A client outside the allow-list is closed before the greeting.
 //! Supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, with PIPELINING,
 //! ENHANCEDSTATUSCODES, 8BITMIME and SIZE. Every accepted recipient gets its
 //! own reply after DATA, as LMTP requires.
@@ -32,6 +34,9 @@ pub struct LmtpConfig {
     pub max_message_bytes: usize,
     /// Seals stored messages (`super::crypto`).
     pub mail_key: super::crypto::MailKey,
+    /// Clients that may connect (`OCEANMAIL_LMTP_ALLOW`); empty allows all,
+    /// which configuration permits only on loopback.
+    pub allow: super::allow::AllowList,
 }
 
 /// Accept LMTP sessions until `stop` turns true.
@@ -43,11 +48,18 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
     let permits = Arc::new(Semaphore::new(MAX_SESSIONS));
+    let refused = super::allow::RefusalLog::default();
     loop {
         let (stream, peer) = tokio::select! {
             r = listener.accept() => r?,
             _ = stop.wait_for(|v| *v) => return Ok(()),
         };
+        if !config.allow.allows(peer.ip()) {
+            // Closed before the greeting: nothing is said to the client.
+            refused.record(peer.ip());
+            drop(stream);
+            continue;
+        }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             let mut s = stream;
             let _ = s

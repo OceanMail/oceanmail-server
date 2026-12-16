@@ -283,3 +283,107 @@ async fn revocation_cancels_and_new_hardware_refills(pool: PgPool) {
             .all(|s| s.0 == "cancelled")
     );
 }
+
+/// Make the transaction that writes the audit event `action` sleep right
+/// after it, before it commits: a window in which another transaction runs.
+async fn pause_after_audit(pool: &PgPool, action: &str) {
+    sqlx::query(
+        "CREATE FUNCTION test_pause() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let trigger = match action {
+        "inbound.accepted" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'inbound.accepted') EXECUTE FUNCTION test_pause()"
+        }
+        "grant.confirmed" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'grant.confirmed') EXECUTE FUNCTION test_pause()"
+        }
+        other => panic!("no pause for {other}"),
+    };
+    sqlx::query(trigger).execute(pool).await.unwrap();
+}
+
+/// Wait until a session of this database sleeps in `test_pause`.
+async fn paused(pool: &PgPool) {
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event = 'PgSleep'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no transaction reached the pause");
+}
+
+/// Forgejo server #33: mail that arrives while the account holder confirms
+/// a join still reaches the Station queue, whichever transaction commits
+/// first. Before, the delivery could see the grant as pending while the
+/// confirmation's fill could not see the message yet, and both committed.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn mail_during_confirmation_is_queued_when_delivery_commits_last(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, a, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+
+    // The delivery has inserted the message and found no active grant, and
+    // has not committed yet, when the holder confirms.
+    pause_after_audit(&pool, "inbound.accepted").await;
+    let delivery = {
+        let pool = pool.clone();
+        tokio::spawn(async move { deliver(&pool, bob, 1).await })
+    };
+    paused(&pool).await;
+    home::confirm(&pool, bob, "kd7aaa").await.unwrap();
+    let ids = delivery.await.unwrap();
+
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "the message is queued for the Station");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn mail_during_confirmation_is_queued_when_confirmation_commits_last(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, a, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+
+    // The confirmation has activated the grant and filled the queue, and
+    // has not committed yet, when the mail arrives.
+    pause_after_audit(&pool, "grant.confirmed").await;
+    let confirmation = {
+        let pool = pool.clone();
+        tokio::spawn(async move { home::confirm(&pool, bob, "kd7aaa").await })
+    };
+    paused(&pool).await;
+    let ids = deliver(&pool, bob, 1).await;
+    confirmation.await.unwrap().unwrap();
+
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "the message is queued for the Station");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+}

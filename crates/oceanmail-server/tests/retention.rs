@@ -142,3 +142,76 @@ async fn telemetry_kept_by_default_and_unacked_never_deleted(pool: PgPool) {
         .unwrap();
     assert_eq!(left, vec![4, 5]);
 }
+
+/// A registration `age_days` old, pending.
+async fn registration(pool: &PgPool, age_days: i32) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO station_registrations \
+           (id, call_sign, csr_pem, csr_sha256, poll_token_sha256, created_at) \
+         VALUES ($1, 'kd7abc', 'x', sha256(convert_to($1::text, 'UTF8')), \
+           sha256(convert_to('poll' || $1::text, 'UTF8')), now() - make_interval(days => $2))",
+    )
+    .bind(id)
+    .bind(age_days)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Server #28: an approval that commits while cleanup waits on the row
+/// keeps the registration; other old pending ones still go.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn registration_approved_during_cleanup_survives(pool: PgPool) {
+    let cfg = RetentionConfig::default();
+    let old = cfg.registrations_after.whole_days() as i32 + 1;
+    let approving = registration(&pool, old).await;
+    let stale = registration(&pool, old).await;
+    let fresh = registration(&pool, 0).await;
+
+    // An approval in progress: it holds the row lock (as `approve` does
+    // with FOR UPDATE) and has set the status, not yet committed.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM station_registrations WHERE id = $1 FOR UPDATE")
+        .bind(approving)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE station_registrations SET status = 'approved', decided_at = now() WHERE id = $1",
+    )
+    .bind(approving)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let p = pool.clone();
+    let cleanup = tokio::spawn(async move {
+        retention::run_once(&p, &RetentionConfig::default(), OffsetDateTime::now_utc()).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cleanup.is_finished(),
+        "cleanup waits for the approval's lock"
+    );
+    tx.commit().await.unwrap();
+    let r = cleanup.await.unwrap().unwrap();
+    assert_eq!(r.registrations, 1, "only the stale pending one");
+
+    let status = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM station_registrations WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(status(approving).await.as_deref(), Some("approved"));
+    assert_eq!(status(stale).await, None);
+    assert_eq!(status(fresh).await.as_deref(), Some("pending"));
+}

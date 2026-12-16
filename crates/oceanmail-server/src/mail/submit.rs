@@ -24,9 +24,11 @@
 //! those recipients are reported as [`FailureClass::Unknown`] and never
 //! resent automatically: a resend could deliver the message twice.
 //!
-//! Nothing calls this from `serve` yet: there is no outbound queue to read
-//! from. The client is small on purpose: one session per attempt, a limit on
-//! every read, a timeout on every step. It is not a general SMTP library.
+//! The outbound queue (`super::outbound`, Forgejo server #19) calls
+//! [`Submitter::submit_with_retry`] for one attempt at a time, so each
+//! result is stored before the next attempt. The client is small on
+//! purpose: one session per attempt, a limit on every read, a timeout on
+//! every step. It is not a general SMTP library.
 
 use std::fmt;
 use std::fs;
@@ -878,7 +880,7 @@ fn encode_data(data: &[u8]) -> (Vec<u8>, usize) {
 
 /// A bare ASCII mailbox address for an SMTP path: `local@domain`, no
 /// spaces, angle brackets or control characters.
-fn check_address(addr: &str, what: &'static str) -> Result<(), SubmitError> {
+pub(crate) fn check_address(addr: &str, what: &'static str) -> Result<(), SubmitError> {
     let reason = if addr.is_empty() || addr.len() > 254 {
         Some("must be 1 to 254 bytes")
     } else if !addr.bytes().all(|b| b.is_ascii_graphic()) || addr.contains(['<', '>']) {

@@ -46,7 +46,10 @@ const USAGE: &str = "usage:
   oceanmail-server key-directory show
   oceanmail-server keys pending
   oceanmail-server keys sign CALL_SIGN
-  oceanmail-server keys revoke CALL_SIGN";
+  oceanmail-server keys revoke CALL_SIGN
+  oceanmail-server outbound held [--show-addresses]
+  oceanmail-server outbound release [--unknown] MESSAGE_ID
+  oceanmail-server outbound give-up MESSAGE_ID";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -172,6 +175,55 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string(&s)?);
             Ok(())
         }
+        ["outbound", "held", rest @ ..] => {
+            let show = match rest {
+                [] => false,
+                ["--show-addresses"] => true,
+                _ => return Err(USAGE.into()),
+            };
+            let key = if show {
+                Some(mail::crypto::MailKey::from_config(&config)?)
+            } else {
+                None
+            };
+            let held = mail::outbound::held(&pool, key.as_ref()).await?;
+            for h in &held {
+                println!("{}", serde_json::to_string(h)?);
+            }
+            eprintln!("{} recipient(s) held", held.len());
+            Ok(())
+        }
+        ["outbound", "release", id] => {
+            let n =
+                mail::outbound::release(&pool, id.parse()?, mail::outbound::Release::Setup).await?;
+            println!("{n} recipient(s) released (setup)");
+            Ok(())
+        }
+        ["outbound", "release", "--unknown", id] => {
+            let id: uuid::Uuid = id.parse()?;
+            eprintln!(
+                "Recipients held as unknown were sent, but mailcow never answered the end of \
+                 the data: mailcow may already have the message, and releasing them can \
+                 deliver it twice. The queue id {id} is not sent to mailcow. Look for the \
+                 message's Message-ID header and recipients, which `outbound held \
+                 --show-addresses` prints, in mailcow's Postfix log first.\n\
+                 Type `not in mailcow` to confirm that mailcow does not have it:"
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "not in mailcow" {
+                return Err("not confirmed; nothing released".into());
+            }
+            let n = mail::outbound::release(&pool, id, mail::outbound::Release::SetupAndUnknown)
+                .await?;
+            println!("{n} recipient(s) released (setup and unknown)");
+            Ok(())
+        }
+        ["outbound", "give-up", id] => {
+            let n = mail::outbound::give_up(&pool, id.parse()?).await?;
+            println!("{n} recipient(s) marked expired");
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -233,12 +285,18 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         None => None,
         Some(lc) => {
             let listener = tokio::net::TcpListener::bind(lc.listen).await?;
-            tracing::info!(listen = %lc.listen, domain = %lc.mail_domain, "LMTP listener started");
+            tracing::info!(
+                listen = %lc.listen,
+                domain = %lc.mail_domain,
+                allow = lc.allow.entries().len(),
+                "LMTP listener started"
+            );
             let cfg = mail::lmtp::LmtpConfig {
                 hostname: lc.hostname.clone(),
                 mail_domain: lc.mail_domain.clone(),
                 max_message_bytes: lc.max_message_bytes,
                 mail_key: mail_key.clone(),
+                allow: lc.allow.clone(),
             };
             Some(tokio::spawn(mail::lmtp::serve(
                 listener,
@@ -246,6 +304,20 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
                 cfg,
                 stop_rx.clone(),
             )))
+        }
+    };
+
+    // Outbound queue worker, only with mailcow SMTP configured. Fail closed:
+    // a bad relay password or CA file stops the start.
+    let outbound_task = match &config.mailcow_smtp {
+        None => None,
+        Some(sc) => {
+            let submitter = mail::submit::Submitter::from_config(sc)?;
+            tracing::info!(host = %sc.host, port = sc.port, "outbound queue worker started");
+            let worker = mail::outbound::Worker::new(pool.clone(), mail_key.clone(), submitter);
+            Some(tokio::spawn(
+                worker.run(std::time::Duration::from_secs(15), stop_rx.clone()),
+            ))
         }
     };
 
@@ -304,9 +376,22 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         t.await??;
     }
     let _ = retention_task.await;
+    // Let a send in progress finish and store its result. If it is cut off,
+    // its recipients are held as unknown for the operator (mail::outbound).
+    if let Some(t) = outbound_task
+        && tokio::time::timeout(OUTBOUND_STOP_GRACE, t).await.is_err()
+    {
+        tracing::warn!(
+            "outbound queue worker still sending at shutdown; its recipients will be held as \
+             unknown"
+        );
+    }
     tracing::info!("oceanmail-server stopped");
     Ok(())
 }
+
+/// How long shutdown waits for an outbound send in progress.
+const OUTBOUND_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn shutdown_signal() {
     let ctrl_c = async {
