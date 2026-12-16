@@ -74,6 +74,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS` | `30` | limit on each connect, login and command, 1 to 600 |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
+| `OCEANMAIL_RETENTION_OUTBOUND_DAYS` | `7` | delete a finished outbound message (sealed body and recipient results) this long after it finished, 1 to 3650; mail held for the operator is kept |
 | `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP (no port: a colon only in an IPv6 address), also the TLS name |
 | `OCEANMAIL_MAILCOW_SMTP_TLS` | `starttls` | `starttls` (required: a server that does not offer it is refused), `tls` (implicit), or `off` for a literal loopback IP only (not `localhost`) |
 | `OCEANMAIL_MAILCOW_SMTP_PORT` | `587` (`465` with `tls`) | submission port |
@@ -420,10 +421,15 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   `outbound.cancelled`, `outbound.unreadable`, `outbound.held_listed`,
   `outbound.released` and `outbound.given_up` carry the size, SHA-256, attempt number
   and recipient counts only.
+- The retention pass (`outbound::purge_finished`, Forgejo server #26) deletes a message
+  and its recipient rows `OCEANMAIL_RETENTION_OUTBOUND_DAYS` after it finished. The copy
+  that is kept is mailcow's (ADR-027 decision 5): the Wharf keeps state only. A message
+  with a recipient still `unknown` or `setup` is kept until the operator acts on it, so a
+  command that changes a held recipient must lock its message row first (`release` and
+  `give-up` do). `give-up` restarts the retention period from the operator's decision.
 
 Not implemented: the Station-facing transport that enqueues mail, a copy in the user's
-mailcow Sent folder (open in `docs/SYNC.md`), bounces to the sender, and removing
-finished rows.
+mailcow Sent folder (open in `docs/SYNC.md`), and bounces to the sender.
 
 ## Station telemetry (provisional)
 
@@ -454,8 +460,9 @@ is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 old failed-login rows, Station registration requests still pending after
 `OCEANMAIL_RETENTION_REGISTRATIONS_DAYS` and, only when `OCEANMAIL_RETENTION_TELEMETRY_DAYS` is set, Station
 telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
-lost, and mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
-ago. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
+lost, mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
+ago, and outbound mail that finished more than `OCEANMAIL_RETENTION_OUTBOUND_DAYS` ago and
+has no recipient held for the operator. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
 retention run` runs one pass and prints the counts. A pass that deletes anything records
 one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
 #47); the defaults are placeholders. Audit events and unflagged mail are never deleted here.

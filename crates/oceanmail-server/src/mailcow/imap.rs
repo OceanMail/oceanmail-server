@@ -14,6 +14,9 @@
 //! file (Q25: lab only on disk), kept out of `Debug` and error text, and sent
 //! only over implicit TLS, or in clear to a literal loopback IP address (checked in
 //! `crate::config`). There is no STARTTLS: no plaintext phase to strip.
+//! The password and every buffer built from it are zeroized when dropped, on
+//! every path, timeouts and errors included (Forgejo server #24). Copies that
+//! the TLS library or the kernel make on the way out are not covered.
 //!
 //! The client is small on purpose: one command at a time, a limit on every
 //! read, and a timeout on every step. It is not a general IMAP library.
@@ -30,6 +33,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use crate::config::MailcowImapConfig;
 
@@ -74,9 +78,23 @@ pub enum ImapError {
     },
 }
 
-/// The master-user password. Never printed.
+/// The master-user password. Never printed; wiped from memory when the
+/// last clone is dropped.
 #[derive(Clone)]
-struct Secret(Arc<str>);
+struct Secret(Arc<Zeroizing<String>>);
+
+impl Secret {
+    fn new(password: &str) -> Self {
+        // Exact capacity: no reallocation leaves an unwiped copy behind.
+        let mut s = Zeroizing::new(String::with_capacity(password.len()));
+        s.push_str(password);
+        Self(Arc::new(s))
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -171,13 +189,39 @@ fn load_password(path: &Path) -> Result<Secret, ImapError> {
         source,
     };
     crate::keyfile::check_owner_only(path, "mailcow IMAP master password file").map_err(io_err)?;
-    let text = fs::read_to_string(path).map_err(io_err)?;
-    let pw = text.strip_suffix('\n').unwrap_or(&text);
+    // Read into a buffer sized from the file, so it is not grown (and
+    // copied) while reading, and wiped when dropped.
+    let mut file = fs::File::open(path).map_err(io_err)?;
+    let len = file.metadata().map_err(io_err)?.len();
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(len).unwrap_or(0).saturating_add(1),
+    ));
+    io::Read::read_to_end(&mut file, &mut raw).map_err(io_err)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| ImapError::PasswordFormat(p.clone()))?;
+    let pw = text.strip_suffix('\n').unwrap_or(text);
     let pw = pw.strip_suffix('\r').unwrap_or(pw);
     if pw.is_empty() || pw.contains(['\r', '\n', '\0']) {
         return Err(ImapError::PasswordFormat(p));
     }
-    Ok(Secret(pw.into()))
+    Ok(Secret::new(pw))
+}
+
+/// The `AUTHENTICATE PLAIN` credentials line (base64 of
+/// `user NUL master NUL password`, then CRLF). Both buffers are sized
+/// exactly, so neither is reallocated, and both are wiped when dropped.
+fn auth_plain_line(user: &str, master: &str, password: &Secret) -> Zeroizing<String> {
+    let pw = password.as_bytes();
+    let mut plain = Zeroizing::new(Vec::with_capacity(user.len() + master.len() + pw.len() + 2));
+    plain.extend_from_slice(user.as_bytes());
+    plain.push(0);
+    plain.extend_from_slice(master.as_bytes());
+    plain.push(0);
+    plain.extend_from_slice(pw);
+    let b64 = base64::encoded_len(plain.len(), true).unwrap_or(0);
+    let mut line = Zeroizing::new(String::with_capacity(b64 + 2));
+    B64.encode_string(&*plain, &mut line);
+    line.push_str("\r\n");
+    line
 }
 
 fn tls_connector(ca_file: &Path) -> Result<tokio_rustls::TlsConnector, ImapError> {
@@ -451,17 +495,8 @@ impl ImapSession {
     ) -> Result<(), ImapError> {
         let tag = self.tag();
         let timeout = self.timeout;
-        // The credential is not wiped from memory afterwards: neither the
-        // buffers here nor the stored password are zeroized, so no such
-        // guarantee is claimed.
-        let mut plain = Vec::with_capacity(user.len() + master.len() + password.0.len() + 2);
-        plain.extend_from_slice(user.as_bytes());
-        plain.push(0);
-        plain.extend_from_slice(master.as_bytes());
-        plain.push(0);
-        plain.extend_from_slice(password.0.as_bytes());
-        let mut ir = B64.encode(plain).into_bytes();
-        ir.extend_from_slice(b"\r\n");
+        // Wiped when dropped, also when a timeout or error returns early.
+        let ir = auth_plain_line(user, master, password);
         // Without SASL-IR: wait for the `+` continuation, which every IMAP
         // server sends, then the credentials.
         let result = within(timeout, async {
@@ -471,7 +506,7 @@ impl ImapSession {
             loop {
                 let r = self.conn.response().await?;
                 if r.text.starts_with('+') {
-                    self.conn.send(&ir).await?;
+                    self.conn.send(ir.as_bytes()).await?;
                     break;
                 }
                 if r.text.starts_with(&format!("{tag} ")) {
@@ -795,9 +830,27 @@ mod tests {
 
     #[test]
     fn secret_and_errors_stay_quiet() {
-        let s = Secret("hunter2".into());
+        let s = Secret::new("hunter2");
         assert!(!format!("{s:?}").contains("hunter2"));
         assert_eq!(clip("a\r\nb"), "a  b");
         assert_eq!(clip(&"y".repeat(500)).len(), MAX_ERROR_TEXT);
+    }
+
+    /// Forgejo server #24: the credentials line is right, and built without
+    /// a reallocation that would leave an unwiped copy behind.
+    #[test]
+    fn auth_line_is_sized_exactly() {
+        for pw in ["p", "hunter2", &"x".repeat(1000)] {
+            let s = Secret::new(pw);
+            assert_eq!(s.0.capacity(), pw.len());
+            let line = auth_plain_line("alice@example.org", "wharf-master", &s);
+            assert_eq!(line.capacity(), line.len(), "{pw}");
+            let b64 = line.strip_suffix("\r\n").unwrap();
+            let plain = B64.decode(b64).unwrap();
+            assert_eq!(
+                plain,
+                [b"alice@example.org\0wharf-master\0", pw.as_bytes()].concat()
+            );
+        }
     }
 }
