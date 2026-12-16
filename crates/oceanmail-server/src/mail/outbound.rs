@@ -38,6 +38,10 @@
 //! the data, [`super::submit::FINAL_REPLY_MIN`]), so the worker renews the
 //! lease every third of its length while the attempt runs. A lease runs out
 //! only when its worker has stopped (or cannot reach the database).
+//! Every state change after the claim is conditional on the worker's lease
+//! token: a worker that comes back after another one claimed the message
+//! stores nothing, and a renewal that finds the token gone stops the send
+//! there (Forgejo server #32).
 //!
 //! The operator decides what happens to held recipients (Forgejo server
 //! #25): [`held`] lists them, [`release`] puts them back in the queue
@@ -530,14 +534,23 @@ impl Worker {
             renew.tick().await; // the first tick is immediate
             loop {
                 tokio::select! {
-                    o = &mut send => break o,
-                    _ = renew.tick() => self.renew_lease(id, token).await,
+                    o = &mut send => break Some(o),
+                    // Another worker has claimed the message, or the
+                    // operator has acted on it (Forgejo server #32): stop
+                    // here. Dropping the send closes the connection, so a
+                    // message whose data has not ended is not taken.
+                    _ = renew.tick() => if !self.renew_lease(id, token).await {
+                        break None;
+                    },
                 }
             }
         };
 
         let last = u32::try_from(attempt).unwrap_or(u32::MAX) >= self.policy.max_attempts.max(1);
         let mut result: HashMap<&str, (RecipientStatus, Option<&Failure>)> = HashMap::new();
+        // `None`: the lease was lost mid-send and the send was stopped.
+        let lost = outcome.is_none();
+        let outcome = outcome.unwrap_or_default();
         for to in &outcome.delivered {
             result.insert(to, (RecipientStatus::Delivered, None));
         }
@@ -559,7 +572,7 @@ impl Worker {
 
         let mut tx = self.db.begin().await?;
         report.attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
-        if !holds(&mut tx, id, token).await? {
+        if lost || !holds(&mut tx, id, token).await? {
             // This worker overran its lease and the message was taken over
             // (its rows recorded as unknown) or released or given up by the
             // operator since. Store nothing and leave the message alone.
@@ -666,9 +679,11 @@ impl Worker {
     /// Extend this worker's lease on `id` while an attempt runs. Only while
     /// the token is still this worker's: once another worker has claimed the
     /// message, or the operator has acted on it, it is not this worker's to
-    /// extend. A failure is logged; the attempt goes on, and if the lease is
-    /// lost its results are counted as superseded.
-    async fn renew_lease(&self, id: Uuid, token: Uuid) {
+    /// extend. Returns false only when the lease is known to be lost, and
+    /// the attempt then stops. A database error is logged and the attempt
+    /// goes on; if the lease was lost meanwhile, its results are counted as
+    /// superseded when it ends.
+    async fn renew_lease(&self, id: Uuid, token: Uuid) -> bool {
         let r = sqlx::query(
             "UPDATE outbound_messages SET lease_until = now() + make_interval(secs => $2) \
              WHERE id = $1 AND finished_at IS NULL AND lease_token = $3",
@@ -679,9 +694,15 @@ impl Worker {
         .execute(&self.db)
         .await;
         match r {
-            Ok(r) if r.rows_affected() == 1 => {}
-            Ok(_) => tracing::warn!(message = %id, "outbound lease lost during a send"),
-            Err(e) => tracing::warn!(message = %id, "outbound lease renewal failed: {e}"),
+            Ok(r) if r.rows_affected() == 1 => true,
+            Ok(_) => {
+                tracing::warn!(message = %id, "outbound lease lost during a send; stopping it");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(message = %id, "outbound lease renewal failed: {e}");
+                true
+            }
         }
     }
 
