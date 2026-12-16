@@ -31,7 +31,7 @@ into its own crate and process without a rewrite.
 
 | Logical domain (project spine) | Module | State |
 |---|---|---|
-| Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue |
+| Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue, outbound queue to mailcow |
 | Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
 | Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
@@ -371,7 +371,45 @@ Nothing is removed from the mailbox until the user flags that message for deleti
 
 Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
 ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
-(#47 D12), spam filtering, outbound mail, bounces, DKIM/SPF/DMARC.
+(#47 D12), spam filtering, bounces, DKIM/SPF/DMARC. Outbound mail has its own section below.
+
+## Outbound Internet mail (lab only)
+
+Internet-bound mail leaves through mailcow, which signs and relays it (ADR-027,
+PROPOSED). The Wharf only submits: `mail::submit` (#39) logs in to mailcow as one relay
+account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
+
+- `outbound::enqueue` stores one message for an account (migration `0019`). The sender
+  must be the account's own address, `name@<mail domain>` or a `name+tag@` sub-address,
+  and the account must not be disabled. Recipients are deduplicated, 1 to 1000; the
+  message is at most the size limit the caller passes (`OCEANMAIL_MAX_MESSAGE_BYTES`). The body,
+  the sender and each recipient are sealed with the account's content key, like stored
+  inbound mail; the size, SHA-256 and SMTP reply codes stay in clear. Nothing calls
+  `enqueue` yet: the Station-facing transport is a later step.
+- `outbound::Worker` (started by `serve` when `OCEANMAIL_MAILCOW_SMTP_HOST` is set)
+  takes one due message at a time and makes **one** submission attempt for the
+  recipients still waiting. Each recipient's result is stored before the next attempt, so
+  retries survive a restart and a delivered recipient is never sent to again.
+- Per recipient: `delivered` and `rejected` (5xx) are final. `deferred` (4xx, or the
+  session broke before the end of the data) is tried again after a backoff of 1 minute
+  doubling to 1 hour, for 12 attempts in all, then `expired` (lab placeholders).
+  `unknown` (no reply to the end of the data) and `setup` (relay login, TLS, missing
+  extension) are held for the operator and never retried automatically. A message that
+  cannot be opened is held as `setup` too. `cancelled` (final): the account was disabled
+  while the recipient was waiting, so a disable also stops mail already queued.
+- Before it connects, the worker marks the recipients `sending` and leases the message
+  for 30 minutes, renewed every 10 minutes while the attempt runs (an attempt can be
+  longer than any fixed lease). If it stops mid-send, the next worker to
+  take the message after the lease finds rows still `sending` and records them as
+  `unknown`: mailcow may already have the message, and a resend could deliver it twice.
+  At shutdown `serve` waits up to 60 seconds for a send in progress to finish.
+- Audit events `outbound.queued`, `outbound.attempt`, `outbound.interrupted`,
+  `outbound.cancelled` and `outbound.unreadable` carry the
+  size, SHA-256, attempt number and recipient counts only.
+
+Not implemented: the Station-facing transport that enqueues mail, a copy in the user's
+mailcow Sent folder (open in `docs/SYNC.md`), operator commands to release `setup` or
+`unknown` recipients, bounces to the sender, and removing finished rows.
 
 ## Station telemetry (provisional)
 
@@ -448,7 +486,7 @@ What this code does today:
 |---|---|
 | 1, no deletion by delivery, retention or Station changes | Enforced, apart from the one-time lab-data drop in migration 0015 (owner decision; it must never run against real mail). Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
 | 1, user-flagged deletion | Implemented for the Wharf's own copy (ADR-015, #25): `POST /v0/me/messages/{id}/delete-flag` flags, `DELETE` on the same path unflags, and the retention pass purges a message flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` ago (see "Keeping the Server copy"). Under ADR-027 the delete also has to reach the mailcow mailbox over Dovecot master-user IMAP (#36); that part is not implemented. |
-| 2, unsend and Sent/Outbox deletes | Not applicable yet: there is no outbound mail (#39). |
+| 2, unsend and Sent/Outbox deletes | Not applicable yet: the outbound queue (Forgejo #19) has no Station-facing transport, so no mail reaches it from a Station. |
 | 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
 | 4 to 6, tombstones | Not implemented. Tombstones travel over OCP between Stations; the Wharf never speaks OCP (ADR-025). The Wharf's part is recording the agreement and handing the tombstone to the Station. |
 

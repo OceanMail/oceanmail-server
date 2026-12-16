@@ -146,6 +146,7 @@ Existing, covering part of this note:
 | #36 | read mailcow over IMAP as the master user (first slice, read only) |
 | #38 | mailcow as the mail edge, transport to the Wharf intake |
 | #39 | Internet-bound mail to mailcow by SMTP submission |
+| Forgejo #19 | outbound queue in front of #39: sealed storage, per-recipient results, retries in the database |
 | #43 | in-process IMAP, SMTP and HTTP fakes for tests |
 | #49 | make the Wharf's stored mail copy transient |
 | #45 (PR) | encrypt stored mail at rest (then a short-lived cache) |

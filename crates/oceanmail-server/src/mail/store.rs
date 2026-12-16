@@ -25,7 +25,7 @@ pub enum MailError {
 
 /// The account's content key, creating it on first use. Runs in the
 /// caller's transaction so a new key commits with the first message.
-async fn content_key(
+pub(crate) async fn content_key(
     tx: &mut sqlx::PgConnection,
     key: &MailKey,
     account_id: Uuid,
@@ -58,7 +58,7 @@ async fn content_key(
 }
 
 /// The account's existing content key, if it has one.
-async fn existing_content_key(
+pub(crate) async fn existing_content_key(
     db: &PgPool,
     key: &MailKey,
     account_id: Uuid,

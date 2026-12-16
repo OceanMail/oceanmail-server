@@ -110,12 +110,25 @@ fn aad(label: &str, ids: &[Uuid]) -> Vec<u8> {
     a
 }
 
+fn part_aad(label: &str, account_id: Uuid, message_id: Uuid, part: u16) -> Vec<u8> {
+    let mut a = aad(label, &[account_id, message_id]);
+    a.extend_from_slice(&part.to_be_bytes());
+    a
+}
+
 /// Which sealed field of a stored message.
 #[derive(Clone, Copy)]
 pub enum Field {
     Raw,
     EnvelopeFrom,
     EnvelopeRcpt,
+    /// Outbound mail (`super::outbound`): the body, the sender, one
+    /// recipient (sealed with its index, see [`ContentKey::seal_part`]) and
+    /// one recipient's last failure text.
+    OutboundRaw,
+    OutboundFrom,
+    OutboundRcpt,
+    OutboundDetail,
 }
 
 impl Field {
@@ -124,6 +137,10 @@ impl Field {
             Self::Raw => "oceanmail mail raw v1",
             Self::EnvelopeFrom => "oceanmail mail envelope_from v1",
             Self::EnvelopeRcpt => "oceanmail mail envelope_rcpt v1",
+            Self::OutboundRaw => "oceanmail outbound raw v1",
+            Self::OutboundFrom => "oceanmail outbound envelope_from v1",
+            Self::OutboundRcpt => "oceanmail outbound rcpt v1",
+            Self::OutboundDetail => "oceanmail outbound detail v1",
         }
     }
 }
@@ -227,6 +244,39 @@ impl ContentKey {
             sealed,
         )
     }
+
+    /// [`Self::seal`] for one of several values of the same field in a
+    /// message, such as one recipient: `part` is bound too, so values cannot
+    /// be swapped between parts.
+    pub fn seal_part(
+        &self,
+        field: Field,
+        account_id: Uuid,
+        message_id: Uuid,
+        part: u16,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        seal(
+            &self.0,
+            &part_aad(field.label(), account_id, message_id, part),
+            plaintext,
+        )
+    }
+
+    pub fn open_part(
+        &self,
+        field: Field,
+        account_id: Uuid,
+        message_id: Uuid,
+        part: u16,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        open(
+            &self.0,
+            &part_aad(field.label(), account_id, message_id, part),
+            sealed,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +322,29 @@ mod tests {
             ck.seal(Field::Raw, a, m, b"Subject: hi\r\n\r\nbody")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn parts_are_bound() {
+        let wharf = MailKey::from_bytes([9; KEY_LEN]);
+        let (a, m) = (Uuid::new_v4(), Uuid::new_v4());
+        let ck = wharf
+            .content_key(a, &wharf.new_wrapped_content_key(a).unwrap())
+            .unwrap();
+        let s0 = ck
+            .seal_part(Field::OutboundRcpt, a, m, 0, b"bob@example.org")
+            .unwrap();
+        assert_eq!(
+            ck.open_part(Field::OutboundRcpt, a, m, 0, &s0).unwrap(),
+            b"bob@example.org"
+        );
+        // Another part, another field or the unindexed form does not open it.
+        assert!(ck.open_part(Field::OutboundRcpt, a, m, 1, &s0).is_err());
+        assert!(ck.open_part(Field::OutboundDetail, a, m, 0, &s0).is_err());
+        assert!(ck.open(Field::OutboundRcpt, a, m, &s0).is_err());
+        // Inbound and outbound labels differ.
+        let raw = ck.seal(Field::OutboundRaw, a, m, b"x").unwrap();
+        assert!(ck.open(Field::Raw, a, m, &raw).is_err());
     }
 
     #[test]

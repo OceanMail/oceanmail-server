@@ -1,0 +1,862 @@
+//! Outbound queue: Internet-bound mail waiting for SMTP submission to
+//! mailcow (Forgejo server #19, ADR-027). mailcow signs and relays it; the
+//! Wharf only submits, through [`super::submit`].
+//!
+//! [`enqueue`] stores one message for an account. The sender must be the
+//! account's own address (`name@<mail domain>` or a `name+tag@` sub-address,
+//! ADR-011 section 4) and the account must not be disabled. The body, the
+//! sender and every recipient are sealed with the account's content key
+//! (`super::crypto`), as stored inbound mail is. The Station-facing transport
+//! that calls [`enqueue`] is a separate step and does not exist yet.
+//!
+//! A [`Worker`] takes one due message at a time and makes **one** submission
+//! attempt for the recipients still waiting, then stores each recipient's
+//! result before anything else happens. Retries are rows in the database,
+//! not a loop in memory, so a restart loses nothing and never resends to a
+//! recipient already recorded as delivered:
+//!
+//! - delivered (mailcow took it) and rejected (5xx) are final;
+//! - deferred (4xx, or the session broke before the end of the data) is
+//!   tried again after an exponential backoff, up to
+//!   [`RetryPolicy::max_attempts`] attempts in all, then expired (final);
+//! - unknown (the whole message was sent but no reply to its end came) and
+//!   setup (relay login, TLS or a missing extension) are held for the
+//!   operator and never retried automatically;
+//! - cancelled: the account was disabled while the recipient was waiting
+//!   (final), so a disable stops mail already queued.
+//!
+//! A message that cannot be opened (sealed data or account key) is held as
+//! setup for every recipient without a final result, not retried.
+//!
+//! Before it connects, the worker marks the recipients it is about to send
+//! to as `sending` and holds a lease on the message. If the worker stops
+//! mid-send, the next worker to take the message after the lease runs out
+//! finds those rows still `sending` and records them as unknown: mailcow may
+//! already have the message, and resending could deliver it twice. An
+//! attempt can take longer than any fixed lease (up to 1000 RCPT commands,
+//! each with its own timeout, then the long wait for the reply to the end of
+//! the data, [`super::submit::FINAL_REPLY_MIN`]), so the worker renews the
+//! lease every third of its length while the attempt runs. A lease runs out
+//! only when its worker has stopped (or cannot reach the database).
+//!
+//! Audit rows carry size, SHA-256, attempt number and recipient counts only:
+//! never addresses, reply text or the body.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use super::address::recipient_account;
+use super::crypto::{ContentKey, CryptoError, Field, MailKey};
+use super::store::{MailError, content_key};
+use super::submit::{
+    Envelope, Failure, FailureClass, MAX_RECIPIENTS, RetryPolicy, Submitter, check_address,
+};
+use crate::audit;
+
+/// Backoff and attempt cap for the queue. Lab placeholders, not a decision:
+/// 1 minute doubling to 1 hour, 12 attempts (about 7 hours in all).
+pub const DEFAULT_RETRY: RetryPolicy = RetryPolicy {
+    max_attempts: 12,
+    first_delay: Duration::from_secs(60),
+    max_delay: Duration::from_secs(60 * 60),
+};
+
+/// How long a worker's lease on a message lasts without renewal. The worker
+/// renews it every third of this while an attempt runs, so it bounds how
+/// long a stopped worker's message waits before it is recorded as unknown.
+pub const DEFAULT_LEASE: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum OutboundError {
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error("no such account")]
+    NoAccount,
+    #[error("account is disabled")]
+    AccountDisabled,
+    #[error("sender is not the account's own address")]
+    NotOwnAddress,
+    #[error("invalid {what}: {reason}")]
+    Invalid {
+        what: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl From<MailError> for OutboundError {
+    fn from(e: MailError) -> Self {
+        match e {
+            MailError::Db(e) => Self::Db(e),
+            MailError::Crypto(e) => Self::Crypto(e),
+        }
+    }
+}
+
+/// Where one recipient stands. Stored as text in `outbound_recipients`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecipientStatus {
+    Pending,
+    Deferred,
+    Sending,
+    Delivered,
+    Rejected,
+    Expired,
+    Unknown,
+    Setup,
+    Cancelled,
+}
+
+impl RecipientStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Deferred => "deferred",
+            Self::Sending => "sending",
+            Self::Delivered => "delivered",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+            Self::Unknown => "unknown",
+            Self::Setup => "setup",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => Self::Pending,
+            "deferred" => Self::Deferred,
+            "sending" => Self::Sending,
+            "delivered" => Self::Delivered,
+            "rejected" => Self::Rejected,
+            "expired" => Self::Expired,
+            "unknown" => Self::Unknown,
+            "setup" => Self::Setup,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
+    /// Will a worker try this recipient again?
+    pub fn is_waiting(self) -> bool {
+        matches!(self, Self::Pending | Self::Deferred)
+    }
+}
+
+/// One outbound message as handed to [`enqueue`].
+#[derive(Clone, Copy, Debug)]
+pub struct Message<'a> {
+    /// Envelope sender: the account's own address.
+    pub from: &'a str,
+    /// Envelope recipients.
+    pub to: &'a [String],
+    /// The whole message as it will be submitted.
+    pub raw: &'a [u8],
+}
+
+/// Store one outbound message for `account_id` and queue it for
+/// submission. All or nothing. `raw` is the whole message as it will be
+/// submitted, at most `max_bytes` (the caller passes
+/// `OCEANMAIL_MAX_MESSAGE_BYTES`); `to` is deduplicated (exact match),
+/// keeping the first.
+pub async fn enqueue(
+    db: &PgPool,
+    key: &MailKey,
+    mail_domain: &str,
+    max_bytes: usize,
+    account_id: Uuid,
+    msg: Message<'_>,
+) -> Result<Uuid, OutboundError> {
+    let Message { from, to, raw } = msg;
+    let invalid = |what, reason| OutboundError::Invalid { what, reason };
+    check_address(from, "sender").map_err(|_| invalid("sender", "not an address"))?;
+    let mut rcpts: Vec<&str> = Vec::with_capacity(to.len());
+    for t in to {
+        check_address(t, "recipient").map_err(|_| invalid("recipient", "not an address"))?;
+        if !rcpts.contains(&t.as_str()) {
+            rcpts.push(t);
+        }
+    }
+    if rcpts.is_empty() || rcpts.len() > MAX_RECIPIENTS {
+        return Err(invalid("recipients", "expected 1 to 1000"));
+    }
+    if raw.len() > max_bytes {
+        return Err(invalid("message", "larger than the message size limit"));
+    }
+    let size = i32::try_from(raw.len()).map_err(|_| invalid("message", "too large"))?;
+    let sender = recipient_account(from, mail_domain).ok_or(OutboundError::NotOwnAddress)?;
+
+    let mut tx = db.begin().await?;
+    // FOR SHARE: a concurrent disable waits for this message, or this
+    // enqueue sees the account disabled.
+    let account: Option<(String, bool)> = sqlx::query_as(
+        "SELECT name, disabled_at IS NOT NULL FROM accounts WHERE id = $1 FOR SHARE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((name, disabled)) = account else {
+        return Err(OutboundError::NoAccount);
+    };
+    if disabled {
+        return Err(OutboundError::AccountDisabled);
+    }
+    if name != sender.as_str() {
+        return Err(OutboundError::NotOwnAddress);
+    }
+
+    let id = Uuid::new_v4();
+    let sha: [u8; 32] = Sha256::digest(raw).into();
+    let ck = content_key(&mut tx, key, account_id).await?;
+    let from_sealed = ck.seal(Field::OutboundFrom, account_id, id, from.as_bytes())?;
+    let raw_sealed = ck.seal(Field::OutboundRaw, account_id, id, raw)?;
+    sqlx::query(
+        "INSERT INTO outbound_messages \
+           (id, account_id, size_bytes, sha256, envelope_from_sealed, raw_sealed) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(account_id)
+    .bind(size)
+    .bind(&sha[..])
+    .bind(&from_sealed)
+    .bind(&raw_sealed)
+    .execute(&mut *tx)
+    .await?;
+    for (i, rcpt) in rcpts.iter().enumerate() {
+        // MAX_RECIPIENTS (1000) fits in a u16 and a SMALLINT.
+        let idx = i as u16;
+        let sealed = ck.seal_part(Field::OutboundRcpt, account_id, id, idx, rcpt.as_bytes())?;
+        sqlx::query(
+            "INSERT INTO outbound_recipients (message_id, idx, rcpt_sealed) VALUES ($1, $2, $3)",
+        )
+        .bind(id)
+        .bind(idx as i16)
+        .bind(&sealed)
+        .execute(&mut *tx)
+        .await?;
+    }
+    audit::record(
+        &mut *tx,
+        "mail",
+        "outbound.queued",
+        Some(&id.to_string()),
+        serde_json::json!({
+            "size": size,
+            "sha256": crate::stations::ca::hex(&sha),
+            "recipients": rcpts.len(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// How many recipients of one message ended an attempt in each state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attempt {
+    pub message_id: Uuid,
+    /// This message's attempt number, from 1. Zero when the worker only
+    /// settled the message (nothing left to send).
+    pub attempt: u32,
+    pub delivered: usize,
+    pub rejected: usize,
+    pub deferred: usize,
+    pub expired: usize,
+    pub unknown: usize,
+    pub setup: usize,
+    /// Rows a stopped worker left `sending`, now recorded as unknown.
+    pub interrupted: usize,
+    /// Waiting recipients cancelled because the account is disabled.
+    pub cancelled: usize,
+    /// Results not stored because this worker overran its lease and another
+    /// worker had already recorded those recipients as unknown.
+    pub superseded: usize,
+    /// No recipient is waiting any more.
+    pub finished: bool,
+}
+
+/// Takes due messages from the queue and submits them. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Worker {
+    db: PgPool,
+    key: MailKey,
+    submitter: Submitter,
+    policy: RetryPolicy,
+    lease: Duration,
+}
+
+/// A message this worker holds the lease on.
+struct Claimed {
+    id: Uuid,
+    account_id: Uuid,
+    from_sealed: Vec<u8>,
+    raw_sealed: Vec<u8>,
+    attempts: i32,
+}
+
+/// id, account, sealed sender, sealed body, size, SHA-256, attempts.
+type ClaimedRow = (Uuid, Uuid, Vec<u8>, Vec<u8>, i32, Vec<u8>, i32);
+/// idx, sealed address, status, attempts, reply code, sealed detail.
+type RecipientRow = (i16, Vec<u8>, String, i32, Option<i16>, Option<Vec<u8>>);
+
+struct Recipient {
+    idx: i16,
+    addr: String,
+}
+
+impl Worker {
+    pub fn new(db: PgPool, key: MailKey, submitter: Submitter) -> Self {
+        Self {
+            db,
+            key,
+            submitter,
+            policy: DEFAULT_RETRY,
+            lease: DEFAULT_LEASE,
+        }
+    }
+
+    /// Backoff and attempt cap between attempts. `max_attempts` counts every
+    /// attempt of a message, the first included.
+    pub fn with_policy(mut self, policy: RetryPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// How long a message is held during one attempt; see the module notes.
+    pub fn with_lease(mut self, lease: Duration) -> Self {
+        self.lease = lease;
+        self
+    }
+
+    /// Take one due message, if any, and make one attempt for it.
+    pub async fn run_once(&self) -> Result<Option<Attempt>, OutboundError> {
+        let mut tx = self.db.begin().await?;
+        let claimed: Option<ClaimedRow> = sqlx::query_as(
+            "UPDATE outbound_messages \
+             SET lease_until = now() + make_interval(secs => $1) \
+             WHERE id = ( \
+               SELECT id FROM outbound_messages \
+               WHERE finished_at IS NULL AND next_attempt_at <= now() \
+                 AND (lease_until IS NULL OR lease_until <= now()) \
+               ORDER BY next_attempt_at, queued_at \
+               LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             RETURNING id, account_id, envelope_from_sealed, raw_sealed, size_bytes, sha256, \
+               attempts",
+        )
+        .bind(self.lease.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, account_id, from_sealed, raw_sealed, size, sha, attempts)) = claimed else {
+            return Ok(None);
+        };
+        // Commit the lease on its own: if anything below fails, this message
+        // stays held until the lease passes and the next pass takes another
+        // one, so one bad message cannot stall the queue.
+        tx.commit().await?;
+        let audit_base = AuditBase {
+            id,
+            size,
+            sha256: crate::stations::ca::hex(&sha),
+        };
+        let claimed = Claimed {
+            id,
+            account_id,
+            from_sealed,
+            raw_sealed,
+            attempts,
+        };
+        match self.attempt(&claimed, &audit_base).await {
+            // The message, or the account key, cannot be opened. Retrying
+            // will not help: hold it for the operator.
+            Err(OutboundError::Crypto(e)) => {
+                tracing::warn!(message = %id, "outbound message cannot be opened: {e}");
+                Ok(Some(hold_unreadable(&self.db, &audit_base).await?))
+            }
+            other => other.map(Some),
+        }
+    }
+
+    async fn attempt(&self, c: &Claimed, audit_base: &AuditBase) -> Result<Attempt, OutboundError> {
+        let Claimed {
+            id,
+            account_id,
+            ref from_sealed,
+            ref raw_sealed,
+            attempts,
+        } = *c;
+        let mut tx = self.db.begin().await?;
+        let ck = content_key(&mut tx, &self.key, account_id).await?;
+        let mut report = Attempt {
+            message_id: id,
+            ..Attempt::default()
+        };
+
+        // A worker that stopped mid-send left these. mailcow may have the
+        // message for them: never resend.
+        let stale = sqlx::query(
+            "UPDATE outbound_recipients SET status = 'unknown', reply_code = NULL, \
+               detail_sealed = NULL, updated_at = now() \
+             WHERE message_id = $1 AND status = 'sending'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        report.interrupted = stale as usize;
+        report.unknown = report.interrupted;
+        if stale > 0 {
+            audit_base
+                .record(
+                    &mut tx,
+                    "outbound.interrupted",
+                    serde_json::json!({ "unknown": stale }),
+                )
+                .await?;
+        }
+
+        // A disabled account sends nothing more: what is still waiting is
+        // cancelled (final), so an abuse disable stops queued mail too.
+        let disabled: bool =
+            sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM accounts WHERE id = $1")
+                .bind(account_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if disabled {
+            let n = sqlx::query(
+                "UPDATE outbound_recipients SET status = 'cancelled', updated_at = now() \
+                 WHERE message_id = $1 AND status IN ('pending', 'deferred')",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            report.cancelled = n as usize;
+            if n > 0 {
+                audit_base
+                    .record(
+                        &mut tx,
+                        "outbound.cancelled",
+                        serde_json::json!({ "cancelled": n, "reason": "account_disabled" }),
+                    )
+                    .await?;
+            }
+        }
+
+        let rows: Vec<(i16, Vec<u8>)> = sqlx::query_as(
+            "SELECT idx, rcpt_sealed FROM outbound_recipients \
+             WHERE message_id = $1 AND status IN ('pending', 'deferred') ORDER BY idx",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            finish(&mut tx, id).await?;
+            tx.commit().await?;
+            report.finished = true;
+            return Ok(report);
+        }
+        let mut waiting = Vec::with_capacity(rows.len());
+        for (idx, sealed) in rows {
+            let addr = open_text(&ck, Field::OutboundRcpt, account_id, id, idx, &sealed)?;
+            waiting.push(Recipient { idx, addr });
+        }
+        let from = String::from_utf8(ck.open(Field::OutboundFrom, account_id, id, from_sealed)?)
+            .map_err(|_| CryptoError::Open)?;
+        let raw = ck.open(Field::OutboundRaw, account_id, id, raw_sealed)?;
+
+        let attempt = attempts + 1;
+        sqlx::query("UPDATE outbound_messages SET attempts = $2 WHERE id = $1")
+            .bind(id)
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE outbound_recipients SET status = 'sending', attempts = attempts + 1, \
+               updated_at = now() \
+             WHERE message_id = $1 AND status IN ('pending', 'deferred')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        // The `sending` marks must be durable before any byte goes out.
+        tx.commit().await?;
+
+        // One attempt; the backoff between attempts is in the database.
+        let envelope = Envelope {
+            from,
+            to: waiting.iter().map(|r| r.addr.clone()).collect(),
+        };
+        let one = RetryPolicy {
+            max_attempts: 1,
+            ..self.policy
+        };
+        let outcome = {
+            let send = self.submitter.submit_with_retry(&envelope, &raw, one);
+            tokio::pin!(send);
+            let mut renew = tokio::time::interval(self.lease / 3);
+            renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            renew.tick().await; // the first tick is immediate
+            loop {
+                tokio::select! {
+                    o = &mut send => break o,
+                    _ = renew.tick() => self.renew_lease(id).await,
+                }
+            }
+        };
+
+        let last = u32::try_from(attempt).unwrap_or(u32::MAX) >= self.policy.max_attempts.max(1);
+        let mut result: HashMap<&str, (RecipientStatus, Option<&Failure>)> = HashMap::new();
+        for to in &outcome.delivered {
+            result.insert(to, (RecipientStatus::Delivered, None));
+        }
+        for (to, f) in &outcome.failed {
+            result.insert(to, (RecipientStatus::Rejected, Some(f)));
+        }
+        for (to, f) in &outcome.pending {
+            let status = match f.class {
+                FailureClass::Temporary if last => RecipientStatus::Expired,
+                FailureClass::Temporary => RecipientStatus::Deferred,
+                // Only `failed` carries permanent failures; treat a stray one
+                // the same way.
+                FailureClass::Permanent => RecipientStatus::Rejected,
+                FailureClass::Setup => RecipientStatus::Setup,
+                FailureClass::Unknown => RecipientStatus::Unknown,
+            };
+            result.insert(to, (status, Some(f)));
+        }
+
+        let mut tx = self.db.begin().await?;
+        for r in &waiting {
+            // Every recipient sent is in the outcome. If one is missing, the
+            // attempt's result for it is not known: hold it.
+            let (status, failure) = result
+                .get(r.addr.as_str())
+                .copied()
+                .unwrap_or((RecipientStatus::Unknown, None));
+            let code = failure
+                .and_then(|f| f.reply.as_ref())
+                .map(|r| r.code as i16);
+            let detail = match failure {
+                Some(f) => Some(ck.seal_part(
+                    Field::OutboundDetail,
+                    account_id,
+                    id,
+                    r.idx as u16,
+                    f.text.as_bytes(),
+                )?),
+                None => None,
+            };
+            // Only rows still `sending`: if this worker overran its lease and
+            // another worker has recorded them as unknown, that stands.
+            let stored = sqlx::query(
+                "UPDATE outbound_recipients SET status = $3, reply_code = $4, \
+                   detail_sealed = $5, updated_at = now() \
+                 WHERE message_id = $1 AND idx = $2 AND status = 'sending'",
+            )
+            .bind(id)
+            .bind(r.idx)
+            .bind(status.as_str())
+            .bind(code)
+            .bind(detail)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if stored == 0 {
+                report.superseded += 1;
+                continue;
+            }
+            match status {
+                RecipientStatus::Delivered => report.delivered += 1,
+                RecipientStatus::Rejected => report.rejected += 1,
+                RecipientStatus::Deferred => report.deferred += 1,
+                RecipientStatus::Expired => report.expired += 1,
+                RecipientStatus::Unknown => report.unknown += 1,
+                RecipientStatus::Setup => report.setup += 1,
+                _ => unreachable!("not an attempt result"),
+            }
+        }
+        if report.deferred > 0 {
+            let delay = backoff(&self.policy, attempt);
+            sqlx::query(
+                "UPDATE outbound_messages SET lease_until = NULL, \
+                   next_attempt_at = now() + make_interval(secs => $2) \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(delay.as_secs_f64())
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            finish(&mut tx, id).await?;
+            report.finished = true;
+        }
+        report.attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
+        audit_base
+            .record(
+                &mut tx,
+                "outbound.attempt",
+                serde_json::json!({
+                    "attempt": attempt,
+                    "recipients": waiting.len(),
+                    "delivered": report.delivered,
+                    "rejected": report.rejected,
+                    "deferred": report.deferred,
+                    "expired": report.expired,
+                    "unknown": report.unknown - report.interrupted,
+                    "setup": report.setup,
+                    "superseded": report.superseded,
+                }),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Extend this worker's lease on `id` while an attempt runs. Only a lease
+    /// that has not run out is extended: once it has, another worker may own
+    /// the message. A failure is logged; the attempt goes on, and if the
+    /// lease is lost its results are counted as superseded.
+    async fn renew_lease(&self, id: Uuid) {
+        let r = sqlx::query(
+            "UPDATE outbound_messages SET lease_until = now() + make_interval(secs => $2) \
+             WHERE id = $1 AND finished_at IS NULL AND lease_until > now()",
+        )
+        .bind(id)
+        .bind(self.lease.as_secs_f64())
+        .execute(&self.db)
+        .await;
+        match r {
+            Ok(r) if r.rows_affected() == 1 => {}
+            Ok(_) => tracing::warn!(message = %id, "outbound lease lost during a send"),
+            Err(e) => tracing::warn!(message = %id, "outbound lease renewal failed: {e}"),
+        }
+    }
+
+    /// [`Self::run_once`] until no message is due. Returns the attempts.
+    pub async fn drain(&self) -> Result<Vec<Attempt>, OutboundError> {
+        let mut done = Vec::new();
+        while let Some(a) = self.run_once().await? {
+            done.push(a);
+        }
+        Ok(done)
+    }
+
+    /// Drain the queue every `interval` until `stop` turns true. Errors are
+    /// logged and the loop goes on.
+    pub async fn run(self, interval: Duration, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = stop.wait_for(|v| *v) => return,
+            }
+            loop {
+                match self.run_once().await {
+                    Ok(Some(a)) => {
+                        if a.unknown > 0 || a.setup > 0 {
+                            tracing::warn!(
+                                message = %a.message_id,
+                                unknown = a.unknown,
+                                setup = a.setup,
+                                "outbound mail held for the operator"
+                            );
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!("outbound queue: {e}");
+                        break;
+                    }
+                }
+                if *stop.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// One recipient's stored state, for the operator and for tests. The
+/// address and failure text are opened with the account's key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipientState {
+    pub address: String,
+    pub status: RecipientStatus,
+    pub attempts: i32,
+    pub reply_code: Option<i16>,
+    pub detail: Option<String>,
+}
+
+/// The recipients of one outbound message, in envelope order.
+pub async fn recipients(
+    db: &PgPool,
+    key: &MailKey,
+    message_id: Uuid,
+) -> Result<Vec<RecipientState>, OutboundError> {
+    let account_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM outbound_messages WHERE id = $1")
+            .bind(message_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(account_id) = account_id else {
+        return Ok(Vec::new());
+    };
+    let mut conn = db.acquire().await?;
+    let ck = content_key(&mut conn, key, account_id).await?;
+    let rows: Vec<RecipientRow> = sqlx::query_as(
+        "SELECT idx, rcpt_sealed, status, attempts, reply_code, detail_sealed \
+         FROM outbound_recipients WHERE message_id = $1 ORDER BY idx",
+    )
+    .bind(message_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, rcpt, status, attempts, reply_code, detail) in rows {
+        out.push(RecipientState {
+            address: open_text(&ck, Field::OutboundRcpt, account_id, message_id, idx, &rcpt)?,
+            status: RecipientStatus::parse(&status).ok_or(CryptoError::Open)?,
+            attempts,
+            reply_code,
+            detail: match detail {
+                Some(d) => Some(open_text(
+                    &ck,
+                    Field::OutboundDetail,
+                    account_id,
+                    message_id,
+                    idx,
+                    &d,
+                )?),
+                None => None,
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn open_text(
+    ck: &ContentKey,
+    field: Field,
+    account_id: Uuid,
+    message_id: Uuid,
+    idx: i16,
+    sealed: &[u8],
+) -> Result<String, CryptoError> {
+    let part = u16::try_from(idx).map_err(|_| CryptoError::Open)?;
+    let bytes = ck.open_part(field, account_id, message_id, part, sealed)?;
+    String::from_utf8(bytes).map_err(|_| CryptoError::Open)
+}
+
+/// The wait after attempt `attempt` (from 1): `first_delay`, doubling, at
+/// most `max_delay`.
+fn backoff(policy: &RetryPolicy, attempt: i32) -> Duration {
+    let doublings = u32::try_from(attempt.saturating_sub(1))
+        .unwrap_or(0)
+        .min(30);
+    policy
+        .first_delay
+        .saturating_mul(1u32 << doublings)
+        .min(policy.max_delay)
+}
+
+/// A message that cannot be opened: hold every recipient that has not had a
+/// final result as `setup`, for the operator, and stop taking the message.
+async fn hold_unreadable(db: &PgPool, audit_base: &AuditBase) -> Result<Attempt, OutboundError> {
+    let mut tx = db.begin().await?;
+    let held = sqlx::query(
+        "UPDATE outbound_recipients SET status = 'setup', updated_at = now() \
+         WHERE message_id = $1 AND status IN ('pending', 'deferred', 'sending')",
+    )
+    .bind(audit_base.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    finish(&mut tx, audit_base.id).await?;
+    audit_base
+        .record(
+            &mut tx,
+            "outbound.unreadable",
+            serde_json::json!({ "setup": held }),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(Attempt {
+        message_id: audit_base.id,
+        setup: held as usize,
+        finished: true,
+        ..Attempt::default()
+    })
+}
+
+async fn finish(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = NULL, finished_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+struct AuditBase {
+    id: Uuid,
+    size: i32,
+    sha256: String,
+}
+
+impl AuditBase {
+    async fn record(
+        &self,
+        conn: &mut PgConnection,
+        action: &str,
+        extra: serde_json::Value,
+    ) -> Result<(), sqlx::Error> {
+        let mut detail = serde_json::json!({ "size": self.size, "sha256": self.sha256 });
+        if let (Some(d), serde_json::Value::Object(e)) = (detail.as_object_mut(), extra) {
+            d.extend(e);
+        }
+        audit::record(conn, "mail", action, Some(&self.id.to_string()), detail).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_to_the_cap() {
+        let p = RetryPolicy {
+            max_attempts: 10,
+            first_delay: Duration::from_secs(60),
+            max_delay: Duration::from_secs(600),
+        };
+        let secs: Vec<u64> = (1..=6).map(|a| backoff(&p, a).as_secs()).collect();
+        assert_eq!(secs, [60, 120, 240, 480, 600, 600]);
+        assert_eq!(backoff(&p, 1000).as_secs(), 600);
+    }
+
+    #[test]
+    fn status_round_trip() {
+        for s in [
+            RecipientStatus::Pending,
+            RecipientStatus::Deferred,
+            RecipientStatus::Sending,
+            RecipientStatus::Delivered,
+            RecipientStatus::Rejected,
+            RecipientStatus::Expired,
+            RecipientStatus::Unknown,
+            RecipientStatus::Setup,
+            RecipientStatus::Cancelled,
+        ] {
+            assert_eq!(RecipientStatus::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(RecipientStatus::parse("queued"), None);
+    }
+}
