@@ -380,7 +380,12 @@ Nothing is removed from the mailbox until the user flags that message for deleti
 - `mailbox_messages.account_id` is `ON DELETE RESTRICT`: an account cannot be deleted while
   it still has mail.
 - Audit events `message.delete_flagged`, `message.delete_unflagged` and `message.purged`
-  carry the message id and account id only.
+  carry the message id and account id. `message.purged` also keeps the Station queue rows
+  that the delete removes (`deliveries`: Station id, status, and the cancel reason and time
+  of a cancelled row), read under lock before the delete.
+- The queue fill on a grant confirmation locks the mailbox rows it selects `FOR KEY SHARE`,
+  so a purge of the same message either waits for the confirmation or makes the fill skip
+  the deleted message. It never fails the confirmation.
 
 Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
 ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
