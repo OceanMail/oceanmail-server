@@ -387,3 +387,197 @@ async fn mail_during_confirmation_is_queued_when_confirmation_commits_last(pool:
     assert_eq!(q.len(), 1, "the message is queued for the Station");
     assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
 }
+
+/// Wait until some other session is blocked on a row lock.
+async fn wait_for_lock_waiter(pool: &PgPool) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session ever waited on a lock");
+}
+
+async fn purge_events(pool: &PgPool) -> Vec<(Option<String>, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT subject, detail FROM audit_events \
+         WHERE domain = 'mail' AND action = 'message.purged' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Server #108, part 1: a purge that deletes a message while a grant
+/// confirmation fills the queue does not roll the confirmation back. The
+/// fill waits for the purge, then skips the deleted message; before the fix
+/// its insert failed the queue foreign key and the confirmation failed.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_purge_racing_a_confirmation_does_not_roll_it_back(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let ids = deliver(&pool, bob, 2).await;
+    home::station_event(
+        &pool,
+        a,
+        Uuid::new_v4(),
+        "bob",
+        EventKind::Joined,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+
+    // A purge has deleted the first message and not yet committed.
+    let mut purge = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM mailbox_messages WHERE id = $1")
+        .bind(ids[0])
+        .execute(&mut *purge)
+        .await
+        .unwrap();
+
+    // The confirmation's fill selects the account's mail meanwhile.
+    let confirm = tokio::spawn({
+        let pool = pool.clone();
+        async move { home::confirm(&pool, bob, "kd7aaa").await }
+    });
+    wait_for_lock_waiter(&pool).await;
+    purge.commit().await.unwrap();
+
+    confirm
+        .await
+        .unwrap()
+        .expect("the confirmation survives the purge");
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "only the message that still exists is queued");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[1], "queued"));
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM account_station_grants WHERE account_id = $1 AND station_id = $2",
+    )
+    .bind(bob)
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "active");
+}
+
+/// The other order: a fill that holds the message makes the purge skip it
+/// for that pass, and a later pass removes it with the new queue row on
+/// record.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_purge_skips_a_message_a_fill_holds(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let ids = deliver(&pool, bob, 1).await;
+    mail::flag_delete(&pool, bob, ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let later = OffsetDateTime::now_utc() + time::Duration::days(365);
+
+    let mut fill = pool.begin().await.unwrap();
+    assert_eq!(
+        oceanmail_server::mail::queue::fill(&mut fill, bob, a)
+            .await
+            .unwrap(),
+        1
+    );
+    let purged = mail::purge_flagged(&pool, time::Duration::days(1), later, 10)
+        .await
+        .unwrap();
+    assert_eq!(purged, 0, "the message is locked by the fill");
+    fill.commit().await.unwrap();
+
+    let purged = mail::purge_flagged(&pool, time::Duration::days(1), later, 10)
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+    let events = purge_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["deliveries"][0]["station_id"], a.to_string());
+    assert_eq!(events[0].1["deliveries"][0]["status"], "queued");
+}
+
+/// Server #108, part 2: the purge event keeps each Station delivery that
+/// the delete cascades away, with the cancellation reason and time.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn the_purge_event_records_the_station_deliveries(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let b = approve(&pool, &ca.ca, "kd7bbb").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    grant(&pool, b, "bob", bob, "kd7bbb").await;
+    let ids = deliver(&pool, bob, 2).await;
+    home::station_event(
+        &pool,
+        b,
+        Uuid::new_v4(),
+        "bob",
+        EventKind::Departed,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let cancelled_at: OffsetDateTime = sqlx::query_scalar(
+        "SELECT cancelled_at FROM station_delivery_queue WHERE message_id = $1 AND station_id = $2",
+    )
+    .bind(ids[0])
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    mail::flag_delete(&pool, bob, ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let later = OffsetDateTime::now_utc() + time::Duration::days(365);
+    let purged = mail::purge_flagged(&pool, time::Duration::days(1), later, 10)
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+
+    let events = purge_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    let (subject, detail) = &events[0];
+    assert_eq!(subject.as_deref(), Some(ids[0].to_string().as_str()));
+    assert_eq!(detail["account_id"], bob.to_string());
+    let mut want = vec![
+        serde_json::json!({
+            "station_id": a, "status": "queued",
+            "cancel_reason": null, "cancelled_at": null,
+        }),
+        serde_json::json!({
+            "station_id": b, "status": "cancelled",
+            "cancel_reason": "departed", "cancelled_at": cancelled_at.unix_timestamp(),
+        }),
+    ];
+    want.sort_by_key(|d| d["station_id"].as_str().unwrap().to_string());
+    assert_eq!(detail["deliveries"], serde_json::Value::Array(want));
+
+    // The other message and its queue rows are untouched.
+    assert_eq!(queue(&pool, a).await.len(), 1);
+    assert_eq!(queue(&pool, b).await.len(), 1);
+    assert_eq!(queue(&pool, a).await[0].0, ids[1]);
+}
