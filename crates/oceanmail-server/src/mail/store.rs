@@ -325,10 +325,21 @@ pub async fn unflag_delete(db: &PgPool, account_id: Uuid, id: Uuid) -> Result<bo
     Ok(true)
 }
 
+/// A Station queue row as the purge records it: message, Station, status,
+/// cancel reason and cancel time.
+type PurgedDelivery = (Uuid, Uuid, String, Option<String>, Option<OffsetDateTime>);
+
 /// Delete messages the user flagged at least `after` before `now`, at most
-/// `batch` per statement, with their Station queue rows. Unflagged messages
+/// `batch` per transaction, with their Station queue rows. Unflagged messages
 /// are never touched. Records one non-content `message.purged` audit event
 /// per message. Returns how many were removed.
+///
+/// The delete cascades to the message's Station queue rows, so the event
+/// keeps them first (server #108): each Station, its status and, for a
+/// cancelled row, the reason and time. The messages are locked before the
+/// queue rows are read, and the queue rows are locked too, so a concurrent
+/// fill (which takes `FOR KEY SHARE` on the message) or cancellation cannot
+/// change them between the read and the delete.
 pub async fn purge_flagged(
     db: &PgPool,
     after: Duration,
@@ -339,25 +350,49 @@ pub async fn purge_flagged(
     let mut total = 0;
     loop {
         let mut tx = db.begin().await?;
-        let purged: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "DELETE FROM mailbox_messages WHERE id IN ( \
-               SELECT id FROM mailbox_messages \
-               WHERE delete_flagged_at IS NOT NULL AND delete_flagged_at <= $1 \
-               LIMIT $2 FOR UPDATE SKIP LOCKED) \
-             AND delete_flagged_at IS NOT NULL \
-             RETURNING id, account_id",
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM mailbox_messages \
+             WHERE delete_flagged_at IS NOT NULL AND delete_flagged_at <= $1 \
+             ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
         )
         .bind(cutoff)
         .bind(batch)
         .fetch_all(&mut *tx)
         .await?;
+        let deliveries: Vec<PurgedDelivery> = sqlx::query_as(
+            "SELECT message_id, station_id, status, cancel_reason, cancelled_at \
+                 FROM station_delivery_queue WHERE message_id = ANY($1) \
+                 ORDER BY message_id, station_id FOR UPDATE",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let purged: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "DELETE FROM mailbox_messages WHERE id = ANY($1) \
+             RETURNING id, account_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
         for (id, account_id) in &purged {
+            let stations: Vec<serde_json::Value> = deliveries
+                .iter()
+                .filter(|d| d.0 == *id)
+                .map(|(_, station_id, status, reason, at)| {
+                    serde_json::json!({
+                        "station_id": station_id,
+                        "status": status,
+                        "cancel_reason": reason,
+                        "cancelled_at": at.map(|t| t.unix_timestamp()),
+                    })
+                })
+                .collect();
             audit::record(
                 &mut *tx,
                 "mail",
                 "message.purged",
                 Some(&id.to_string()),
-                serde_json::json!({ "account_id": account_id }),
+                serde_json::json!({ "account_id": account_id, "deliveries": stations }),
             )
             .await?;
         }

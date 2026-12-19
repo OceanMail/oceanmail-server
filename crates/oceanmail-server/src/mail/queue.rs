@@ -65,6 +65,12 @@ pub async fn cancel(
 /// Queue the account's mail received within the Station's fill window for
 /// that Station. Nothing for a disabled Station. Returns how many rows were
 /// queued (new, or cancelled before and queued again).
+///
+/// The selected mailbox rows are locked `FOR KEY SHARE` (server #108). A
+/// retention purge of the same message then waits for this transaction, or
+/// this one waits for the purge and skips the deleted row. Without the lock a
+/// purge that commits between the select and the insert fails the queue
+/// foreign key, and the grant confirmation around it rolls back.
 pub async fn fill(
     conn: &mut PgConnection,
     account_id: Uuid,
@@ -76,6 +82,7 @@ pub async fn fill(
          JOIN stations s ON s.id = $2 AND s.disabled_at IS NULL \
          WHERE m.account_id = $1 \
            AND m.received_at >= now() - make_interval(days => s.fill_window_days) \
+         FOR KEY SHARE OF m \
          ON CONFLICT (message_id, station_id) DO UPDATE \
            SET status = 'queued', queued_at = now(), cancelled_at = NULL, cancel_reason = NULL \
            WHERE station_delivery_queue.status = 'cancelled'",
