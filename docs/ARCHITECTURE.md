@@ -354,6 +354,18 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   SHA-256 stay in clear for audit and quotas. `serve` refuses to start without the key file,
   and the file must be owner-only. `oceanmail-server mail-key init` writes a new key and never
   overwrites one. Losing the key loses the stored mail.
+- Each wrapped account key is stored with `mail_key_id`, the id of the mail key that wrapped
+  it (#51): the first 8 bytes of the SHA-256 of a key-check value (32 zero bytes sealed
+  under the mail key with a fixed nonce and label), never the key itself. The id is checked
+  before every unwrap, so a row wrapped under another mail key is refused with an error and
+  log line naming both ids, and a later rotation or move to other custody (Q25) can tell
+  which key opens which row. Rows from before migration 0017 have no id; it is filled in
+  the first time the loaded key unwraps them. Rotation itself is not implemented.
+- `GET /v0/me/messages` leaves out a message whose sealed envelope does not open (damaged,
+  or sealed under another key) and logs it at `error` with the account and message ids
+  only, so one bad row cannot hide the rest of the mailbox. `GET .../raw` for that message
+  keeps failing (`503`). If the account key itself does not open, the whole list still
+  fails, since no message could be read.
 - **The mail key on disk is lab-only key custody** (Q25, ADR-027 decision 3). It is not
   production security readiness; production custody waits on the key-management decision.
   Migration 0015 deleted the rows stored in clear before this change.

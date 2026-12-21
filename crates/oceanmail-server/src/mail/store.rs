@@ -23,6 +23,46 @@ pub enum MailError {
     Crypto(#[from] CryptoError),
 }
 
+type WrappedRow = (Vec<u8>, Option<Vec<u8>>);
+
+const SELECT_WRAPPED: &str =
+    "SELECT wrapped_key, mail_key_id FROM account_mail_keys WHERE account_id = $1";
+
+/// Unwrap a stored account key, checking first that the loaded mail key is
+/// the one that wrapped it (server #51). A row from before migration 0017
+/// has no id: it is unwrapped, and on success the loaded key's id is stored.
+async fn unwrap_account_key(
+    conn: &mut sqlx::PgConnection,
+    key: &MailKey,
+    account_id: Uuid,
+    (wrapped, stored_id): WrappedRow,
+) -> Result<ContentKey, MailError> {
+    if let Some(stored) = &stored_id
+        && let Err(e) = key.check_key_id(stored)
+    {
+        tracing::error!(%account_id, error = %e, "account mail key wrapped under another mail key");
+        return Err(e.into());
+    }
+    let ck = key.content_key(account_id, &wrapped).inspect_err(|_| {
+        tracing::error!(
+            %account_id,
+            mail_key_id = %key.key_id_hex(),
+            "account mail key does not open under the loaded mail key"
+        );
+    })?;
+    if stored_id.is_none() {
+        sqlx::query(
+            "UPDATE account_mail_keys SET mail_key_id = $2 \
+             WHERE account_id = $1 AND mail_key_id IS NULL",
+        )
+        .bind(account_id)
+        .bind(&key.key_id()[..])
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(ck)
+}
+
 /// The account's content key, creating it on first use. Runs in the
 /// caller's transaction so a new key commits with the first message.
 pub(crate) async fn content_key(
@@ -30,31 +70,30 @@ pub(crate) async fn content_key(
     key: &MailKey,
     account_id: Uuid,
 ) -> Result<ContentKey, MailError> {
-    let existing: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT wrapped_key FROM account_mail_keys WHERE account_id = $1")
-            .bind(account_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if let Some(wrapped) = existing {
-        return Ok(key.content_key(account_id, &wrapped)?);
+    let existing: Option<WrappedRow> = sqlx::query_as(SELECT_WRAPPED)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(row) = existing {
+        return unwrap_account_key(tx, key, account_id, row).await;
     }
     // First mail for this account. A concurrent first delivery may insert
     // too; ON CONFLICT keeps one key and both read it back.
     let fresh = key.new_wrapped_content_key(account_id)?;
     sqlx::query(
-        "INSERT INTO account_mail_keys (account_id, wrapped_key) VALUES ($1, $2) \
-         ON CONFLICT (account_id) DO NOTHING",
+        "INSERT INTO account_mail_keys (account_id, wrapped_key, mail_key_id) \
+         VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING",
     )
     .bind(account_id)
     .bind(&fresh)
+    .bind(&key.key_id()[..])
     .execute(&mut *tx)
     .await?;
-    let wrapped: Vec<u8> =
-        sqlx::query_scalar("SELECT wrapped_key FROM account_mail_keys WHERE account_id = $1")
-            .bind(account_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    Ok(key.content_key(account_id, &wrapped)?)
+    let row: WrappedRow = sqlx::query_as(SELECT_WRAPPED)
+        .bind(account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    unwrap_account_key(tx, key, account_id, row).await
 }
 
 /// The account's existing content key, if it has one.
@@ -63,14 +102,16 @@ pub(crate) async fn existing_content_key(
     key: &MailKey,
     account_id: Uuid,
 ) -> Result<Option<ContentKey>, MailError> {
-    let wrapped: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT wrapped_key FROM account_mail_keys WHERE account_id = $1")
-            .bind(account_id)
-            .fetch_optional(db)
-            .await?;
-    match wrapped {
+    let mut conn = db.acquire().await?;
+    let row: Option<WrappedRow> = sqlx::query_as(SELECT_WRAPPED)
+        .bind(account_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    match row {
         None => Ok(None),
-        Some(w) => Ok(Some(key.content_key(account_id, &w)?)),
+        Some(row) => Ok(Some(
+            unwrap_account_key(&mut conn, key, account_id, row).await?,
+        )),
     }
 }
 
@@ -189,6 +230,11 @@ pub struct MessageSummary {
     pub queued_for: Vec<String>,
 }
 
+/// The account's newest `limit` messages. A message whose sealed envelope
+/// does not open (damaged, or sealed under another key) is left out and
+/// logged at `error` with ids only, so it cannot hide the rest of the
+/// mailbox (server #51); `raw` for it keeps failing. A wrong or missing
+/// account key still fails the whole call, since then no message opens.
 pub async fn list(
     db: &PgPool,
     key: &MailKey,
@@ -213,11 +259,23 @@ pub async fn list(
     .bind(limit)
     .fetch_all(db)
     .await?;
-    rows.into_iter()
-        .map(
+    Ok(rows
+        .into_iter()
+        .filter_map(
             |(id, received_at, source, from_sealed, size_bytes, sha, flagged, queued_for)| {
-                let from = ck.open(Field::EnvelopeFrom, account_id, id, &from_sealed)?;
-                Ok(MessageSummary {
+                let from = match ck.open(Field::EnvelopeFrom, account_id, id, &from_sealed) {
+                    Ok(from) => from,
+                    Err(e) => {
+                        tracing::error!(
+                            %account_id,
+                            message_id = %id,
+                            error = %e,
+                            "stored message does not open; left out of the list"
+                        );
+                        return None;
+                    }
+                };
+                Some(MessageSummary {
                     id,
                     received_at,
                     source,
@@ -229,7 +287,7 @@ pub async fn list(
                 })
             },
         )
-        .collect()
+        .collect())
 }
 
 /// The raw message, only if it belongs to `account_id`.
