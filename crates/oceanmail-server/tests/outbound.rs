@@ -33,6 +33,16 @@ const FAST: RetryPolicy = RetryPolicy {
     max_delay: Duration::from_millis(50),
 };
 
+/// A backoff no test outlives, for checks that a deferred message is *not*
+/// due yet. With `FAST`, such a check races 50 ms of wall-clock time and
+/// fails on a slow runner (#118); tests that need the wait to pass move
+/// `next_attempt_at` instead of sleeping.
+const SLOW: RetryPolicy = RetryPolicy {
+    max_attempts: 3,
+    first_delay: Duration::from_secs(3600),
+    max_delay: Duration::from_secs(3600),
+};
+
 fn key() -> MailKey {
     MailKey::from_bytes([7; 32])
 }
@@ -170,7 +180,13 @@ async fn deferred_then_delivered_without_resending_to_the_delivered(pool: PgPool
     let a = alice(&pool).await;
     let id = enqueue(&pool, a, &["bob@example.org", "carol@example.net"]).await;
 
-    let first = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
+    // SLOW: the "not due yet" check below must not race the backoff (#118).
+    let first = worker(&pool, &smtp)
+        .with_policy(SLOW)
+        .run_once()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (first.delivered, first.deferred, first.finished),
         (1, 1, false)
@@ -179,12 +195,17 @@ async fn deferred_then_delivered_without_resending_to_the_delivered(pool: PgPool
     assert_eq!(s[1].status, RecipientStatus::Deferred);
     assert_eq!(s[1].reply_code, Some(451));
     assert!(s[1].detail.as_deref().unwrap().contains("try later"));
-    // Not due until the backoff has passed.
+    // Not due until the backoff has passed: the backoff is stored with the
+    // message, so a restarted worker waits too.
     assert!(worker(&pool, &smtp).run_once().await.unwrap().is_none());
 
     // A restarted worker after the backoff: only the deferred recipient.
     smtp.accept_rcpt("carol@example.net");
-    past_backoff().await;
+    sqlx::query("UPDATE outbound_messages SET next_attempt_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let second = worker(&pool, &smtp).run_once().await.unwrap().unwrap();
     assert_eq!(
         (second.attempt, second.delivered, second.finished),
