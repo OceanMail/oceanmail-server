@@ -342,12 +342,12 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   and the file must be owner-only. `oceanmail-server mail-key init` writes a new key and never
   overwrites one. Losing the key loses the stored mail.
 - Each wrapped account key is stored with `mail_key_id`, the id of the mail key that wrapped
-  it (#51): the first 8 bytes of the SHA-256 of a key-check value (32 zero bytes sealed
-  under the mail key with a fixed nonce and label), never the key itself. The id is checked
+  it (#51): the first 8 bytes of HMAC-SHA256 keyed with the mail key over a fixed label
+  (#114), never the key itself, and the AES-GCM key has no other role. The id is checked
   before every unwrap, so a row wrapped under another mail key is refused with an error and
   log line naming both ids, and a later rotation or move to other custody (Q25) can tell
-  which key opens which row. Rows from before migration 0017 have no id; it is filled in
-  the first time the loaded key unwraps them. Rotation itself is not implemented.
+  which key opens which row. Rows from before migration 0017 have no id, and 0021 cleared
+  the ids of the earlier form; either is filled in the first time the loaded key unwraps the row. Rotation itself is not implemented.
 - `mail::store::list` leaves out a message whose sealed envelope does not open (damaged,
   or sealed under another key) and logs it at `error` with the account and message ids
   only, so one bad row cannot hide the rest of the mailbox. `mail::store::raw` for that
