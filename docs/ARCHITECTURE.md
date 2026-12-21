@@ -202,6 +202,10 @@ Station                                   Server (Station listener, TLS 1.3)
   A TCP-only probe (a load balancer or port check that connects and closes) is one of these:
   it logs `TLS handshake failed` with `reason="tls handshake eof"`. Point health checks at
   `GET /healthz` over TLS instead, or expect these lines.
+- **Handshake limits:** at most 64 TLS handshakes run at once, each for at most 10 s, and
+  at most 8 of them from one source (an IPv4 address or an IPv6 /64). A connection over the
+  per-source limit is closed at once and logged as `TLS handshake failed` with
+  `reason="too many handshakes in progress from this source"`.
 - **Registration** needs no client certificate. The call sign must be a valid Station name
   (call sign or ADR-011 interim Grid name). The CSR's self-signature is verified; only its
   public key is used. At most 1000 requests may be pending (then `503`). Each source address
