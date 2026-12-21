@@ -29,6 +29,11 @@
 //! result is stored before the next attempt. The client is small on
 //! purpose: one session per attempt, a limit on every read, a timeout on
 //! every step. It is not a general SMTP library.
+//!
+//! The relay password, the file buffer it is read from and the `AUTH PLAIN`
+//! line built from it are zeroized when dropped, on every path, timeouts and
+//! errors included (server #101). Copies that the TLS library or the kernel
+//! make on the way out are not covered.
 
 use std::fmt;
 use std::fs;
@@ -42,8 +47,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use crate::config::{MailcowSmtpConfig, MailcowSmtpTls};
+use crate::keyfile::{self, Secret};
 
 /// Longest reply line the client accepts (RFC 5321 says 512; mailcow's
 /// Postfix stays well inside this).
@@ -160,16 +167,6 @@ impl SubmitError {
             }
             Self::TooLarge { .. } | Self::Invalid { .. } => FailureClass::Permanent,
         }
-    }
-}
-
-/// The relay password. Never printed.
-#[derive(Clone)]
-struct Secret(Arc<str>);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
     }
 }
 
@@ -507,14 +504,10 @@ impl Submitter {
         if !s.caps.auth_plain {
             return Err(SubmitError::Missing("AUTH PLAIN"));
         }
-        let mut ir = Vec::with_capacity(self.user.len() + self.password.0.len() + 2);
-        ir.push(0);
-        ir.extend_from_slice(self.user.as_bytes());
-        ir.push(0);
-        ir.extend_from_slice(self.password.0.as_bytes());
-        let r = s
-            .command(&format!("AUTH PLAIN {}", B64.encode(&ir)))
-            .await?;
+        // Wiped when dropped, also when a timeout or error returns early.
+        let line = auth_plain_line(&self.user, &self.password);
+        s.write(line.as_bytes()).await?;
+        let r = s.reply().await?;
         if r.code != 235 {
             return Err(SubmitError::LoginRefused {
                 user: self.user.clone(),
@@ -899,18 +892,34 @@ pub(crate) fn check_address(addr: &str, what: &'static str) -> Result<(), Submit
 
 fn load_password(path: &Path) -> Result<Secret, SubmitError> {
     let p = path.display().to_string();
-    let io_err = |source| SubmitError::PasswordFile {
-        path: p.clone(),
-        source,
-    };
-    crate::keyfile::check_owner_only(path, "mailcow SMTP relay password file").map_err(io_err)?;
-    let text = fs::read_to_string(path).map_err(io_err)?;
-    let pw = text.strip_suffix('\n').unwrap_or(&text);
-    let pw = pw.strip_suffix('\r').unwrap_or(pw);
-    if pw.is_empty() || pw.contains(['\r', '\n', '\0']) {
-        return Err(SubmitError::PasswordFormat(p));
-    }
-    Ok(Secret(pw.into()))
+    keyfile::read_secret_line(path, "mailcow SMTP relay password file", |_| true).map_err(|e| {
+        match e {
+            keyfile::SecretLineError::Io(source) => SubmitError::PasswordFile {
+                path: p.clone(),
+                source,
+            },
+            keyfile::SecretLineError::Format => SubmitError::PasswordFormat(p.clone()),
+        }
+    })
+}
+
+/// The `AUTH PLAIN` command line (`AUTH PLAIN `, base64 of
+/// `NUL user NUL password`, then CRLF). Both buffers are sized exactly, so
+/// neither is reallocated, and both are wiped when dropped.
+fn auth_plain_line(user: &str, password: &Secret) -> Zeroizing<String> {
+    const PREFIX: &str = "AUTH PLAIN ";
+    let pw = password.as_bytes();
+    let mut plain = Zeroizing::new(Vec::with_capacity(user.len() + pw.len() + 2));
+    plain.push(0);
+    plain.extend_from_slice(user.as_bytes());
+    plain.push(0);
+    plain.extend_from_slice(pw);
+    let b64 = base64::encoded_len(plain.len(), true).unwrap_or(0);
+    let mut line = Zeroizing::new(String::with_capacity(PREFIX.len() + b64 + 2));
+    line.push_str(PREFIX);
+    B64.encode_string(&*plain, &mut line);
+    line.push_str("\r\n");
+    line
 }
 
 fn tls_connector(ca_file: &Path) -> Result<tokio_rustls::TlsConnector, SubmitError> {
@@ -1095,5 +1104,22 @@ mod tests {
             FailureClass::Setup
         );
         assert_eq!(SubmitError::Closed.class(), FailureClass::Temporary);
+    }
+
+    /// Server #101: the `AUTH PLAIN` line is right, and built without a
+    /// reallocation that would leave an unwiped copy behind.
+    #[test]
+    fn auth_line_is_sized_exactly() {
+        for pw in ["p", "hunter2", &"x".repeat(1000)] {
+            let s = Secret::new(pw);
+            let line = auth_plain_line("relay@example.org", &s);
+            assert_eq!(line.capacity(), line.len(), "{pw}");
+            let b64 = line
+                .strip_prefix("AUTH PLAIN ")
+                .and_then(|l| l.strip_suffix("\r\n"))
+                .unwrap();
+            let plain = B64.decode(b64).unwrap();
+            assert_eq!(plain, [b"\0relay@example.org\0", pw.as_bytes()].concat());
+        }
     }
 }

@@ -16,6 +16,12 @@
 //! Wharf reaches the mailbox as the Dovecot master user, and how users reach
 //! mailcow directly is an open ADR-027 point (client access).
 //!
+//! The API key, its file buffer and each request buffer that carries it, and
+//! a new mailbox's random password and the JSON body that holds it, are
+//! zeroized when dropped, on every path, timeouts and errors included (server
+//! #101). Copies that the TLS library or the kernel make on the way out are
+//! not covered.
+//!
 //! The HTTP client is small on purpose: one connection per call
 //! (`Connection: close`), a timeout on the whole call, and a limit on the
 //! response size. It is not a general HTTP library.
@@ -33,8 +39,10 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use crate::config::{MailcowApiConfig, MailcowApiScheme};
+use crate::keyfile::{self, Secret};
 
 /// Largest response body read from mailcow. Provisioning answers are small.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -82,20 +90,6 @@ pub struct Quota {
     pub used_bytes: u64,
     /// Whether the mailbox is active.
     pub active: bool,
-}
-
-struct Secret(Arc<str>);
-
-impl Clone for Secret {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
 }
 
 /// A loaded provisioning client: endpoint, API key and TLS trust. Cheap to
@@ -155,19 +149,11 @@ impl MailcowApi {
                 reason: "must be 1 MiB to 1 TiB",
             });
         }
+        // Both wiped when dropped, also when a timeout or error returns early.
         let password = random_password()?;
-        let body = json!({
-            "local_part": local,
-            "domain": domain,
-            "name": address,
-            "quota": quota_mib.to_string(),
-            "password": password,
-            "password2": password,
-            "active": "1",
-            "force_pw_update": "0",
-        });
+        let body = mailbox_body(local, domain, address, quota_mib, &password);
         let answer = self
-            .call("POST", "/api/v1/add/mailbox", Some(&body))
+            .call("POST", "/api/v1/add/mailbox", Some(body.as_bytes()))
             .await?;
         expect_success(&answer, "mailbox creation")
     }
@@ -176,9 +162,9 @@ impl MailcowApi {
     /// stops accepting logins and mail for it. Never deletes.
     pub async fn disable_mailbox(&self, address: &str) -> Result<(), MailcowApiError> {
         split_address(address)?;
-        let body = json!({ "items": [address], "attr": { "active": "0" } });
+        let body = json!({ "items": [address], "attr": { "active": "0" } }).to_string();
         let answer = self
-            .call("POST", "/api/v1/edit/mailbox", Some(&body))
+            .call("POST", "/api/v1/edit/mailbox", Some(body.as_bytes()))
             .await?;
         expect_success(&answer, "mailbox disable")
     }
@@ -216,7 +202,7 @@ impl MailcowApi {
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&[u8]>,
     ) -> Result<Value, MailcowApiError> {
         let limit = self.timeout;
         tokio::time::timeout(limit, self.call_inner(method, path, body))
@@ -228,7 +214,7 @@ impl MailcowApi {
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&[u8]>,
     ) -> Result<Value, MailcowApiError> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         let mut stream: Box<dyn Stream> = match &self.tls {
@@ -244,30 +230,13 @@ impl MailcowApi {
             }
             None => Box::new(tcp),
         };
-        let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let host_header = if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
         };
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: oceanmail-wharf\r\n\
-             Accept: application/json\r\nConnection: close\r\nX-API-Key: "
-        )
-        .into_bytes();
-        req.extend_from_slice(self.api_key.0.as_bytes());
-        req.extend_from_slice(b"\r\n");
-        if body.is_some() {
-            req.extend_from_slice(
-                format!(
-                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                    payload.len()
-                )
-                .as_bytes(),
-            );
-        }
-        req.extend_from_slice(b"\r\n");
-        req.extend_from_slice(payload.as_bytes());
+        // Wiped when dropped, also when a timeout or error returns early.
+        let req = request_bytes(method, path, &host_header, &self.api_key, body);
         stream.write_all(&req).await?;
         stream.flush().await?;
 
@@ -499,27 +468,99 @@ fn percent_encode(address: &str) -> String {
 /// character class a mailcow password policy can require (lower and upper
 /// case, digit, special character) is always present. The fixed part adds
 /// no strength and takes none away.
-fn random_password() -> Result<String, MailcowApiError> {
-    let mut b = [0u8; 32];
-    getrandom::fill(&mut b)
+/// Both the random bytes and the password are wiped when dropped; the
+/// password buffer is sized exactly, so it is never reallocated.
+fn random_password() -> Result<Zeroizing<String>, MailcowApiError> {
+    const PREFIX: &str = "Aa1-";
+    let mut b = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *b)
         .map_err(|_| MailcowApiError::Protocol("random number generator failed"))?;
-    Ok(format!("Aa1-{}", B64URL.encode(b)))
+    let len = base64::encoded_len(b.len(), false).unwrap_or(0);
+    let mut pw = Zeroizing::new(String::with_capacity(PREFIX.len() + len));
+    pw.push_str(PREFIX);
+    B64URL.encode_string(&b[..], &mut pw);
+    Ok(pw)
+}
+
+/// The JSON body of a mailbox creation. It holds the new password twice, so
+/// it is built in one buffer of exactly its size and wiped when dropped. The
+/// password is base64url behind a fixed prefix and needs no JSON escaping;
+/// the other strings are escaped by `serde_json`.
+fn mailbox_body(
+    local: &str,
+    domain: &str,
+    address: &str,
+    quota_mib: u64,
+    password: &str,
+) -> Zeroizing<String> {
+    let enc = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
+    let head = format!(
+        "{{\"local_part\":{},\"domain\":{},\"name\":{},\"quota\":\"{quota_mib}\",\"password\":\"",
+        enc(local),
+        enc(domain),
+        enc(address),
+    );
+    const MID: &str = "\",\"password2\":\"";
+    const TAIL: &str = "\",\"active\":\"1\",\"force_pw_update\":\"0\"}";
+    let mut body = Zeroizing::new(String::with_capacity(
+        head.len() + MID.len() + TAIL.len() + 2 * password.len(),
+    ));
+    body.push_str(&head);
+    body.push_str(password);
+    body.push_str(MID);
+    body.push_str(password);
+    body.push_str(TAIL);
+    body
+}
+
+/// The whole HTTP request, in one buffer of exactly its size that is wiped
+/// when dropped: it carries the API key and, for a mailbox creation, the new
+/// password.
+fn request_bytes(
+    method: &str,
+    path: &str,
+    host_header: &str,
+    api_key: &Secret,
+    body: Option<&[u8]>,
+) -> Zeroizing<Vec<u8>> {
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: oceanmail-wharf\r\n\
+         Accept: application/json\r\nConnection: close\r\nX-API-Key: "
+    );
+    let content = body
+        .map(|b| {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            )
+        })
+        .unwrap_or_default();
+    let payload = body.unwrap_or_default();
+    let key = api_key.as_bytes();
+    let mut req = Zeroizing::new(Vec::with_capacity(
+        head.len() + key.len() + 2 + content.len() + 2 + payload.len(),
+    ));
+    req.extend_from_slice(head.as_bytes());
+    req.extend_from_slice(key);
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(content.as_bytes());
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(payload);
+    req
 }
 
 fn load_key(path: &Path) -> Result<Secret, MailcowApiError> {
     let p = path.display().to_string();
-    let io_err = |source| MailcowApiError::KeyFile {
-        path: p.clone(),
-        source,
-    };
-    crate::keyfile::check_owner_only(path, "mailcow API key file").map_err(io_err)?;
-    let text = fs::read_to_string(path).map_err(io_err)?;
-    let key = text.strip_suffix('\n').unwrap_or(&text);
-    let key = key.strip_suffix('\r').unwrap_or(key);
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(MailcowApiError::KeyFormat(p));
-    }
-    Ok(Secret(key.into()))
+    keyfile::read_secret_line(path, "mailcow API key file", |k| {
+        k.bytes().all(|b| b.is_ascii_graphic())
+    })
+    .map_err(|e| match e {
+        keyfile::SecretLineError::Io(source) => MailcowApiError::KeyFile {
+            path: p.clone(),
+            source,
+        },
+        keyfile::SecretLineError::Format => MailcowApiError::KeyFormat(p.clone()),
+    })
 }
 
 fn tls_connector(ca_file: &Path) -> Result<tokio_rustls::TlsConnector, MailcowApiError> {
@@ -593,6 +634,54 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(raw)
             );
+        }
+    }
+
+    /// Server #101: the buffers that hold the API key or a new password are
+    /// right, and built without a reallocation that would leave an unwiped
+    /// copy behind.
+    #[test]
+    fn secret_buffers_are_sized_exactly() {
+        let pw = random_password().unwrap();
+        assert_eq!(pw.capacity(), pw.len());
+
+        let body = mailbox_body("a.b+c", "x.test", "a.b+c@x.test", 512, &pw);
+        assert_eq!(body.capacity(), body.len());
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "local_part": "a.b+c",
+                "domain": "x.test",
+                "name": "a.b+c@x.test",
+                "quota": "512",
+                "password": pw.as_str(),
+                "password2": pw.as_str(),
+                "active": "1",
+                "force_pw_update": "0",
+            })
+        );
+        // Strings that need JSON escaping stay valid JSON.
+        let odd = mailbox_body("q\"\\", "x.test", "n", 1, &pw);
+        let v: Value = serde_json::from_str(&odd).unwrap();
+        assert_eq!(v["local_part"], "q\"\\");
+
+        let key = Secret::new("k3y");
+        for body in [None, Some(body.as_bytes())] {
+            let req = request_bytes("POST", "/api/v1/add/mailbox", "127.0.0.1:8080", &key, body);
+            assert_eq!(req.capacity(), req.len());
+            let text = std::str::from_utf8(&req).unwrap();
+            assert!(text.contains("\r\nX-API-Key: k3y\r\n"), "{text}");
+            match body {
+                Some(b) => {
+                    assert!(text.contains(&format!("Content-Length: {}\r\n", b.len())));
+                    assert!(req.ends_with(b));
+                }
+                None => {
+                    assert!(!text.contains("Content-Length"));
+                    assert!(text.ends_with("\r\n\r\n"));
+                }
+            }
         }
     }
 
