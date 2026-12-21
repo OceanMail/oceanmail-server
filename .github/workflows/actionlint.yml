@@ -1,0 +1,68 @@
+name: Workflows (actionlint)
+
+# Lints every workflow with a pinned actionlint and its embedded, pinned
+# ShellCheck (server #127, as station #151). Informational: this job is not a
+# required check; whether it becomes one is the owner's branch-protection
+# decision.
+#
+# Fix a finding. If it is intentional, add an ignore for that file to
+# .github/actionlint.yaml (create it; station's is the pattern) with a comment
+# saying why.
+#
+# pyflakes is off: no workflow has a `shell: python` step.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - ".github/actionlint.yaml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - ".github/actionlint.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: actionlint-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned actionlint and ShellCheck
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          # Same pins as station's actionlint.yml, so results match across repos
+          # and don't change with the runner image.
+          SHELLCHECK_VERSION: v0.10.0
+          SHELLCHECK_SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSLo actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          printf '%s  actionlint.tar.gz\n' "$ACTIONLINT_SHA256" | sha256sum -c -
+          mkdir actionlint-bin
+          tar -xzf actionlint.tar.gz -C actionlint-bin actionlint
+          curl --proto '=https' --tlsv1.2 -fsSLo shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          printf '%s  shellcheck.tar.xz\n' "$SHELLCHECK_SHA256" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz
+          printf '%s\n' "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
+          printf 'SHELLCHECK_BIN=%s\n' "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}/shellcheck" >> "$GITHUB_ENV"
+      - name: actionlint
+        run: |
+          actionlint -version
+          "$SHELLCHECK_BIN" --version
+          actionlint -shellcheck="$SHELLCHECK_BIN" -pyflakes= -oneline
