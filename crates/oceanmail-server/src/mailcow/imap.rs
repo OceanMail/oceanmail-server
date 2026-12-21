@@ -36,6 +36,7 @@ use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 use crate::config::MailcowImapConfig;
+use crate::keyfile::{self, Secret};
 
 /// Longest response line (outside literals) the client accepts.
 const MAX_LINE: usize = 64 * 1024;
@@ -76,30 +77,6 @@ pub enum ImapError {
         what: &'static str,
         reason: &'static str,
     },
-}
-
-/// The master-user password. Never printed; wiped from memory when the
-/// last clone is dropped.
-#[derive(Clone)]
-struct Secret(Arc<Zeroizing<String>>);
-
-impl Secret {
-    fn new(password: &str) -> Self {
-        // Exact capacity: no reallocation leaves an unwiped copy behind.
-        let mut s = Zeroizing::new(String::with_capacity(password.len()));
-        s.push_str(password);
-        Self(Arc::new(s))
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
 }
 
 /// A loaded mailcow IMAP client: settings, master password and TLS trust.
@@ -184,26 +161,15 @@ impl MailcowImap {
 
 fn load_password(path: &Path) -> Result<Secret, ImapError> {
     let p = path.display().to_string();
-    let io_err = |source| ImapError::PasswordFile {
-        path: p.clone(),
-        source,
-    };
-    crate::keyfile::check_owner_only(path, "mailcow IMAP master password file").map_err(io_err)?;
-    // Read into a buffer sized from the file, so it is not grown (and
-    // copied) while reading, and wiped when dropped.
-    let mut file = fs::File::open(path).map_err(io_err)?;
-    let len = file.metadata().map_err(io_err)?.len();
-    let mut raw = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(len).unwrap_or(0).saturating_add(1),
-    ));
-    io::Read::read_to_end(&mut file, &mut raw).map_err(io_err)?;
-    let text = std::str::from_utf8(&raw).map_err(|_| ImapError::PasswordFormat(p.clone()))?;
-    let pw = text.strip_suffix('\n').unwrap_or(text);
-    let pw = pw.strip_suffix('\r').unwrap_or(pw);
-    if pw.is_empty() || pw.contains(['\r', '\n', '\0']) {
-        return Err(ImapError::PasswordFormat(p));
-    }
-    Ok(Secret::new(pw))
+    keyfile::read_secret_line(path, "mailcow IMAP master password file", |_| true).map_err(|e| {
+        match e {
+            keyfile::SecretLineError::Io(source) => ImapError::PasswordFile {
+                path: p.clone(),
+                source,
+            },
+            keyfile::SecretLineError::Format => ImapError::PasswordFormat(p.clone()),
+        }
+    })
 }
 
 /// The `AUTHENTICATE PLAIN` credentials line (base64 of
@@ -842,7 +808,7 @@ mod tests {
     fn auth_line_is_sized_exactly() {
         for pw in ["p", "hunter2", &"x".repeat(1000)] {
             let s = Secret::new(pw);
-            assert_eq!(s.0.capacity(), pw.len());
+            assert_eq!(s.capacity(), pw.len());
             let line = auth_plain_line("alice@example.org", "wharf-master", &s);
             assert_eq!(line.capacity(), line.len(), "{pw}");
             let b64 = line.strip_suffix("\r\n").unwrap();
