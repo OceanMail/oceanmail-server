@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- Stored account mail keys record which mail key wrapped them (#51): `account_mail_keys.mail_key_id` (migration `0017`), the first 8 bytes of the SHA-256 of a key-check value. It is checked before every unwrap, so a row wrapped under another mail key is refused with both ids named. Rows from before the migration get their id the first time the loaded key opens them.
 - mailcow provisioning client (server #40, Forgejo server #9; ADR-027, PROPOSED): `mailcow::api` creates a mailbox (random password, never stored; mailcow's domain defaults for TLS enforcement), disables one (never deletes) and reads its quota through the mailcow REST API. No message access and no delete call. HTTPS with an explicit CA file, plain HTTP only to a literal loopback IP; API key from an owner-only file, sent only as `X-API-Key` and kept out of logs and errors. One connection per call, a timeout on the whole call and a 256 KiB response limit. `OCEANMAIL_MAILCOW_API_*` settings, off by default. Not called by `serve` or account commands yet (Forgejo server #21).
 - LMTP intake on a private network (#13, ADR-027, PROPOSED): `OCEANMAIL_LMTP_LISTEN` also accepts a private address (RFC 1918 or IPv6 ULA), so mailcow's Postfix container can reach the intake without sharing the Wharf's network namespace. A non-loopback listener requires `OCEANMAIL_LMTP_ALLOW` (client addresses or CIDR blocks, each wholly inside loopback or private space); other clients are closed before the greeting and logged once per source, at most 256 sources. Public, unspecified and link-local addresses are still refused at start. Cross-host intake with TLS is #18.
 - mailcow IMAP read as the Dovecot master user (#36, ADR-027 decision 6, first slice, read only): `mailcow::imap` opens a mailbox owner's mailbox with `EXAMINE`, lists its UIDs and fetches one message with `BODY.PEEK[]`. Implicit TLS with an explicit CA file, plaintext only to a literal loopback IP; a session that hits a timeout or protocol error is closed; master password from an owner-only file. `OCEANMAIL_MAILCOW_IMAP_*` settings. Not called by `serve` yet.
@@ -28,6 +29,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- `GET /v0/me/messages` leaves out a message that does not open and logs it at `error` (ids only) instead of failing the whole list with `503` (#51). `GET /v0/me/messages/{id}/raw` for that message still fails.
 - Server key files on disk (lab only, Q25) share one loader, `keyfile.rs` (#37): the Station CA, the key directory signing key and the mail key file are all created `0600` in `0700` directories and refused at start if group or others can access them. The refusal now names the mode and the `chmod` that fixes it.
 - `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0014), so deleting an account with mail is refused instead of silently deleting the mail.
 
