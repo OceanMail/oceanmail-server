@@ -169,3 +169,43 @@ async fn one_unreadable_message_does_not_hide_the_rest(pool: PgPool) {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+/// Server #114: migration 0021 clears ids stored in the earlier form (#51:
+/// SHA-256 of a fixed-nonce key-check seal), which no longer match the
+/// HMAC id. Without it the right key would refuse its own rows as
+/// `WrongKey`; with it the next good unwrap stores the new id.
+#[sqlx::test(migrations = false)]
+async fn migration_0021_clears_ids_of_the_earlier_form(pool: PgPool) {
+    let migrations = || oceanmail_server::db::MIGRATOR.iter();
+    for m in migrations().filter(|m| m.version < 21) {
+        sqlx::raw_sql(m.sql.clone()).execute(&pool).await.unwrap();
+    }
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let a = key_a();
+    let m = deliver(&pool, &a, bob.id, "Subject: one\r\n\r\nx\r\n").await;
+    // As stored before #114: an 8-byte id the HMAC derivation never gives.
+    let old_id = [0x5a_u8; 8];
+    assert_ne!(old_id, a.key_id());
+    sqlx::query("UPDATE account_mail_keys SET mail_key_id = $1")
+        .bind(&old_id[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mail::raw(&pool, &a, bob.id, m).await,
+        Err(MailError::Crypto(CryptoError::WrongKey { .. }))
+    ));
+
+    let m21 = migrations()
+        .find(|m| m.version == 21)
+        .expect("migration 0021");
+    sqlx::raw_sql(m21.sql.clone()).execute(&pool).await.unwrap();
+    assert_eq!(stored_key_id(&pool, bob.id).await, None);
+    assert!(mail::raw(&pool, &a, bob.id, m).await.unwrap().is_some());
+    assert_eq!(
+        stored_key_id(&pool, bob.id).await.as_deref(),
+        Some(&a.key_id()[..])
+    );
+}

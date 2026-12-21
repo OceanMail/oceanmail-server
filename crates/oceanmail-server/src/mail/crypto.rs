@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use sha2::{Digest, Sha256};
+use aws_lc_rs::hmac;
 use uuid::Uuid;
 
 /// Bytes in a key (AES-256).
@@ -34,11 +34,10 @@ pub const KEY_LEN: usize = 32;
 /// Bytes in a mail key id (see [`MailKey::key_id`]).
 pub const KEY_ID_LEN: usize = 8;
 
-/// Fixed inputs of the key-check value. Sealing one fixed plaintext under one
-/// fixed nonce is deterministic and reveals nothing about other seals: the
-/// nonce is never used with any other plaintext or additional data.
-const KEY_CHECK_AAD: &[u8] = b"oceanmail mail key check v1";
-const KEY_CHECK_NONCE: [u8; NONCE_LEN] = [0; NONCE_LEN];
+/// The fixed label the mail key id is the HMAC of (see [`MailKey::key_id`]).
+/// HMAC keeps the AES-GCM key to its one role, sealing with random nonces
+/// (server #114).
+const KEY_ID_LABEL: &[u8] = b"oceanmail mail key id v2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -171,22 +170,16 @@ impl Field {
 impl MailKey {
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         let key = aead_key(&bytes);
-        let mut check = [0u8; KEY_LEN].to_vec();
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(KEY_CHECK_NONCE),
-            Aad::from(KEY_CHECK_AAD),
-            &mut check,
-        )
-        .expect("AES-256-GCM seal of 32 bytes");
-        let digest = Sha256::digest(&check);
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &bytes), KEY_ID_LABEL);
         let mut id = [0u8; KEY_ID_LEN];
-        id.copy_from_slice(&digest[..KEY_ID_LEN]);
+        id.copy_from_slice(&tag.as_ref()[..KEY_ID_LEN]);
         Self(Arc::new(MailKeyInner { key, id }))
     }
 
     /// Names this key without revealing it: the first [`KEY_ID_LEN`] bytes of
-    /// the SHA-256 of a key-check value (32 zero bytes sealed under the key
-    /// with a fixed nonce and label). Stored with every account key it wraps.
+    /// HMAC-SHA256 keyed with it over a fixed label (server #114; before
+    /// migration 0021 the id came from a fixed-nonce AES-GCM seal). Stored
+    /// with every account key it wraps.
     pub fn key_id(&self) -> [u8; KEY_ID_LEN] {
         self.0.id
     }
@@ -404,6 +397,24 @@ mod tests {
         assert!(k.check_key_id(&[]).is_err());
         // Debug shows the id, never the key.
         assert_eq!(format!("{k:?}"), format!("MailKey(id {})", k.key_id_hex()));
+    }
+
+    /// Server #114: the id is HMAC-SHA256 keyed with the mail key over the
+    /// fixed label, cut to 8 bytes. Checked against the `hmac` crate, a
+    /// second implementation, so the derivation cannot drift unnoticed.
+    #[test]
+    fn key_id_is_hmac_sha256_over_the_label() {
+        use ::hmac::{Hmac, KeyInit, Mac};
+        for bytes in [
+            [7u8; KEY_LEN],
+            [0u8; KEY_LEN],
+            *b"0123456789abcdef0123456789abcdef",
+        ] {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&bytes).unwrap();
+            mac.update(b"oceanmail mail key id v2");
+            let want = mac.finalize().into_bytes();
+            assert_eq!(MailKey::from_bytes(bytes).key_id()[..], want[..KEY_ID_LEN]);
+        }
     }
 
     #[test]

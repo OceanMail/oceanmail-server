@@ -29,6 +29,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- Mail key id (#114): `mail_key_id` is now the first 8 bytes of HMAC-SHA256 keyed with the mail key over a fixed label, so the AES-GCM key no longer has a second, fixed-nonce role. Migration `0021` clears the stored ids, and each is filled in again the next time the loaded key opens its row.
 - `GET /v0/me/messages` leaves out a message that does not open and logs it at `error` (ids only) instead of failing the whole list with `503` (#51). `GET /v0/me/messages/{id}/raw` for that message still fails.
 - Server key files on disk (lab only, Q25) share one loader, `keyfile.rs` (#37): the Station CA, the key directory signing key and the mail key file are all created `0600` in `0700` directories and refused at start if group or others can access them. The refusal now names the mode and the `chmod` that fixes it.
 - `mailbox_messages.account_id` is now `ON DELETE RESTRICT` instead of `CASCADE` (migration 0014), so deleting an account with mail is refused instead of silently deleting the mail.
