@@ -31,7 +31,7 @@ into its own crate and process without a rewrite.
 
 | Logical domain (project spine) | Module | State |
 |---|---|---|
-| Internet mail conversion and handoff | `mail` | lab: inbound LMTP, mailbox, Station queue, outbound queue to mailcow |
+| Internet mail conversion and handoff | `mail` | lab: mailbox and Station queue (nothing fills them), outbound queue to mailcow |
 | Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
 | Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
@@ -55,11 +55,7 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_STATION_LISTEN` | none (listener off) | Station mutual-TLS listener address |
 | `OCEANMAIL_STATION_TLS_NAMES` | none | comma-separated DNS names/IPs for the Server certificate; required with the listener |
 | `OCEANMAIL_MAIL_KEY_FILE` | none, required by `serve` | owner-only file holding the mail key (64 hex digits) that wraps each account's mail key; create it with `oceanmail-server mail-key init` |
-| `OCEANMAIL_LMTP_LISTEN` | none (off) | LMTP intake for copies from the mailcow edge; loopback, or a private address (RFC 1918 or IPv6 ULA) with `OCEANMAIL_LMTP_ALLOW`; public, unspecified and link-local addresses are refused |
-| `OCEANMAIL_LMTP_ALLOW` | none | comma-separated client addresses or CIDR blocks that may connect, each wholly inside loopback or private space; required unless the listener is on loopback; other clients are closed before the greeting and logged once per source (at most 256 sources) |
-| `OCEANMAIL_MAIL_DOMAIN` | none | public mail domain (ADR-011); required with LMTP |
-| `OCEANMAIL_MAX_MESSAGE_BYTES` | 10485760 | largest inbound message |
-| `OCEANMAIL_HOSTNAME` | `localhost` | name in the LMTP greeting and in `EHLO` to mailcow |
+| `OCEANMAIL_HOSTNAME` | `localhost` | name in `EHLO` to mailcow |
 | `OCEANMAIL_RETENTION_INTERVAL_SECS` | `3600` | how often `serve` runs cleanup, 60 to 86400 |
 | `OCEANMAIL_RETENTION_SESSIONS_DAYS` | `30` | keep expired or revoked sessions this long, 1 to 3650 |
 | `OCEANMAIL_RETENTION_LOGIN_FAILURES_DAYS` | `1` | keep failed-login rows this long (never less than the 15-minute throttle window) |
@@ -106,8 +102,10 @@ The binary applies pending migrations on start.
 | `GET /v0/me/stations` | the account's Station grants |
 | `POST /v0/me/stations/{call_sign}/confirm` | confirm a pending grant from a Station's join notice |
 | `POST /v0/me/stations/{call_sign}/depart` | leave that Station; takes effect at once |
-| `GET /v0/me/messages` | the account's own inbound messages (lab mailbox) |
-| `GET /v0/me/messages/{id}/raw` | one message as `message/rfc822` |
+| `POST`, `DELETE /v0/me/messages/{id}/delete-flag` | flag or unflag one of the account's own lab mailbox messages for deletion (ADR-015) |
+
+No route serves stored mail to clients (ADR-029; owner Q63 removed `GET /v0/me/messages`
+and `GET /v0/me/messages/{id}/raw`, #120).
 
 Plain HTTP on loopback is for development and for a TLS-terminating proxy on the same
 host. Every Station, gateway and client link to the Server must be authenticated and
@@ -301,9 +299,9 @@ describes that design, what is still open and the follow-up code issues. Only th
 is implemented: `mailcow::imap` (#36) logs in as the master user on behalf of one mailbox
 owner (`AUTHENTICATE PLAIN`, owner as authorization identity), opens a mailbox with
 `EXAMINE`, lists its UIDs and fetches one message with `BODY.PEEK[]`. Nothing calls it
-yet. The section below describes today's lab mailbox, which that design replaces: the
-LMTP intake and `mailbox_messages` are lab code, not the production path (IMAP pickup is
-#107, queue rows that reference the mailcow message are #106).
+yet. The section below describes today's lab mailbox, which that design replaces:
+`mailbox_messages` is lab code, not the production path (IMAP pickup is #107, queue rows
+that reference the mailcow message are #106).
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)
 
@@ -322,38 +320,23 @@ not, and the operating rules are in [examples/mailcow/MAIL_CRYPT.md](examples/ma
 
 ```text
 Internet --SMTP--> mailcow (public MX edge, filtering)
-                     |-- mailcow mailbox (Dovecot) = never-deleted Server copy
-                     `-- copy --LMTP, loopback--> oceanmail-server
-                                                     -> account-home mailbox (PostgreSQL)
-                                                     -> station_delivery_queue, one row per
-                                                        active Station of the account
+                     `-- mailcow mailbox (Dovecot) = never-deleted Server copy
+                                                       |
+                         IMAP pickup after filing (#107, not built yet)
+                                                       v
+                                                    oceanmail-server
 ```
 
 - mailcow is the public SMTP/MX edge (ADR-027, proposed; it replaces the Postfix edge of
   oceanmail-project #47 D8 option A). mailcow files every message it accepts in the user's
-  mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b), and a
-  per-account recipient BCC map sends a copy to the intake in the lab; the public domain
-  is never routed away from the mailbox. That BCC is an Rspamd postfilter, sent
-  independently of Dovecot delivery, so the intake copy can exist without a mailbox copy
-  (full quota, Sieve discard, failure after the milter). For that reason the 2026-12-17
-  ruling makes the BCC map lab only: production mailcow sends no user mail to the intake,
-  and the Wharf picks new mail up over IMAP after filing. mailcow runs unmodified, with
-  update-safe override files only. Example and setup:
+  mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b). New user mail
+  reaches the Wharf only by IMAP after filing (2026-12-17 ruling). The owner removed the
+  lab intake that took a copy from mailcow, and the client message API (Q63, #120), so
+  nothing in the service files mail in `mailbox_messages` now. mailcow runs unmodified,
+  with update-safe override files only. Example and setup:
   [examples/mailcow/](examples/mailcow/README.md).
-- `OCEANMAIL_MAIL_DOMAIN` is the domain of those intake copies (`wharf.oceanmail.test` in
-  the example), not a mailcow domain.
-- The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
-  PIPELINING, ENHANCEDSTATUSCODES, 8BITMIME and SIZE, and answers once per recipient after
-  DATA. It is plaintext and unauthenticated, so it binds to loopback, or to a private
-  address (RFC 1918 or ULA) only with a client allow-list (`OCEANMAIL_LMTP_ALLOW`, #13),
-  so mailcow's Postfix container can reach it over a private Docker network. A client
-  outside the list is closed before the greeting. Cross-host intake with TLS is #18.
-- Recipients: `name[+tag]@OCEANMAIL_MAIL_DOMAIN` goes to account `name` (ADR-011 section 4);
-  other domains, unknown and disabled accounts get `550 5.1.1`. At most 100 recipients.
-- Messages over `OCEANMAIL_MAX_MESSAGE_BYTES` are refused (`552 5.3.4`) at MAIL (declared
-  SIZE) or after DATA; nothing is stored. Dot-stuffing is undone and line ends become CRLF.
-- Each message is stored and queued in one transaction, so a database failure returns
-  `451` and mailcow's Postfix retries; nothing half-delivered is acknowledged.
+- `mail::store::deliver_inbound` still files one message and queues it for every active
+  Station of the account in one transaction. Only tests call it.
 - The Station queue follows grant changes (ADR-015, #26). A departure, by the Station or the
   holder, cancels that account's queued rows at that Station. `station revoke` cancels the
   Station's queued rows for every account. Cancelled rows stay, with `cancel_reason` and
@@ -378,15 +361,15 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   log line naming both ids, and a later rotation or move to other custody (Q25) can tell
   which key opens which row. Rows from before migration 0017 have no id, and 0021 cleared
   the ids of the earlier form; either is filled in the first time the loaded key unwraps the row. Rotation itself is not implemented.
-- `GET /v0/me/messages` leaves out a message whose sealed envelope does not open (damaged,
+- `mail::store::list` leaves out a message whose sealed envelope does not open (damaged,
   or sealed under another key) and logs it at `error` with the account and message ids
-  only, so one bad row cannot hide the rest of the mailbox. `GET .../raw` for that message
-  keeps failing (`503`). If the account key itself does not open, the whole list still
+  only, so one bad row cannot hide the rest of the mailbox. `mail::store::raw` for that
+  message keeps failing. If the account key itself does not open, the whole list still
   fails, since no message could be read.
 - **The mail key on disk is lab-only key custody** (Q25, ADR-027 decision 3). It is not
   production security readiness; production custody waits on the key-management decision.
   Migration 0015 deleted the rows stored in clear before this change.
-- Client API: `GET /v0/me/messages`, `GET /v0/me/messages/{id}/raw` (own messages only).
+- No client route reads stored mail (#120).
 - Audit rows record size and SHA-256 only, never addresses or content.
 
 ### Keeping the Server copy (ADR-015)
@@ -395,8 +378,8 @@ Nothing is removed from the mailbox until the user flags that message for deleti
 
 - `POST /v0/me/messages/{id}/delete-flag` flags a message (own messages only, else `404`)
   and answers `200` with `delete_flagged_at`. Flagging again keeps the first time.
-  `DELETE` on the same path clears the flag (`204`). A flagged message stays readable, and
-  `GET /v0/me/messages` shows `delete_flagged_at`.
+  `DELETE` on the same path clears the flag (`204`). A flagged message stays stored, with
+  its `delete_flagged_at`.
 - The retention pass purges messages flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
   ago, with their Station queue rows. This is the only code that deletes mailbox rows.
   Delivery, Station departures, certificate revocation and telemetry cleanup never do.

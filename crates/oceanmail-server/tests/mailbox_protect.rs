@@ -251,27 +251,19 @@ async fn only_flagged_messages_are_purged_after_the_delay(pool: PgPool) {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // The list shows the flag; a flagged message is still readable.
-    let (_, list) = call(&app, Method::GET, "/v0/me/messages", &bob_t).await;
-    let flagged: Vec<&Value> = list
-        .as_array()
-        .unwrap()
+    // The flag is kept with the message, and a flagged message is still
+    // stored. No route serves stored mail to clients (server #120, owner
+    // Q63), so this is checked in the store.
+    let key = oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]);
+    let list = mail::list(&pool, &key, bob.id, 50).await.unwrap();
+    let flagged: Vec<Uuid> = list
         .iter()
-        .filter(|m| !m["delete_flagged_at"].is_null())
+        .filter(|m| m.delete_flagged_at.is_some())
+        .map(|m| m.id)
         .collect();
-    assert_eq!(flagged.len(), 1);
-    assert_eq!(flagged[0]["id"], m1.to_string());
-    let res = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/v0/me/messages/{m1}/raw"))
-                .header(header::AUTHORIZATION, format!("Bearer {bob_t}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(flagged, vec![m1]);
+    let raw = mail::raw(&pool, &key, bob.id, m1).await.unwrap();
+    assert_eq!(raw.as_deref(), Some(BODY));
 
     // Flag m2, then change of mind: unflag it (twice is fine).
     let (st, _) = call(
@@ -394,4 +386,48 @@ async fn only_flagged_messages_are_purged_after_the_delay(pool: PgPool) {
     assert_eq!(mail_count(&pool, bob.id).await, 0);
     assert_eq!(delete_account(&pool, bob.id).await.unwrap(), 1);
     assert_eq!(mail_count(&pool, carol.id).await, 1);
+}
+
+/// Server #120 (owner Q63, ADR-029): no route serves stored mail to clients.
+/// The list and raw routes are gone, for the owner as for anyone else.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn no_route_serves_stored_mail(pool: PgPool) {
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap();
+    let m = deliver(&pool, bob.id).await;
+    let app = router(AppState {
+        db: pool.clone(),
+        mail_key: oceanmail_server::mail::crypto::MailKey::from_bytes([7; 32]),
+    });
+    let token = accounts::login(&pool, "bob", PW, None).await.unwrap().token;
+    for uri in [
+        "/v0/me/messages".to_string(),
+        "/v0/me/messages?limit=5".to_string(),
+        format!("/v0/me/messages/{m}/raw"),
+        format!("/v0/me/messages/{m}"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(&uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+            "{uri}: {status}"
+        );
+        assert!(
+            !body
+                .windows(b"meet at dawn".len())
+                .any(|w| w == b"meet at dawn"),
+            "{uri}"
+        );
+    }
 }
