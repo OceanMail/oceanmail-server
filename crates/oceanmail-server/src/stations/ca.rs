@@ -15,9 +15,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
-    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    PublicKeyData, SanType, SerialNumber,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
+    SanType, SerialNumber,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -54,8 +54,9 @@ pub enum CaError {
 }
 
 pub struct StationCa {
-    key: KeyPair,
-    issuer: Certificate,
+    /// The CA's subject, key usages and key identifier, read from `ca.pem`,
+    /// with the CA key that signs.
+    issuer: Issuer<'static, KeyPair>,
     pub ca_der: Vec<u8>,
     pub ca_pem: String,
 }
@@ -79,6 +80,25 @@ pub struct IssuedCert {
 pub fn csr_public_key_sha256(csr_pem: &str) -> Result<[u8; 32], CaError> {
     let csr = CertificateSigningRequestParams::from_pem(csr_pem).map_err(|_| CaError::BadCsr)?;
     Ok(Sha256::digest(csr.public_key.der_bytes()).into())
+}
+
+/// Whether the certificate's subject is exactly the one [`ca_params`] writes:
+/// O=OceanMail, then CN=[`CA_COMMON_NAME`], and nothing else.
+fn is_station_ca_subject(ca_der: &[u8]) -> bool {
+    use x509_parser::oid_registry::{OID_X509_COMMON_NAME, OID_X509_ORGANIZATION_NAME};
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(ca_der) else {
+        return false;
+    };
+    let attrs: Vec<_> = cert
+        .subject()
+        .iter_attributes()
+        .map(|a| (a.attr_type().clone(), a.as_str().ok()))
+        .collect();
+    attrs
+        == [
+            (OID_X509_ORGANIZATION_NAME, Some("OceanMail")),
+            (OID_X509_COMMON_NAME, Some(CA_COMMON_NAME)),
+        ]
 }
 
 fn ca_params() -> CertificateParams {
@@ -135,17 +155,15 @@ impl StationCa {
         let ca_der = pem::parse(&ca_pem)
             .map_err(|e| CaError::Tls(e.to_string()))?
             .into_contents();
-        let params = CertificateParams::from_ca_cert_pem(&ca_pem)?;
-        // Re-create an issuer object with the stored subject and key; only the
-        // subject name and key are used when signing.
-        let issuer = params.self_signed(&key)?;
-        if issuer.params().distinguished_name != ca_params().distinguished_name {
+        if !is_station_ca_subject(&ca_der) {
             return Err(CaError::Tls(
                 "ca.pem is not an OceanMail Server Station CA".into(),
             ));
         }
+        // The issuer takes the stored subject and key; only those (and the
+        // CA's key identifier) are used when signing.
+        let issuer = Issuer::from_ca_cert_pem(&ca_pem, key)?;
         Ok(Self {
-            key,
             issuer,
             ca_der,
             ca_pem,
@@ -182,7 +200,7 @@ impl StationCa {
         params.not_after = not_after;
         params.use_authority_key_identifier_extension = true;
 
-        let cert = params.signed_by(&csr.public_key, &self.issuer, &self.key)?;
+        let cert = params.signed_by(&csr.public_key, &self.issuer)?;
         let der = cert.der().to_vec();
         Ok(IssuedCert {
             public_key_sha256: Sha256::digest(csr.public_key.der_bytes()).into(),
@@ -309,7 +327,7 @@ fn issue_server_cert(
     params.not_before = now - time::Duration::days(1);
     params.not_after = not_after;
     params.use_authority_key_identifier_extension = true;
-    let cert = params.signed_by(&server_key, &ca.issuer, &ca.key)?;
+    let cert = params.signed_by(&server_key, &ca.issuer)?;
     let der = cert.der().to_vec();
     let key = CertifiedKey::from_der(
         vec![
@@ -631,6 +649,47 @@ mod tests {
         StationCa::init(&dir).unwrap();
         fs::set_permissions(dir.join("ca.key"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(StationCa::load(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_a_ca_pem_with_another_subject() {
+        let dir = tmpdir("subject");
+        StationCa::init(&dir).unwrap();
+        let key = KeyPair::from_pem(&fs::read_to_string(dir.join("ca.key")).unwrap()).unwrap();
+        let other_cn = |params: &mut CertificateParams| {
+            params.distinguished_name = DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(DnType::OrganizationName, "OceanMail");
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "Someone Else's CA");
+        };
+        let extra_attr = |params: &mut CertificateParams| {
+            params.distinguished_name.push(DnType::CountryName, "US");
+        };
+        let reordered = |params: &mut CertificateParams| {
+            params.distinguished_name = DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, CA_COMMON_NAME);
+            params
+                .distinguished_name
+                .push(DnType::OrganizationName, "OceanMail");
+        };
+        let changes: [&dyn Fn(&mut CertificateParams); 3] = [&other_cn, &extra_attr, &reordered];
+        for change in changes {
+            let mut params = ca_params();
+            change(&mut params);
+            let cert = params.self_signed(&key).unwrap();
+            fs::write(dir.join("ca.pem"), cert.pem()).unwrap();
+            assert!(matches!(StationCa::load(&dir), Err(CaError::Tls(_))));
+        }
+        // The real subject, re-signed, still loads.
+        let cert = ca_params().self_signed(&key).unwrap();
+        fs::write(dir.join("ca.pem"), cert.pem()).unwrap();
+        assert!(StationCa::load(&dir).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
