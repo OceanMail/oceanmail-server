@@ -8,9 +8,17 @@
 //! cannot hide accept errors. Lines left out are counted: the next line of
 //! that kind reports the count, or, if none comes, a summary line does once
 //! the window is over.
+//!
+//! At most [`MAX_PENDING_HANDSHAKES`] handshakes run at once, each limited to
+//! [`HANDSHAKE_TIMEOUT`]. One source (an IPv4 address, or an IPv6 /64, as in
+//! `stations::limit`) may hold at most [`MAX_PENDING_HANDSHAKES_PER_SOURCE`]
+//! of them, so idle connections from one source cannot take every slot. A
+//! connection over that limit is closed at once and logged as a failed
+//! handshake.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,8 +29,57 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Longest a TLS handshake may take before the connection is dropped.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshakes in progress at once, over all sources.
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Handshakes in progress at once from one source. A tunable default.
+pub const MAX_PENDING_HANDSHAKES_PER_SOURCE: usize = 8;
+
+/// Handshakes in progress per source. Never holds more than
+/// [`MAX_PENDING_HANDSHAKES`] entries, since each needs a global permit.
+#[derive(Clone, Default)]
+struct PendingBySource(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One counted handshake; uncounts itself when dropped.
+struct PendingSlot {
+    table: PendingBySource,
+    key: IpAddr,
+}
+
+impl PendingBySource {
+    /// Count a handshake from `ip`, or `None` if its source is at `limit`.
+    fn try_take(&self, ip: IpAddr, limit: usize) -> Option<PendingSlot> {
+        let key = super::limit::source_key(ip);
+        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = t.entry(key).or_insert(0);
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(PendingSlot {
+            table: self.clone(),
+            key,
+        })
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut t = self.table.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = t.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                t.remove(&self.key);
+            }
+        }
+    }
+}
 /// Failure log lines allowed per window.
 pub const LOG_BURST: u32 = 10;
 pub const LOG_WINDOW: Duration = Duration::from_secs(60);
@@ -184,12 +241,22 @@ impl StationTlsListener {
         config: Arc<rustls::ServerConfig>,
         limits: LogLimits,
     ) -> io::Result<Self> {
+        Self::bind_limited(address, config, limits, MAX_PENDING_HANDSHAKES_PER_SOURCE).await
+    }
+
+    async fn bind_limited(
+        address: SocketAddr,
+        config: Arc<rustls::ServerConfig>,
+        limits: LogLimits,
+        per_source: usize,
+    ) -> io::Result<Self> {
         let tcp = TcpListener::bind(address).await?;
         let local = tcp.local_addr()?;
         let acceptor = TlsAcceptor::from(config);
         let (tx, rx) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let permits = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
         let failures = FailureLog::new(limits, Instant::now());
+        let pending = PendingBySource::default();
         tokio::spawn(async move {
             let mut flush = tokio::time::interval(limits.flush_every);
             flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -223,11 +290,22 @@ impl StationTlsListener {
                         continue;
                     }
                 };
+                let Some(slot) = pending.try_take(addr.ip(), per_source) else {
+                    // Dropping the stream closes it; the permit goes back.
+                    drop(stream);
+                    failures.handshake_failed(
+                        addr,
+                        "too many handshakes in progress from this source",
+                        Instant::now(),
+                    );
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
                 let failures = failures.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _slot = slot;
                     let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                         .await
                     {
@@ -433,9 +511,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let _ = std::fs::remove_dir_all(&dir);
+        // Only this test's plain-text connections: other listener tests
+        // running at the same time log to the same global subscriber.
         let failed = text
             .lines()
-            .filter(|l| l.contains("TLS handshake failed"))
+            .filter(|l| l.contains("TLS handshake failed") && l.contains("corrupt message"))
             .count();
         let summary: Vec<&str> = text
             .lines()
@@ -444,5 +524,93 @@ mod tests {
         assert_eq!(failed, 2, "{text}");
         assert_eq!(summary.len(), 1, "{text}");
         assert!(summary[0].contains("suppressed=3"), "{text}");
+    }
+
+    #[test]
+    fn pending_handshakes_are_counted_per_source() {
+        let t = PendingBySource::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let a1 = t.try_take(ip("192.0.2.1"), 2).unwrap();
+        let _a2 = t.try_take(ip("192.0.2.1"), 2).unwrap();
+        assert!(t.try_take(ip("192.0.2.1"), 2).is_none());
+        // The same address mapped into IPv6 is the same source.
+        assert!(t.try_take(ip("::ffff:192.0.2.1"), 2).is_none());
+        // Another address is not affected.
+        let _b = t.try_take(ip("192.0.2.2"), 2).unwrap();
+        // One IPv6 /64 is one source.
+        let _c1 = t.try_take(ip("2001:db8:1:2::1"), 2).unwrap();
+        let _c2 = t.try_take(ip("2001:db8:1:2:ffff::9"), 2).unwrap();
+        assert!(t.try_take(ip("2001:db8:1:2::77"), 2).is_none());
+        assert!(t.try_take(ip("2001:db8:1:3::1"), 2).is_some());
+        // A finished handshake frees its slot.
+        drop(a1);
+        assert!(t.try_take(ip("192.0.2.1"), 2).is_some());
+        drop((_a2, _b, _c1, _c2));
+        assert_eq!(t.len(), 0, "empty sources are removed");
+    }
+
+    /// Idle connections from one source cannot hold every handshake slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_source_cannot_hold_every_handshake_slot() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpSocket;
+
+        let dir = std::env::temp_dir().join(format!("om-tls-src-{}", uuid::Uuid::new_v4()));
+        let ca = Arc::new(crate::stations::StationCa::init(&dir).unwrap());
+        let tls =
+            crate::stations::ca::server_tls(ca, &["127.0.0.1".into()], Default::default()).unwrap();
+        let listener = StationTlsListener::bind_limited(
+            "127.0.0.1:0".parse().unwrap(),
+            tls.config,
+            LOG_LIMITS,
+            2,
+        )
+        .await
+        .unwrap();
+        let to = listener.local;
+        let connect = |from: &'static str| async move {
+            let sock = TcpSocket::new_v4().unwrap();
+            sock.bind(format!("{from}:0").parse().unwrap()).unwrap();
+            sock.connect(to).await.unwrap()
+        };
+        // Closed by the listener within the wait: EOF or a reset.
+        async fn closed(tcp: &mut TcpStream, wait: Duration) -> bool {
+            let mut buf = [0u8; 64];
+            matches!(
+                tokio::time::timeout(wait, tcp.read(&mut buf)).await,
+                Ok(Ok(0)) | Ok(Err(_))
+            )
+        }
+        let short = Duration::from_millis(500);
+
+        // Two idle connections that never start a handshake.
+        let mut idle = vec![connect("127.0.0.1").await, connect("127.0.0.1").await];
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut third = connect("127.0.0.1").await;
+        assert!(
+            closed(&mut third, Duration::from_secs(3)).await,
+            "over the per-source limit"
+        );
+        // Another source still gets a slot.
+        let mut other = connect("127.0.0.2").await;
+        assert!(
+            !closed(&mut other, short).await,
+            "another source is not refused"
+        );
+        for c in &mut idle {
+            assert!(
+                !closed(c, Duration::from_millis(50)).await,
+                "idle ones wait for the timeout"
+            );
+        }
+        // Once they go, the source may connect again.
+        drop(idle);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut again = connect("127.0.0.1").await;
+        assert!(
+            !closed(&mut again, short).await,
+            "slots are freed when connections end"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

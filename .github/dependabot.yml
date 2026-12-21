@@ -1,0 +1,37 @@
+# Dependency and action-pin updates as PRs (server #116, as station #147).
+# No auto-merge: each Dependabot PR goes through the normal review and
+# required checks (RULES.md 5), like any other PR.
+version: 2
+updates:
+  # Root Cargo workspace (crates/oceanmail-server).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        patterns: ["*"]
+        # Semver-compatible updates only. Dependabot counts a 0.y bump
+        # (rcgen 0.13 -> 0.14) as major, so breaking updates that need code
+        # changes come as their own PRs instead of failing the group
+        # (station #568).
+        update-types: ["minor", "patch"]
+        # No exact (`=`) pins in Cargo.toml today. One added on purpose
+        # belongs in an exclude-patterns list here, with the reason.
+    commit-message:
+      prefix: "deps(cargo)"
+  # Workflow actions. Actions stay pinned by full SHA: Dependabot bumps the
+  # SHA and the version comment next to it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps(actions)"
