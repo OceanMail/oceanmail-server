@@ -1,12 +1,14 @@
 # The Wharf as the sync conduit (design note)
 
 Status: **design note, not implemented.** Written against project
-[ADR-027](https://github.com/OceanMail/oceanmail-project/pull/116) as **PROPOSED**
-(project PR #116, head `4ba2a64`). Nothing here takes effect until ADR-027 is accepted;
-if acceptance changes a decided point, this note changes with it. Issue: #41.
+[ADR-027](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-027-server-split-mailcow-wharf-web-database.md)
+and [ADR-029](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-029-internet-station-and-wharf-translator.md),
+both **PROPOSED**, and the product ruling of 2026-12-17 in the project's `DECISIONS.md`.
+Nothing here takes effect until those ADRs are accepted; if acceptance changes a decided
+point, this note changes with it. Issue: #41.
 
-This note does not decide anything. Points marked **Decided** come from ADR-027.
-Points marked **Working design** are ADR-027's own proposals for review. Everything
+This note does not decide anything. Points marked **Decided** come from ADR-027, ADR-029
+or `DECISIONS.md`. Points marked **Working design** are proposals for review. Everything
 else is listed under [Open questions](#open-questions).
 
 ## Decided (ADR-027, proposed)
@@ -21,15 +23,25 @@ else is listed under [Open questions](#open-questions).
 4. **The Wharf reads mailcow over IMAP as a Dovecot master user** (decision 6), with TLS
    whenever the connection leaves the host. mailcow runs unmodified; OceanMail settings go
    only in update-safe override files. The credential is a Server key under Q25 (lab only
-   on disk until the custody decision). Whether the Wharf should authenticate per user
-   instead is to be revisited near Wharf 1.0.
+   on disk until the custody decision, deferred to Server 0.5 by decision 9). The master
+   user stays; per-user authentication is revisited only if a need appears (decision 10).
+5. **New mail reaches the Wharf only over IMAP, after mailcow has filed it**
+   (`DECISIONS.md`, 2026-12-17, answering open question 3). The LMTP intake is not a path
+   for user mail; the BCC map in [examples/mailcow/](examples/mailcow/README.md) is lab
+   only. Queue rows from IMAP pickup carry the mailcow reference (account, folder,
+   `UIDVALIDITY`, UID).
+6. **The Wharf stores no mail** (ADR-029 decision 10 and Consequences, answering open
+   question 7): no transient body copy; it reads from mailcow on request. The OMail
+   (trimmed) version of a message is built on request from the Original (decision 8).
+7. **Clients only talk to Stations** (ADR-029 decision 1). Users ashore use an Internet
+   Station, which reaches mailcow through the Wharf over the gateway protocol (decision 2).
 
 ```text
 Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
                        |  ^
-     IMAP, master user |  |  SMTP submission (working design, #39)
+     IMAP, master user |  |  SMTP submission (decided, ADR-027 decision 8, #39)
      (decided, #36)    v  |
-                     the Wharf (sync state, delivery queue; no second mail copy)
+                     the Wharf (sync state, delivery queue; stores no mail)
                        |  ^
      Station listener  v  |  mutual TLS (ADR-023)
                      Stations (synced replicas)
@@ -40,53 +52,52 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 - **What:** the messages, UIDs and flags of each account's mailcow mailbox, over IMAP as
   the master user. #36 is the first slice: list a mailbox's UIDs and fetch one message,
   read only.
-- **When:** open. Candidates are a poll per account, IMAP IDLE or NOTIFY on a held
-  connection, or a trigger from the mail intake below. None is chosen.
-- **Which folders:** open. At least the inbox; whether Sent, user folders or Junk are
-  synced to Stations is not decided.
+- **When:** open. Candidates are a poll per account or IMAP IDLE or NOTIFY on a held
+  connection. The 2026-12-17 ruling allows starting with a per-account poll whose interval
+  is a named, tunable default.
+- **Which folders:** Inbox, Sent and Trash; no user folders in 1.0 (ADR-029 decision 16.2).
+  Over radio nothing is folder-synced; Inbox and Sent sync with mailcow only when the
+  client or the Station has Internet. Whether Junk reaches Stations is not decided.
 
 ## How new mail and flag changes reach Stations
 
-- **Working design (ADR-027):** mailcow hands grid-bound mail to the Wharf mail intake
-  after its filtering (decision 4), by a Postfix transport to the LMTP intake (same host or
-  private network; SMTP with TLS across hosts). #38's lab example
-  ([examples/mailcow/](examples/mailcow/README.md)) does this with a per-account
-  recipient BCC map and a transport for the intake domain only.
-- **Open:** how that hand-off relates to the copy in the mailbox. Either mailcow files the
-  message in the mailbox and the Wharf learns of it over IMAP, or mailcow both files it
-  and passes it to the intake. Under decision 5 the mailbox copy must exist either way;
-  the intake must not become the only copy. #38's example takes the second option, and
-  it does not meet that: mailcow's BCC is sent by Rspamd during the milter scan,
-  independently of Dovecot delivery, so a full quota, a Sieve discard or a failure after
-  the milter leaves the intake copy as the only one
-  ([the example's gaps](examples/mailcow/README.md#what-this-example-does-not-do)). The
-  first option, an IMAP hand-off after the mailbox has filed the message, does not have
-  that gap. Which option production uses, and how the two copies are kept from
-  disagreeing, stays open.
+- **Decided (2026-12-17):** mailcow files the message in the mailbox after its filtering
+  (decision 4), and the Wharf learns of it only by reading the mailbox over IMAP. The
+  earlier working design, a Postfix transport or BCC to the LMTP intake, is rejected for
+  user mail: mailcow's BCC is sent by Rspamd during the milter scan, independently of
+  Dovecot delivery, so a full quota, a Sieve discard or a failure after the milter would
+  leave the intake copy as the only one
+  ([the example's gaps](examples/mailcow/README.md#what-this-example-does-not-do)).
+  #38's lab example keeps that BCC only to exercise the intake code.
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation
   within a per-Station window); under ADR-027 its fill reads the mailcow mailbox (#36)
-  instead of `mailbox_messages`. This note does not restate those rules.
-- **Transfer to Stations** is not implemented. It will use a standard Internet protocol
-  over the ADR-023 mutual-TLS identity, to be chosen (ADR-025 point 4); it is never OCP.
+  instead of `mailbox_messages`. This note does not restate those rules. IMAP pickup into
+  the queue is #107; queue rows that reference the mailcow message are #106.
+- **Transfer to Stations** is not implemented. It will use the encrypted gateway API
+  over the ADR-023 mutual-TLS identity (ADR-025); it is never OCP. A Station asks for the
+  Original or the OMail version of a message by its item ID (ADR-029 decisions 8 and 9).
 - **Flag changes** (seen, flagged, deleted-flag) made in mailcow: open. The queue holds
   whole messages today; whether flag changes travel as queue rows of their own kind, or as
   a per-Station sync cursor, is not decided.
 
 ## How Station-side changes go back
 
-- **Open.** Station-side changes are flags, the user's delete flag and moves between
-  folders. The Wharf would write them to mailcow over the same IMAP connection, but no
-  write path is designed: #36 is read only.
-- **Conflicts:** open. When the same message changes on a Station and in mailcow (or on two
-  Stations) before a sync, no rule picks the winner.
+- Station-side changes are flags, the user's delete flag and moves between folders.
+  Delete notices ride the manifest exchange by radio; read and star flags wait for the
+  next Internet sync (ADR-029 decision 16.3). The Wharf writes them to mailcow over the
+  same IMAP connection; that write path is #103 and is not implemented (#36 is read only).
+- **Conflicts (ADR-029 decision 6):** a delete or a folder move wins over flag changes.
+  Between two changes of the same kind, the one that reaches mailcow last wins. Flags
+  merge where possible (read anywhere means read).
 - **Delete and tombstone rules** are the owner's rules from project #112, recorded in
   `docs/ARCHITECTURE.md` by #71 (from #56): only the user changes processed mail, unsend is narrow,
   tombstones are housekeeping and need Wharf agreement. This note does not restate them.
-- **Mail sent from a Station** to the Internet goes to mailcow by authenticated SMTP
-  submission (working design, #39). Whether a copy is also filed in the user's mailcow
-  Sent folder, and by whom, is open.
+- **Mail sent from a Station** goes to mailcow by authenticated SMTP submission as a
+  dedicated relay account (ADR-027 decision 8, #39), grid-to-grid mail included (ADR-029
+  decision 10). The Wharf files Station-sent mail in the user's mailcow Sent folder
+  (ADR-029 decision 16.3); that filing is not implemented.
 
 ## What the Wharf stores itself
 
@@ -99,10 +110,9 @@ run the sync, for example:
 - per Station: the delivery queue (#55) and, if flag sync needs one, a sync cursor;
 - audit rows with size and SHA-256 only, as today.
 
-Bodies may still pass through the Wharf on their way to a Station. #49 makes that copy
-**transient**: kept only until every active Station of the account has the message, plus
-a grace period, and picked up again from mailcow when a Station is added or re-enabled.
-The exact state schema is open and belongs to the code issues below.
+Bodies pass through the Wharf on their way to a Station but are not stored: the Wharf
+reads them from mailcow on request (ADR-029). The exact state schema is open and belongs
+to the code issues below.
 
 ## What happens to today's `mail/store.rs` mailbox
 
@@ -110,32 +120,36 @@ Today `mail::store::deliver_inbound` files each inbound message in `mailbox_mess
 (PostgreSQL) and the client API reads it from there. Under decision 5 that table stops
 being the never-deleted copy:
 
-- it becomes the transient Wharf copy of #49, or goes away if Stations can be served
-  straight from mailcow;
-- #25 (protect the copy; delete only user-flagged items) moves to the mailcow mailbox,
-  as #49 already notes;
-- #45 (PR; encrypt stored mail at rest) then protects a short-lived cache. Whether the
-  copy in mailcow is encrypted, and how, is still open under #22;
-- the client API `GET /v0/me/messages` reads from here today. Where clients read mail
-  under ADR-027 is the open **client access** point in ADR-027 (options A and B from
-  project #112).
+- it goes away: the Wharf stores no mail (ADR-029), so Stations are served straight
+  from mailcow (#106, #107);
+- the "delete only user-flagged items" rule of #25 applies to the mailcow mailbox (#103);
+- the at-rest sealing from #62 protects lab rows only. Whether the copy in mailcow is
+  encrypted at rest, and how, is open under #22;
+- the client API `GET /v0/me/messages` reads from here today. Under ADR-029 decision 1
+  clients never talk to the Wharf, so it has no client to serve once the lab mailbox goes.
 
 ## Open questions
 
-1. When the Wharf reads mailcow: poll, IDLE/NOTIFY, or triggered by the intake.
-2. Which mailcow folders are synced to Stations.
-3. Whether new mail reaches the Wharf through the LMTP intake, through IMAP, or both, and
-   how the two are kept from disagreeing.
+Numbers are kept so earlier references stay valid; answered questions say where.
+
+1. When the Wharf reads mailcow: poll or IDLE/NOTIFY. Open; a per-account poll with a
+   named, tunable interval may come first (2026-12-17 ruling).
+2. Which mailcow folders are synced to Stations. **Answered:** Inbox, Sent and Trash, no
+   user folders in 1.0 (ADR-029 decision 16.2). Still open: Junk, and whether Sent and
+   other folders reach the Internet Station (ADR-029 "Open").
+3. LMTP intake, IMAP, or both. **Answered:** IMAP only, after filing (2026-12-17).
 4. How flag changes travel to Stations: queue rows or a sync cursor. Either way, finding
-   them in mailcow needs `MODSEQ` (CONDSTORE/QRESYNC), not only the highest UID.
-5. The write path for Station-side changes back to mailcow, and the conflict rule.
-6. Whether Station-sent mail is filed in the user's mailcow Sent folder.
-7. Whether `mailbox_messages` stays as the transient copy (#49) or is removed. Either
-   way, `station_delivery_queue.message_id` references `mailbox_messages (id)` with
-   `ON DELETE CASCADE` (migration 0005). If the table goes, or #55's fill reads mailcow
-   directly, queue rows need a reference to the mailcow message instead (account,
-   folder, `UIDVALIDITY`, UID).
-8. Client access (ADR-027 open point) and per-user IMAP auth near Wharf 1.0.
+   them in mailcow needs `MODSEQ` (CONDSTORE/QRESYNC), not only the highest UID. Open.
+5. The write path and the conflict rule. **Conflict rule answered** (ADR-029 decision 6);
+   the write path is #103.
+6. Whether Station-sent mail is filed in the user's mailcow Sent folder. **Answered:** the
+   Wharf files it (ADR-029 decision 16.3).
+7. Whether `mailbox_messages` stays as a transient copy. **Answered:** no, the Wharf
+   stores no mail (ADR-029). `station_delivery_queue.message_id` references
+   `mailbox_messages (id)` with `ON DELETE CASCADE` (migration 0005), so queue rows need
+   the mailcow reference instead (account, folder, `UIDVALIDITY`, UID): #106.
+8. Client access and per-user IMAP auth. **Answered:** clients only talk to Stations
+   (ADR-029 decision 1); the master user stays (ADR-027 decision 10).
 
 ## Follow-up code issues
 
@@ -144,25 +158,23 @@ Existing, covering part of this note:
 | Issue / PR | Covers |
 |---|---|
 | #36 | read mailcow over IMAP as the master user (first slice, read only) |
-| #38 | mailcow as the mail edge, transport to the Wharf intake |
+| #38 | mailcow as the mail edge; lab-only intake example |
 | #39 | Internet-bound mail to mailcow by SMTP submission |
 | Forgejo #19 | outbound queue in front of #39: sealed storage, per-recipient results, retries in the database |
 | #43 | in-process IMAP, SMTP and HTTP fakes for tests |
-| #49 | make the Wharf's stored mail copy transient |
-| #45 (PR) | encrypt stored mail at rest (then a short-lived cache) |
+| #62 (merged) | encrypt the lab mailbox at rest (lab rows only; the table goes with #106) |
 | #55 (PR) | delivery queue follows grant changes |
 | #71 (PR, merged) | delete and tombstone rules (docs), replacing #56 |
-| #25, #22 | protect and encrypt the never-deleted copy, now in mailcow |
+| #25 (closed), #22 | protect (#103 for mailcow) and encrypt (open, #22) the never-deleted copy, now in mailcow |
+| #103, #106, #107 | write-back to mailcow, queue rows that reference mailcow, IMAP pickup |
 
 Proposed, to be opened once ADR-027 is accepted and the open questions above are
 answered:
 
 - **Sync state:** tables for per-account, per-folder IMAP sync state (`UIDVALIDITY`,
   highest UID, and `MODSEQ` if flags sync) and the change-detection loop that fills the
-  delivery queue from mailcow. This includes re-keying `station_delivery_queue` (see open
-  question 7).
+  delivery queue from mailcow. Now filed as #107, with the queue re-keying as #106.
 - **Flag sync to Stations:** carry mailcow flag changes to each Station (after question 4).
-- **Station changes to mailcow:** an IMAP write path for flags, delete flags and moves,
-  with the conflict rule (after question 5).
-- **Client API source:** point `GET /v0/me/messages` at the chosen source, or retire it
-  (after the client access decision).
+- **Station changes to mailcow:** now filed as #103.
+- **Client API:** under ADR-029 decision 1 `GET /v0/me/messages` has no client to serve;
+  retiring it has no issue yet.
