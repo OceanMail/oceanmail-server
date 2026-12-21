@@ -290,12 +290,16 @@ Not implemented: holder-signed joins (ADR-023 point 7).
 
 Under project ADR-027 (proposed), the never-deleted mail copy is the user's mailcow
 mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync conduit,
-reading mailcow over IMAP as a Dovecot master user. [SYNC.md](SYNC.md) describes that
-design, what is still open and the follow-up code issues. Only the first read-only slice
+reading mailcow over IMAP as a Dovecot master user. New user mail reaches the Wharf only
+over that IMAP connection, after mailcow has filed it (project `DECISIONS.md`, 2026-12-17),
+and under ADR-029 (proposed) the Wharf stores no mail of its own. [SYNC.md](SYNC.md)
+describes that design, what is still open and the follow-up code issues. Only the first read-only slice
 is implemented: `mailcow::imap` (#36) logs in as the master user on behalf of one mailbox
 owner (`AUTHENTICATE PLAIN`, owner as authorization identity), opens a mailbox with
 `EXAMINE`, lists its UIDs and fetches one message with `BODY.PEEK[]`. Nothing calls it
-yet. The section below describes today's lab mailbox.
+yet. The section below describes today's lab mailbox, which that design replaces: the
+LMTP intake and `mailbox_messages` are lab code, not the production path (IMAP pickup is
+#107, queue rows that reference the mailcow message are #106).
 
 ## Inbound Internet mail (lab only)
 
@@ -311,12 +315,14 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
 - mailcow is the public SMTP/MX edge (ADR-027, proposed; it replaces the Postfix edge of
   oceanmail-project #47 D8 option A). mailcow files every message it accepts in the user's
   mailbox, which is the never-deleted Server copy (ADR-027 decision 5, Q26b), and a
-  per-account recipient BCC map sends a copy to the intake; the public domain is never
-  routed away from the mailbox. That BCC is an Rspamd postfilter, sent independently of
-  Dovecot delivery, so the intake copy can exist without a mailbox copy (full quota, Sieve
-  discard, failure after the milter); the example lists this gap, and decision 5 needs it
-  closed before production. mailcow runs unmodified, with update-safe override files
-  only. Example and setup: [examples/mailcow/](examples/mailcow/README.md).
+  per-account recipient BCC map sends a copy to the intake in the lab; the public domain
+  is never routed away from the mailbox. That BCC is an Rspamd postfilter, sent
+  independently of Dovecot delivery, so the intake copy can exist without a mailbox copy
+  (full quota, Sieve discard, failure after the milter). For that reason the 2026-12-17
+  ruling makes the BCC map lab only: production mailcow sends no user mail to the intake,
+  and the Wharf picks new mail up over IMAP after filing. mailcow runs unmodified, with
+  update-safe override files only. Example and setup:
+  [examples/mailcow/](examples/mailcow/README.md).
 - `OCEANMAIL_MAIL_DOMAIN` is the domain of those intake copies (`wharf.oceanmail.test` in
   the example), not a mailcow domain.
 - The LMTP server (RFC 2033) supports LHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT with
@@ -499,9 +505,10 @@ one `retention.run` audit event with the counts. The periods are policy (oceanma
 
 These are the owner's rules from oceanmail-project #112 (2026-12-09, 06:24Z to 06:36Z);
 sentences that came from Primary rather than the owner are marked. Where an earlier rule there conflicts with a later one, the later one wins. They apply
-under ADR-027 (proposed, oceanmail-project PR #116). There, the never-deleted copy is the
-user's mailcow mailbox (decision 5), and the Wharf, which is this service, is the sync
-conduit between mailcow and the Stations. The rest of the work is in #25.
+under ADR-027 (proposed). There, the never-deleted copy is the user's mailcow mailbox
+(decision 5), and the Wharf, which is this service, is the sync conduit between mailcow and
+the Stations; under ADR-029 (proposed) the Wharf stores no mail of its own. Writing deletes
+to mailcow is #103.
 
 1. **Only the user changes processed mail.** Once the Wharf has processed a message and
    readied it for the user, only the user can change or delete it. Delivery, retention and
@@ -529,6 +536,23 @@ conduit between mailcow and the Stations. The rest of the work is in #25.
 6. **Ship-to-ship bodies stay allowed** (Q27 closed). A tombstone stops relays forwarding a
    copy; it does not stop a copy already in transit.
 
+Later owner rules that the Wharf follows (project `DECISIONS.md` 2026-12-18 entry, Trash
+line of 2026-12-20; ADR-029 decisions 6 and 16, proposed):
+
+7. **Trash cannot be emptied by the user.** Deleted mail is restorable until its delete
+   notice leaves the Station, then locked, and it vanishes when the Server confirms. The
+   Server's confirmation is the Wharf's agreement of rule 5 (Primary's reading).
+8. **Delete notices ride the manifest exchange by radio**; read and star flags wait for the
+   next Internet sync (ADR-029 decision 16.3).
+9. **A delete or a folder move wins over flag changes** made elsewhere before a sync; between
+   two deletes or two moves, the one that reaches mailcow last wins (ADR-029 decision 6).
+10. **Account closure is the only deletion not flagged per message.** On close, an mbox
+    export is offered and the mail is deleted after 30 days. On non-payment the account is
+    receive-only for 90 days, then suspended, its mail kept 1 year with notices, then
+    deleted. GDPR erasure on request. No staff role browses mail; a lawful order gets an
+    Admin-only, permanently logged export of one account for a date range (ADR-029
+    decisions 16.11 and 16.12). All periods are tunable named defaults.
+
 What this code does today:
 
 | Rule | State in this repository |
@@ -538,6 +562,8 @@ What this code does today:
 | 2, unsend and Sent/Outbox deletes | Not applicable yet: the outbound queue (Forgejo #19) has no Station-facing transport, so no mail reaches it from a Station. |
 | 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
 | 4 to 6, tombstones | Not implemented. Tombstones travel over OCP between Stations; the Wharf never speaks OCP (ADR-025). The Wharf's part is recording the agreement and handing the tombstone to the Station. |
+| 7 to 9, Trash, delete notices, conflicts | Not implemented. They need the Station-facing transport and the IMAP write path to mailcow (#103). |
+| 10, closure and erasure | Not implemented. Closure and billing belong to Harbormaster (ADR-029 decision 11); the deletion itself happens in mailcow, never by Wharf retention. |
 
 ## Audit events
 
