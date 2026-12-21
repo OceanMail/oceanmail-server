@@ -305,6 +305,19 @@ yet. The section below describes today's lab mailbox, which that design replaces
 LMTP intake and `mailbox_messages` are lab code, not the production path (IMAP pickup is
 #107, queue rows that reference the mailcow message are #106).
 
+## The mailcow mailbox at rest (owner decision Q60, #22)
+
+The never-deleted Server copy in mailcow is protected at rest with Dovecot `mail_crypt` as
+mailcow ships it. mailcow stays unmodified, and there is no host disk encryption. mailcow
+loads the plugin for every mail process and makes one global P-256 key pair at first start,
+in the Docker volume `crypt-vol-1`. New mail and stored attachments are saved encrypted
+(`mail_crypt_save_version = 2`). Nothing in this repository configures it. The key is on the
+same host as the mail, which is lab-only custody under Q25, and it moves to the HSM at Server
+0.5. Indexes and the full-text index are not covered. Back up `crypt-vol-1` with the mail,
+because without it the mailbox cannot be read. After each mailcow update, check that
+`mail_crypt` is still loaded. The checked source lines, what this protects and what it does
+not, and the operating rules are in [examples/mailcow/MAIL_CRYPT.md](examples/mailcow/MAIL_CRYPT.md).
+
 ## Inbound Internet mail (lab only)
 
 ```text
