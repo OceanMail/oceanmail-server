@@ -180,9 +180,8 @@ pub struct Message<'a> {
 
 /// Store one outbound message for `account_id` and queue it for
 /// submission. All or nothing. `raw` is the whole message as it will be
-/// submitted, at most `max_bytes` (the caller passes
-/// `OCEANMAIL_MAX_MESSAGE_BYTES`); `to` is deduplicated (exact match),
-/// keeping the first.
+/// submitted, at most `max_bytes` (the caller's size limit); `to` is
+/// deduplicated (exact match), keeping the first.
 pub async fn enqueue(
     db: &PgPool,
     key: &MailKey,

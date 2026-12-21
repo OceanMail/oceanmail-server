@@ -1068,7 +1068,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "http-body-util",
- "pem 3.0.6",
+ "pem",
  "rcgen",
  "rustls",
  "serde",
@@ -1140,16 +1140,6 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "getrandom 0.4.4",
  "phc",
-]
-
-[[package]]
-name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
 ]
 
 [[package]]
@@ -1254,7 +1244,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
- "pem 4.0.1",
+ "pem",
  "rustls-pki-types",
  "time",
  "x509-parser",

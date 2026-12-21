@@ -195,14 +195,6 @@ pub async fn deliver_inbound(
     Ok(id)
 }
 
-/// Look up an enabled account by name for RCPT checks.
-pub async fn account_for_rcpt(db: &PgPool, name: &str) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM accounts WHERE name = $1 AND disabled_at IS NULL")
-        .bind(name)
-        .fetch_optional(db)
-        .await
-}
-
 type SummaryRow = (
     Uuid,
     OffsetDateTime,
