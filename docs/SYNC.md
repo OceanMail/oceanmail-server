@@ -26,9 +26,8 @@ else is listed under [Open questions](#open-questions).
    on disk until the custody decision, deferred to Server 0.5 by decision 9). The master
    user stays; per-user authentication is revisited only if a need appears (decision 10).
 5. **New mail reaches the Wharf only over IMAP, after mailcow has filed it**
-   (`DECISIONS.md`, 2026-12-17, answering open question 3). The LMTP intake is not a path
-   for user mail; the BCC map in [examples/mailcow/](examples/mailcow/README.md) is lab
-   only. Queue rows from IMAP pickup carry the mailcow reference (account, folder,
+   (`DECISIONS.md`, 2026-12-17, answering open question 3). The lab intake that took a copy
+   of user mail from mailcow is removed (owner Q63, #120). Queue rows from IMAP pickup carry the mailcow reference (account, folder,
    `UIDVALIDITY`, UID).
 6. **The Wharf stores no mail** (ADR-029 decision 10 and Consequences, answering open
    question 7): no transient body copy; it reads from mailcow on request. The OMail
@@ -66,9 +65,8 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
   earlier working design, a Postfix transport or BCC to the LMTP intake, is rejected for
   user mail: mailcow's BCC is sent by Rspamd during the milter scan, independently of
   Dovecot delivery, so a full quota, a Sieve discard or a failure after the milter would
-  leave the intake copy as the only one
-  ([the example's gaps](examples/mailcow/README.md#what-this-example-does-not-do)).
-  #38's lab example keeps that BCC only to exercise the intake code.
+  leave the intake copy as the only one. The owner then removed the intake and its lab
+  example (Q63, #120).
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation
@@ -116,8 +114,8 @@ to the code issues below.
 
 ## What happens to today's `mail/store.rs` mailbox
 
-Today `mail::store::deliver_inbound` files each inbound message in `mailbox_messages`
-(PostgreSQL) and the client API reads it from there. Under decision 5 that table stops
+`mail::store::deliver_inbound` files a message in `mailbox_messages` (PostgreSQL). Since
+#120 (owner Q63) nothing in the service calls it, and no client route reads the table. Under decision 5 that table stops
 being the never-deleted copy:
 
 - it goes away: the Wharf stores no mail (ADR-029), so Stations are served straight
@@ -125,8 +123,8 @@ being the never-deleted copy:
 - the "delete only user-flagged items" rule of #25 applies to the mailcow mailbox (#103);
 - the at-rest sealing from #62 protects lab rows only. Whether the copy in mailcow is
   encrypted at rest, and how, is open under #22;
-- the client API `GET /v0/me/messages` reads from here today. Under ADR-029 decision 1
-  clients never talk to the Wharf, so it has no client to serve once the lab mailbox goes.
+- the client message API (`GET /v0/me/messages` and `.../raw`) is removed (owner Q63,
+  #120): under ADR-029 decision 1 clients never talk to the Wharf.
 
 ## Open questions
 
@@ -158,7 +156,7 @@ Existing, covering part of this note:
 | Issue / PR | Covers |
 |---|---|
 | #36 | read mailcow over IMAP as the master user (first slice, read only) |
-| #38 | mailcow as the mail edge; lab-only intake example |
+| #38 | mailcow as the mail edge (its lab intake example removed by #120) |
 | #39 | Internet-bound mail to mailcow by SMTP submission |
 | Forgejo #19 | outbound queue in front of #39: sealed storage, per-recipient results, retries in the database |
 | #43 | in-process IMAP, SMTP and HTTP fakes for tests |
@@ -176,5 +174,4 @@ answered:
   delivery queue from mailcow. Now filed as #107, with the queue re-keying as #106.
 - **Flag sync to Stations:** carry mailcow flag changes to each Station (after question 4).
 - **Station changes to mailcow:** now filed as #103.
-- **Client API:** under ADR-029 decision 1 `GET /v0/me/messages` has no client to serve;
-  retiring it has no issue yet.
+- **Client API:** removed by #120 (owner Q63).

@@ -27,9 +27,6 @@ pub struct Config {
     /// Station CA directory (`OCEANMAIL_STATION_CA_DIR`), also used by the
     /// operator `station` commands without a listener.
     pub station_ca_dir: Option<std::path::PathBuf>,
-    /// LMTP intake for copies from the mailcow edge; off unless `OCEANMAIL_LMTP_LISTEN`
-    /// is set.
-    pub lmtp: Option<LmtpListenerConfig>,
     /// Cleanup periods; see `crate::retention`.
     pub retention: crate::retention::RetentionConfig,
     /// Directory holding the key directory signing key
@@ -147,26 +144,6 @@ pub enum MailcowSmtpTls {
 pub const DEFAULT_MAILCOW_SMTP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Debug)]
-pub struct LmtpListenerConfig {
-    /// `OCEANMAIL_LMTP_LISTEN`. Loopback, or a private address (RFC 1918 or
-    /// IPv6 ULA) with `allow` set: LMTP here is plaintext and
-    /// unauthenticated, so it must never face the Internet.
-    pub listen: SocketAddr,
-    /// `OCEANMAIL_LMTP_ALLOW`: comma-separated client addresses or CIDR
-    /// blocks, each inside loopback or private space. Required unless the
-    /// listener is on loopback.
-    pub allow: crate::mail::allow::AllowList,
-    /// `OCEANMAIL_MAIL_DOMAIN`: the public mail domain (ADR-011), required.
-    pub mail_domain: String,
-    /// `OCEANMAIL_MAX_MESSAGE_BYTES`, default 10 MiB.
-    pub max_message_bytes: usize,
-    /// `OCEANMAIL_HOSTNAME` for the LMTP greeting, default `localhost`.
-    pub hostname: String,
-}
-
-pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
-
-#[derive(Clone, Debug)]
 pub struct StationListenerConfig {
     /// `OCEANMAIL_STATION_LISTEN`
     pub listen: SocketAddr,
@@ -199,8 +176,8 @@ impl Config {
                     reason: e.to_string(),
                 })?;
         // The client API is plain HTTP: passwords, bearer tokens and mail
-        // would cross the network in clear. Same rule as LMTP; TLS for
-        // clients comes from a front end, not from this listener.
+        // would cross the network in clear. TLS for clients comes from a
+        // front end, not from this listener.
         if !listen.ip().is_loopback() {
             return Err(ConfigError::Invalid {
                 name: "OCEANMAIL_LISTEN",
@@ -253,60 +230,6 @@ impl Config {
             }
         };
 
-        let lmtp = match get("OCEANMAIL_LMTP_LISTEN").filter(|v| !v.trim().is_empty()) {
-            None => None,
-            Some(raw) => {
-                let listen: SocketAddr =
-                    raw.parse()
-                        .map_err(|e: std::net::AddrParseError| ConfigError::Invalid {
-                            name: "OCEANMAIL_LMTP_LISTEN",
-                            reason: e.to_string(),
-                        })?;
-                let ip = listen.ip().to_canonical();
-                if !ip.is_loopback() && !crate::mail::allow::private_or_loopback(ip) {
-                    return Err(ConfigError::Invalid {
-                        name: "OCEANMAIL_LMTP_LISTEN",
-                        reason: "LMTP is plaintext and unauthenticated; bind it to loopback \
-                                 or a private (RFC 1918 or ULA) address"
-                            .into(),
-                    });
-                }
-                let allow = crate::mail::allow::AllowList::parse(
-                    &get("OCEANMAIL_LMTP_ALLOW").unwrap_or_default(),
-                )
-                .map_err(|e| ConfigError::Invalid {
-                    name: "OCEANMAIL_LMTP_ALLOW",
-                    reason: e.to_string(),
-                })?;
-                if !ip.is_loopback() && allow.is_empty() {
-                    return Err(ConfigError::Missing("OCEANMAIL_LMTP_ALLOW"));
-                }
-                let mail_domain = get("OCEANMAIL_MAIL_DOMAIN")
-                    .map(|d| d.trim().to_ascii_lowercase())
-                    .filter(|d| !d.is_empty() && d.contains('.') && !d.contains('@'))
-                    .ok_or(ConfigError::Missing("OCEANMAIL_MAIL_DOMAIN"))?;
-                let max_message_bytes = match get("OCEANMAIL_MAX_MESSAGE_BYTES") {
-                    None => DEFAULT_MAX_MESSAGE_BYTES,
-                    Some(v) => match v.parse::<usize>() {
-                        Ok(n) if (1024..=(100 * 1024 * 1024)).contains(&n) => n,
-                        _ => {
-                            return Err(ConfigError::Invalid {
-                                name: "OCEANMAIL_MAX_MESSAGE_BYTES",
-                                reason: format!("expected 1024..=104857600, got {v:?}"),
-                            });
-                        }
-                    },
-                };
-                Some(LmtpListenerConfig {
-                    listen,
-                    allow,
-                    mail_domain,
-                    max_message_bytes,
-                    hostname: get("OCEANMAIL_HOSTNAME").unwrap_or_else(|| "localhost".into()),
-                })
-            }
-        };
-
         let retention = retention_from(&get)?;
         let key_directory_dir = get("OCEANMAIL_KEY_DIRECTORY_DIR")
             .filter(|v| !v.trim().is_empty())
@@ -330,7 +253,6 @@ impl Config {
             db_max_connections,
             station,
             station_ca_dir,
-            lmtp,
             key_directory_dir,
         })
     }
@@ -747,103 +669,6 @@ mod tests {
             .station
             .unwrap();
         assert_eq!(s.tls_names, vec!["server.test", "10.0.0.1"]);
-    }
-
-    #[test]
-    fn lmtp_loopback_needs_a_domain() {
-        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
-        let domain = ("OCEANMAIL_MAIL_DOMAIN", "OceanMail.test");
-        let lo = ("OCEANMAIL_LMTP_LISTEN", "127.0.0.1:2424");
-        assert!(
-            Config::from_lookup(lookup(&[base, lo])).is_err(),
-            "domain required"
-        );
-        let l = Config::from_lookup(lookup(&[base, lo, domain]))
-            .unwrap()
-            .lmtp
-            .unwrap();
-        assert_eq!(l.mail_domain, "oceanmail.test");
-        assert_eq!(l.max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES);
-        assert!(l.allow.is_empty(), "loopback needs no allow-list");
-        let v6 = ("OCEANMAIL_LMTP_LISTEN", "[::1]:2424");
-        assert!(Config::from_lookup(lookup(&[base, v6, domain])).is_ok());
-        // An allow-list on loopback is kept and still applies.
-        let allow = ("OCEANMAIL_LMTP_ALLOW", "127.0.0.1");
-        let l = Config::from_lookup(lookup(&[base, lo, domain, allow]))
-            .unwrap()
-            .lmtp
-            .unwrap();
-        assert_eq!(l.allow.entries().len(), 1);
-    }
-
-    #[test]
-    fn lmtp_private_needs_an_allow_list() {
-        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
-        let domain = ("OCEANMAIL_MAIL_DOMAIN", "oceanmail.test");
-        for listen in [
-            "172.18.0.5:2424",
-            "10.0.0.2:24",
-            "192.168.7.1:24",
-            "[fd00::2]:24",
-        ] {
-            let l = ("OCEANMAIL_LMTP_LISTEN", listen);
-            let err = Config::from_lookup(lookup(&[base, domain, l])).unwrap_err();
-            assert!(
-                matches!(err, ConfigError::Missing("OCEANMAIL_LMTP_ALLOW")),
-                "{listen}: {err}"
-            );
-            let empty = ("OCEANMAIL_LMTP_ALLOW", " , ");
-            assert!(Config::from_lookup(lookup(&[base, domain, l, empty])).is_err());
-            let allow = ("OCEANMAIL_LMTP_ALLOW", "172.18.0.0/16, fd00::/8");
-            let c = Config::from_lookup(lookup(&[base, domain, l, allow]))
-                .unwrap()
-                .lmtp
-                .unwrap();
-            assert_eq!(c.allow.entries().len(), 2, "{listen}");
-        }
-        let l = ("OCEANMAIL_LMTP_LISTEN", "172.18.0.5:2424");
-        for bad in ["0.0.0.0/0", "8.8.8.8", "172.18.0.0/8", "nonsense"] {
-            let allow = ("OCEANMAIL_LMTP_ALLOW", bad);
-            let err = Config::from_lookup(lookup(&[base, domain, l, allow])).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    ConfigError::Invalid {
-                        name: "OCEANMAIL_LMTP_ALLOW",
-                        ..
-                    }
-                ),
-                "{bad}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn lmtp_public_listen_is_refused() {
-        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
-        let domain = ("OCEANMAIL_MAIL_DOMAIN", "oceanmail.test");
-        let allow = ("OCEANMAIL_LMTP_ALLOW", "172.18.0.0/16");
-        for listen in [
-            "0.0.0.0:2424",
-            "[::]:2424",
-            "203.0.113.5:24",
-            "[2001:db8::1]:24",
-            "169.254.1.1:24",
-            "[fe80::1]:24",
-        ] {
-            let l = ("OCEANMAIL_LMTP_LISTEN", listen);
-            let err = Config::from_lookup(lookup(&[base, domain, l, allow])).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    ConfigError::Invalid {
-                        name: "OCEANMAIL_LMTP_LISTEN",
-                        ..
-                    }
-                ),
-                "{listen}: {err}"
-            );
-        }
     }
 
     #[test]
