@@ -439,7 +439,10 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   - `outbound held` prints one JSON line per `unknown` or `setup` recipient: message id,
     account name, status, attempts, reply code and time. `--show-addresses` opens the
     address, last failure text and the message's `Message-ID` header with the mail key
-    and adds them.
+    and adds them. A field that cannot be opened (its sealed value, or the account key,
+    fails authentication) is left out and the row gets `"unreadable": true`; the other
+    rows are listed in full (#100). `outbound.held_listed` counts them as
+    `unreadable_messages`.
   - `outbound release MESSAGE_ID` puts its `setup` recipients back to `deferred`, due now,
     once the set-up is fixed. `outbound release --unknown MESSAGE_ID` releases `unknown`
     ones too, only after the operator types `not in mailcow`: mailcow may already have

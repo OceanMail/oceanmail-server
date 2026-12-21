@@ -897,6 +897,11 @@ pub struct HeldRecipient {
     /// with the key; `None` when the message has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id_header: Option<String>,
+    /// With the key: the account key, this address, this failure text or
+    /// the message could not be opened, so what could not be opened is left
+    /// out (server #100). The other rows are listed in full.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 type HeldRow = (
@@ -913,8 +918,11 @@ type HeldRow = (
 );
 
 /// Every recipient held as `unknown` or `setup`, oldest first. With `key`,
-/// each address and failure text is opened and included; without it, none
-/// is. Audited as `outbound.held_listed` with counts only.
+/// each address, failure text and `Message-ID` header is opened and
+/// included; without it, none is. A field that cannot be opened (a sealed
+/// value or the account key that fails authentication) is left out and its
+/// row marked `unreadable`, so one corrupt message never hides the others
+/// (server #100). Audited as `outbound.held_listed` with counts only.
 pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipient>, OutboundError> {
     let mut conn = db.acquire().await?;
     let rows: Vec<HeldRow> = sqlx::query_as(
@@ -928,8 +936,9 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut keys: HashMap<Uuid, ContentKey> = HashMap::new();
-    let mut header_ids: HashMap<Uuid, Option<String>> = HashMap::new();
+    // `None`: the account key, or the message, could not be opened.
+    let mut keys: HashMap<Uuid, Option<ContentKey>> = HashMap::new();
+    let mut header_ids: HashMap<Uuid, Option<Option<String>>> = HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for (
         message_id,
@@ -947,37 +956,73 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
         let status = RecipientStatus::parse(&status)
             .ok_or(CryptoError::Open)?
             .as_str();
+        let mut unreadable = false;
         let (address, detail, message_id_header) = match key {
             None => (None, None, None),
             Some(key) => {
                 if let std::collections::hash_map::Entry::Vacant(e) = keys.entry(account_id) {
-                    e.insert(content_key(&mut conn, key, account_id).await?);
+                    e.insert(match content_key(&mut conn, key, account_id).await {
+                        Ok(ck) => Some(ck),
+                        Err(MailError::Crypto(_)) => None,
+                        Err(MailError::Db(e)) => return Err(e.into()),
+                    });
                 }
-                let ck = &keys[&account_id];
-                let address =
-                    open_text(ck, Field::OutboundRcpt, account_id, message_id, idx, &rcpt)?;
-                let detail = match detail {
-                    Some(d) => Some(open_text(
-                        ck,
-                        Field::OutboundDetail,
-                        account_id,
-                        message_id,
-                        idx,
-                        &d,
-                    )?),
-                    None => None,
-                };
-                if let std::collections::hash_map::Entry::Vacant(e) = header_ids.entry(message_id) {
-                    let raw: Vec<u8> = sqlx::query_scalar(
-                        "SELECT raw_sealed FROM outbound_messages WHERE id = $1",
-                    )
-                    .bind(message_id)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                    let raw = ck.open(Field::OutboundRaw, account_id, message_id, &raw)?;
-                    e.insert(message_id_header(&raw));
+                match &keys[&account_id] {
+                    None => {
+                        unreadable = true;
+                        (None, None, None)
+                    }
+                    Some(ck) => {
+                        let mut opened = |r: Result<String, CryptoError>| match r {
+                            Ok(v) => Some(v),
+                            Err(_) => {
+                                unreadable = true;
+                                None
+                            }
+                        };
+                        let address = opened(open_text(
+                            ck,
+                            Field::OutboundRcpt,
+                            account_id,
+                            message_id,
+                            idx,
+                            &rcpt,
+                        ));
+                        let detail = detail.and_then(|d| {
+                            opened(open_text(
+                                ck,
+                                Field::OutboundDetail,
+                                account_id,
+                                message_id,
+                                idx,
+                                &d,
+                            ))
+                        });
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            header_ids.entry(message_id)
+                        {
+                            let raw: Vec<u8> = sqlx::query_scalar(
+                                "SELECT raw_sealed FROM outbound_messages WHERE id = $1",
+                            )
+                            .bind(message_id)
+                            .fetch_one(&mut *conn)
+                            .await?;
+                            e.insert(
+                                ck.open(Field::OutboundRaw, account_id, message_id, &raw)
+                                    .ok()
+                                    .map(|raw| message_id_header(&raw)),
+                            );
+                        }
+                        let header = match &header_ids[&message_id] {
+                            Some(h) => h.clone(),
+                            None => {
+                                unreadable = true;
+                                None
+                            }
+                        };
+                        (address, detail, header)
+                    }
                 }
-                (Some(address), detail, header_ids[&message_id].clone())
             }
         };
         out.push(HeldRecipient {
@@ -991,10 +1036,17 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
             address,
             detail,
             message_id_header,
+            unreadable,
         });
     }
     let messages = out
         .iter()
+        .map(|h| h.message_id)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let unreadable = out
+        .iter()
+        .filter(|h| h.unreadable)
         .map(|h| h.message_id)
         .collect::<std::collections::HashSet<_>>()
         .len();
@@ -1006,6 +1058,7 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
         serde_json::json!({
             "recipients": out.len(),
             "messages": messages,
+            "unreadable_messages": unreadable,
             "addresses_shown": key.is_some(),
         }),
     )
