@@ -612,6 +612,114 @@ async fn held_lists_without_addresses_unless_asked(pool: PgPool) {
     assert!(!audit[1].to_string().contains("bob@"));
 }
 
+/// Server #100: one message that cannot be opened is marked, and the
+/// others keep their addresses and `Message-ID` headers.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn one_unreadable_held_message_does_not_hide_the_rest(pool: PgPool) {
+    let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
+    let a = alice(&pool).await;
+    let carol = accounts::create(&pool, "carol", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let good_raw: &[u8] =
+        b"From: alice@oceanmail.test\r\nMessage-ID: <good@oceanmail.test>\r\n\r\nhi\r\n";
+    let to_good = vec!["good@example.org".to_string()];
+    let good = outbound::enqueue(
+        &pool,
+        &key(),
+        DOMAIN,
+        MAX,
+        a,
+        Message {
+            from: "alice@oceanmail.test",
+            to: &to_good,
+            raw: good_raw,
+        },
+    )
+    .await
+    .unwrap();
+    // Same account, its sealed fields broken later.
+    let bad = enqueue(&pool, a, &["bad@example.org"]).await;
+    // Another account, its account key broken later.
+    let to_carol = vec!["c@example.org".to_string()];
+    let lost = outbound::enqueue(
+        &pool,
+        &key(),
+        DOMAIN,
+        MAX,
+        carol,
+        msg("carol@oceanmail.test", &to_carol),
+    )
+    .await
+    .unwrap();
+    // A wrong relay password holds every recipient as `setup`.
+    let w = Worker::new(pool.clone(), key(), submitter(&smtp, "wrong")).with_policy(FAST);
+    let mut setup = 0;
+    while let Some(r) = w.run_once().await.unwrap() {
+        setup += r.setup;
+    }
+    assert_eq!(setup, 3);
+    sqlx::query("UPDATE outbound_messages SET raw_sealed = 'broken' WHERE id = $1")
+        .bind(bad)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE outbound_recipients SET rcpt_sealed = 'broken', detail_sealed = 'broken' \
+         WHERE message_id = $1",
+    )
+    .bind(bad)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE account_mail_keys SET wrapped_key = 'broken' WHERE account_id = $1")
+        .bind(carol)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let h = outbound::held(&pool, Some(&key())).await.unwrap();
+    assert_eq!(h.len(), 3);
+    let row = |id: Uuid| h.iter().find(|r| r.message_id == id).unwrap();
+    let g = row(good);
+    assert!(!g.unreadable);
+    assert_eq!(g.address.as_deref(), Some("good@example.org"));
+    assert_eq!(
+        g.message_id_header.as_deref(),
+        Some("<good@oceanmail.test>")
+    );
+    assert!(g.detail.is_some());
+    for id in [bad, lost] {
+        let r = row(id);
+        assert!(r.unreadable, "{id}");
+        assert_eq!(
+            (
+                r.address.as_deref(),
+                r.detail.as_deref(),
+                r.message_id_header.as_deref()
+            ),
+            (None, None, None),
+            "{id}"
+        );
+        assert_eq!(r.status, "setup");
+        let line = serde_json::to_string(r).unwrap();
+        assert!(line.contains("\"unreadable\":true"), "{line}");
+    }
+    assert!(!serde_json::to_string(g).unwrap().contains("unreadable"));
+
+    let audit = audit_details(&pool, "outbound.held_listed").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["recipients"], 3);
+    assert_eq!(audit[0]["messages"], 3);
+    assert_eq!(audit[0]["unreadable_messages"], 2);
+    assert!(!audit[0].to_string().contains("@example.org"));
+
+    // Without the key nothing is opened, so nothing is marked.
+    let h = outbound::held(&pool, None).await.unwrap();
+    assert!(h.iter().all(|r| !r.unreadable && r.address.is_none()));
+}
+
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn release_puts_setup_back_and_it_is_delivered(pool: PgPool) {
     let smtp = FakeSmtp::start(RELAY, PASSWORD).await;
