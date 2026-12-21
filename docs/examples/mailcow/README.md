@@ -1,8 +1,18 @@
 # mailcow as the mail edge (lab example)
 
 Lab example only, for issue #38. Written against project
-[ADR-027](https://github.com/OceanMail/oceanmail-project/pull/116) as **PROPOSED**. Not a
-production configuration.
+[ADR-027](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-027-server-split-mailcow-wharf-web-database.md)
+and [ADR-029](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-029-internet-station-and-wharf-translator.md),
+both **PROPOSED**. Not a production configuration.
+
+**The BCC map below is lab only and is not a path for user mail.** The 2026-12-17 ruling
+in the project's `DECISIONS.md` (answering [SYNC.md](../../SYNC.md) open question 3) says new
+user mail reaches the Wharf only by reading the user's mailcow mailbox over IMAP after
+Dovecot has filed it. Production mailcow config does not BCC or transport user mail to the
+Wharf intake, and nothing in production fills the Station delivery queue from the intake.
+The IMAP pickup is #107. The parts of this example that stay valid for production are the
+mailcow domain and mailboxes (step 1), the size limit in `extra.cf` and the master-user
+note below.
 
 mailcow is the public SMTP/MX edge and the Internet mailbox. It runs **unmodified**:
 every OceanMail setting below is in an update-safe file or in mailcow's own settings,
@@ -24,11 +34,9 @@ BCC map is not a Postfix `recipient_bcc_maps` entry; it is an Rspamd postfilter
 Postfix port 591 during the milter scan, before Postfix has accepted the original and
 before Dovecot delivers it. So the intake can hold a message the mailbox does not have
 (see [the gaps below](#what-this-example-does-not-do)), which decision 5 rules out for
-production. This lab example takes the second option of [SYNC.md](../../SYNC.md) open
-question 3 (mailcow files the message *and* passes it to the intake) and accepts that
-gap; a hand-off that runs only after the mailbox has filed the message (the first
-option, IMAP) does not have it. How the intake copy and the mailbox are kept from
-disagreeing is still open there.
+production. That gap is why the 2026-12-17 ruling picks IMAP after filing and rejects
+the intake for user mail; this lab example keeps the intake only to exercise the LMTP code
+until a separate issue retires or repurposes it.
 
 ## Files
 
@@ -70,8 +78,7 @@ disagreeing is still open there.
   without a mailbox copy when Dovecot refuses the original (quota full), when a user
   Sieve rule discards it, or when the original fails after the milter (the client drops
   before the end-of-DATA reply, or a later Postfix stage refuses it). Decision 5 needs
-  this ruled out before production, for example by the IMAP hand-off of
-  [SYNC.md](../../SYNC.md) open question 3.
+  this ruled out, so production does not use this hand-off (2026-12-17 ruling, above).
 - **An intake copy of every filed message.** mailcow sends the BCC only when Rspamd's
   action is `no action`, `add header` or `rewrite subject`, or on a pre-result accept.
   A message Rspamd scores higher but that the user's settings still deliver reaches the
@@ -86,5 +93,6 @@ disagreeing is still open there.
 - **Reading the mailbox.** The Wharf reads the mailbox over IMAP as a Dovecot master user
   (#36). mailcow's static master user is set in `mailcow.conf`
   (`DOVECOT_MASTER_USER`, `DOVECOT_MASTER_PASS`); that credential is a Server key under
-  Q25, lab only.
-- **Outbound mail** to the Internet goes to mailcow by SMTP submission (#39).
+  Q25, lab only until the HSM custody decision (ADR-027 decisions 3 and 9). The master
+  user stays the access method (decision 10).
+- **Outbound mail** to the Internet goes to mailcow by authenticated SMTP submission (#39, ADR-027 decision 8).
