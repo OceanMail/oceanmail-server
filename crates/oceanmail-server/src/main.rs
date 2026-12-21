@@ -191,6 +191,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(h)?);
             }
             eprintln!("{} recipient(s) held", held.len());
+            let unreadable = held.iter().filter(|h| h.unreadable).count();
+            if unreadable > 0 {
+                eprintln!(
+                    "{unreadable} recipient(s) marked unreadable: their sealed data or account \
+                     key could not be opened with this mail key"
+                );
+            }
             Ok(())
         }
         ["outbound", "release", id] => {
