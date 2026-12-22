@@ -188,27 +188,35 @@ impl FailureLog {
     }
 
     fn accept_failed(&self, error: &io::Error, now: Instant) {
-        if let Some(suppressed) = lock(&self.accept).check(now) {
+        // Bound first, so the limiter's guard is dropped before the log line
+        // is written (server #131): slow log output must not block the other
+        // failure handlers.
+        let logged = lock(&self.accept).check(now);
+        if let Some(suppressed) = logged {
             tracing::warn!(%error, suppressed, "Station listener: accept failed");
         }
     }
 
     fn handshake_failed(&self, peer: SocketAddr, reason: &str, now: Instant) {
-        if let Some(suppressed) = lock(&self.handshake).check(now) {
+        let logged = lock(&self.handshake).check(now);
+        if let Some(suppressed) = logged {
             tracing::warn!(%peer, reason, suppressed, "Station listener: TLS handshake failed");
         }
     }
 
     /// Logs a summary for each kind whose window left lines out and is over.
+    /// Each guard is dropped before its line is written (server #131).
     fn flush(&self, now: Instant) {
-        if let Some(suppressed) = lock(&self.accept).flush(now) {
+        let accept = lock(&self.accept).flush(now);
+        if let Some(suppressed) = accept {
             tracing::warn!(
                 suppressed,
                 window_secs = self.window_secs,
                 "Station listener: accept failures left out of the log"
             );
         }
-        if let Some(suppressed) = lock(&self.handshake).flush(now) {
+        let handshake = lock(&self.handshake).flush(now);
+        if let Some(suppressed) = handshake {
             tracing::warn!(
                 suppressed,
                 window_secs = self.window_secs,
@@ -464,6 +472,54 @@ mod tests {
         );
         assert_eq!(count("accept failures left out"), 0, "{text}");
         assert!(summary[0].contains("window_secs=60"), "{text}");
+    }
+
+    /// A log writer that records, for each line, whether both limiters were
+    /// free while it was written.
+    #[derive(Clone)]
+    struct LockProbe {
+        log: FailureLog,
+        free: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl io::Write for LockProbe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let free = self.log.accept.try_lock().is_ok() && self.log.handshake.try_lock().is_ok();
+            self.free.lock().unwrap().push(free);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Server #131: no limiter lock is held while a failure or summary line
+    /// is written, so slow log output does not block the other handlers.
+    #[test]
+    fn no_limiter_lock_is_held_while_a_line_is_written() {
+        let t0 = Instant::now();
+        let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let log = FailureLog::new(LOG_LIMITS, t0);
+        let probe = LockProbe {
+            log: log.clone(),
+            free: Arc::default(),
+        };
+        let writer = probe.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..=LOG_BURST {
+                log.handshake_failed(peer, "not TLS", t0);
+                log.accept_failed(&io::Error::other("too many open files"), t0);
+            }
+            log.flush(t0 + LOG_WINDOW);
+        });
+        let free = probe.free.lock().unwrap().clone();
+        // The burst of each kind, and one summary of each.
+        assert!(free.len() as u32 >= 2 * LOG_BURST + 2, "{free:?}");
+        assert!(free.iter().all(|f| *f), "{free:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
