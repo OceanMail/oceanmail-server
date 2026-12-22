@@ -237,7 +237,8 @@ Station                                   Server (Station listener, TLS 1.3)
   `station reject-all-pending`, `station revoke CALL_SIGN`, `station disable CALL_SIGN`,
   `station enable CALL_SIGN`. All decisions are audited. A disabled Station keeps its
   certificates and grants, but cannot identify on this listener and is skipped when inbound
-  mail is queued, until it is enabled.
+  mail is queued, until it is enabled. Enabling it queues each active account's mail from the
+  fill window, so mail received while it was disabled reaches it (#130).
 
 | Path (Station listener) | Auth | Purpose |
 |---|---|---|
@@ -343,7 +344,12 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   `cancelled_at`. A grant that becomes active (holder confirmation) queues the account's mail
   received within the Station's fill window, and so does approving new hardware for a known
   Station, for each account active on it. Rows cancelled earlier are queued again. A disabled
-  Station is never filled. The window is `stations.fill_window_days`: 14 days by default, a
+  Station is never filled; `station enable` fills it for each account active on it, and the
+  `station.enabled` audit event gives `queued`, the number of rows queued (#130). The enable
+  locks the account rows of the Station's active and pending grants first, as a holder
+  confirmation does for its account (#98), so a delivery or confirmation in flight is queued by
+  one side or the other. When the queue moves to mailcow references (#106, #107), enable must
+  still fill the window. The window is `stations.fill_window_days`: 14 days by default, a
   lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
   ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.
 - Stored mail is sealed at rest (#22). Each account has its own random 256-bit content key,

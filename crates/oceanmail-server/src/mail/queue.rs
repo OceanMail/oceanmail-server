@@ -8,7 +8,8 @@
 //!   Station fills its working copy from the Server (section 4). Rows
 //!   cancelled earlier are queued again. Approving new hardware for an
 //!   existing Station does the same for every account active on it, since
-//!   the new hardware starts empty.
+//!   the new hardware starts empty. Re-enabling a disabled Station does the
+//!   same, since delivery skipped it while it was disabled (server #130).
 //!
 //! A revoked Station keeps its grants, so mail that arrives after the
 //! revocation is still queued for it, to be collected if it is approved

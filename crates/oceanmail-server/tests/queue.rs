@@ -303,6 +303,10 @@ async fn pause_after_audit(pool: &PgPool, action: &str) {
             "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
              WHEN (NEW.action = 'grant.confirmed') EXECUTE FUNCTION test_pause()"
         }
+        "station.enabled" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'station.enabled') EXECUTE FUNCTION test_pause()"
+        }
         other => panic!("no pause for {other}"),
     };
     sqlx::query(trigger).execute(pool).await.unwrap();
@@ -386,6 +390,173 @@ async fn mail_during_confirmation_is_queued_when_confirmation_commits_last(pool:
     let q = queue(&pool, a).await;
     assert_eq!(q.len(), 1, "the message is queued for the Station");
     assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+}
+
+async fn enabled_queued(pool: &PgPool, station_id: Uuid) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT detail->'queued' FROM audit_events \
+         WHERE action = 'station.enabled' AND subject = $1 ORDER BY id",
+    )
+    .bind(station_id.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Server #130: mail received while a Station was disabled is queued for it
+/// when it is enabled again, within its fill window, and the audit event
+/// says how many rows were queued.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn enabling_a_station_queues_the_mail_it_missed(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let carol = accounts::create(&pool, "carol", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    grant(&pool, a, "carol", carol, "kd7aaa").await;
+    let before = deliver(&pool, bob, 1).await;
+
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+    let missed = deliver(&pool, bob, 2).await;
+    let carols = deliver(&pool, carol, 1).await;
+    // Older than the 14-day fill window: not queued on enable.
+    age(&pool, missed[0], 30).await;
+    assert_eq!(queue(&pool, a).await.len(), 1, "skipped while disabled");
+
+    assert!(
+        stations::set_disabled(&pool, "kd7aaa", false)
+            .await
+            .unwrap()
+    );
+    let mut q: Vec<(Uuid, String)> = queue(&pool, a)
+        .await
+        .into_iter()
+        .map(|(id, s, _)| (id, s))
+        .collect();
+    q.sort();
+    let mut want = vec![
+        (before[0], "queued".to_string()),
+        (missed[1], "queued".to_string()),
+        (carols[0], "queued".to_string()),
+    ];
+    want.sort();
+    assert_eq!(q, want);
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(2)]);
+
+    // Enabling an enabled Station changes nothing and audits nothing.
+    assert!(
+        !stations::set_disabled(&pool, "kd7aaa", false)
+            .await
+            .unwrap()
+    );
+    assert_eq!(queue(&pool, a).await.len(), 3);
+    assert_eq!(enabled_queued(&pool, a).await.len(), 1);
+}
+
+/// Server #130: mail that arrives while the Station is enabled is queued,
+/// whichever transaction commits first. The delivery has filed the message
+/// and seen the Station disabled, and has not committed, when the operator
+/// enables it: the enable waits for it and its fill sees the message.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn mail_during_enable_is_queued_when_delivery_commits_last(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+
+    pause_after_audit(&pool, "inbound.accepted").await;
+    let delivery = {
+        let pool = pool.clone();
+        tokio::spawn(async move { deliver(&pool, bob, 1).await })
+    };
+    paused(&pool).await;
+    assert!(
+        stations::set_disabled(&pool, "kd7aaa", false)
+            .await
+            .unwrap()
+    );
+    let ids = delivery.await.unwrap();
+
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "the message is queued for the Station");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(1)]);
+}
+
+/// The enable has filled the queue and has not committed when the mail
+/// arrives: the delivery waits for it and then sees the Station enabled.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn mail_during_enable_is_queued_when_enable_commits_last(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+
+    pause_after_audit(&pool, "station.enabled").await;
+    let enable = {
+        let pool = pool.clone();
+        tokio::spawn(async move { stations::set_disabled(&pool, "kd7aaa", false).await })
+    };
+    paused(&pool).await;
+    let ids = deliver(&pool, bob, 1).await;
+    assert!(enable.await.unwrap().unwrap());
+
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "the message is queued for the Station");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(0)]);
+}
+
+/// A holder confirms a join while the Station is enabled. The confirmation
+/// has activated the grant and found the Station disabled, so its own fill
+/// queued nothing, and has not committed: the enable waits for it and its
+/// fill sees the new grant.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn mail_is_queued_when_a_confirmation_runs_during_enable(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let at = OffsetDateTime::now_utc();
+    home::station_event(&pool, a, Uuid::new_v4(), "bob", EventKind::Joined, at)
+        .await
+        .unwrap();
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+    let ids = deliver(&pool, bob, 1).await;
+
+    pause_after_audit(&pool, "grant.confirmed").await;
+    let confirmation = {
+        let pool = pool.clone();
+        tokio::spawn(async move { home::confirm(&pool, bob, "kd7aaa").await })
+    };
+    paused(&pool).await;
+    assert!(
+        stations::set_disabled(&pool, "kd7aaa", false)
+            .await
+            .unwrap()
+    );
+    confirmation.await.unwrap().unwrap();
+
+    let q = queue(&pool, a).await;
+    assert_eq!(q.len(), 1, "the message is queued for the Station");
+    assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(1)]);
 }
 
 /// Wait until some other session is blocked on a row lock.
