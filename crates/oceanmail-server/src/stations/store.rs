@@ -361,7 +361,9 @@ pub async fn revoke(db: &PgPool, call_sign: &str) -> Result<u64, StationsError> 
 
 /// Disable or re-enable a Station. A disabled Station cannot identify on
 /// the mutual-TLS listener and is skipped by delivery; its certificates and
-/// grants are kept. Returns `false` if it was already in that state.
+/// grants are kept. Re-enabling queues each active account's mail from the
+/// Station's fill window, so mail received while it was disabled reaches it
+/// (server #130). Returns `false` if it was already in that state.
 pub async fn set_disabled(
     db: &PgPool,
     call_sign: &str,
@@ -385,17 +387,43 @@ pub async fn set_disabled(
     .await?
     .rows_affected()
         > 0;
-    if changed {
+    if changed && disabled {
         audit::record(
             &mut *tx,
             "stations",
-            if disabled {
-                "station.disabled"
-            } else {
-                "station.enabled"
-            },
+            "station.disabled",
             Some(&station_id.to_string()),
             serde_json::json!({ "call_sign": call_sign }),
+        )
+        .await?;
+    } else if changed {
+        // Wait for deliveries and grant confirmations in flight for the
+        // accounts on this Station, and hold new ones until this commits,
+        // as `home::store::confirm` does for one account (server #98).
+        // Otherwise a delivery or confirmation that still saw the Station
+        // disabled, and that the fill below cannot see yet, would reach no
+        // Station queue. `deliver_inbound` takes the account row `FOR
+        // SHARE` and `confirm` takes it `FOR NO KEY UPDATE`, each before
+        // the grant row; this takes the account rows before the fill reads
+        // the grants, in id order so two enables cannot deadlock. A new
+        // pending grant needs a Station notice, which waits for the Station
+        // row this transaction holds.
+        sqlx::query(
+            "SELECT 1 FROM accounts WHERE id IN ( \
+               SELECT account_id FROM account_station_grants \
+               WHERE station_id = $1 AND status IN ('active', 'pending')) \
+             ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
+        let queued = crate::mail::queue::fill_station(&mut tx, station_id).await?;
+        audit::record(
+            &mut *tx,
+            "stations",
+            "station.enabled",
+            Some(&station_id.to_string()),
+            serde_json::json!({ "call_sign": call_sign, "queued": queued }),
         )
         .await?;
     }

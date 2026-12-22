@@ -107,9 +107,12 @@ async fn a_disabled_station_cannot_identify_or_receive_mail(pool: PgPool) {
     .unwrap();
     assert!(queued_for(&pool, m).await.is_empty());
     assert_eq!(audited(&pool, "station.disabled", id).await, 1);
+    let missed = m;
 
-    // Enable: the same certificate works again and delivery resumes.
+    // Enable: the same certificate works again, the mail it missed is
+    // queued (server #130), and delivery resumes.
     assert!(store::set_disabled(&pool, "kd7abc", false).await.unwrap());
+    assert_eq!(queued_for(&pool, missed).await, vec![id]);
     assert!(!store::set_disabled(&pool, "kd7abc", false).await.unwrap());
     assert!(store::identify(&pool, &cert).await.unwrap().is_some());
     let m = mail::deliver_inbound(
