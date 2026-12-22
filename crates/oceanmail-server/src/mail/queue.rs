@@ -96,10 +96,16 @@ pub async fn fill(
 }
 
 /// [`fill`] for every account with an active grant on `station_id`.
+///
+/// The active grants are locked `FOR SHARE` until the caller commits (server
+/// #132). A departure updates its grant row first: one in flight is waited
+/// for and its grant is then no longer active, so its mail is not queued
+/// again; one that starts later waits for this transaction, and its cancel
+/// then sees the rows queued here.
 pub async fn fill_station(conn: &mut PgConnection, station_id: Uuid) -> Result<u64, sqlx::Error> {
     let accounts: Vec<Uuid> = sqlx::query_scalar(
         "SELECT account_id FROM account_station_grants \
-         WHERE station_id = $1 AND status = 'active'",
+         WHERE station_id = $1 AND status = 'active' ORDER BY account_id FOR SHARE",
     )
     .bind(station_id)
     .fetch_all(&mut *conn)

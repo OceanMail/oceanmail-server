@@ -348,7 +348,9 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   `station.enabled` audit event gives `queued`, the number of rows queued (#130). The enable
   locks the account rows of the Station's active and pending grants first, as a holder
   confirmation does for its account (#98), so a delivery or confirmation in flight is queued by
-  one side or the other. When the queue moves to mailcow references (#106, #107), enable must
+  one side or the other. Every fill of a whole Station (enable, new hardware) locks the active
+  grants it fills `FOR SHARE`, so a holder departure in flight is waited for and not refilled,
+  and one that starts later waits and cancels what the fill queued. When the queue moves to mailcow references (#106, #107), enable must
   still fill the window. The window is `stations.fill_window_days`: 14 days by default, a
   lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
   ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.

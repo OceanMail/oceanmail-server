@@ -307,6 +307,10 @@ async fn pause_after_audit(pool: &PgPool, action: &str) {
             "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
              WHEN (NEW.action = 'station.enabled') EXECUTE FUNCTION test_pause()"
         }
+        "grant.departed_by_holder" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'grant.departed_by_holder') EXECUTE FUNCTION test_pause()"
+        }
         other => panic!("no pause for {other}"),
     };
     sqlx::query(trigger).execute(pool).await.unwrap();
@@ -557,6 +561,78 @@ async fn mail_is_queued_when_a_confirmation_runs_during_enable(pool: PgPool) {
     assert_eq!(q.len(), 1, "the message is queued for the Station");
     assert_eq!((q[0].0, q[0].1.as_str()), (ids[0], "queued"));
     assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(1)]);
+}
+
+/// Server #132 (Codex review): a holder who leaves while the Station is
+/// enabled ends with no queued mail there, whichever commits first. Here the
+/// departure has cancelled the queue and not committed when the enable runs.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn departure_during_enable_is_not_refilled_when_departure_commits_last(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    deliver(&pool, bob, 1).await;
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+    deliver(&pool, bob, 1).await;
+
+    pause_after_audit(&pool, "grant.departed_by_holder").await;
+    let departure = {
+        let pool = pool.clone();
+        tokio::spawn(async move { home::holder_depart(&pool, bob, "kd7aaa").await })
+    };
+    paused(&pool).await;
+    assert!(
+        stations::set_disabled(&pool, "kd7aaa", false)
+            .await
+            .unwrap()
+    );
+    departure.await.unwrap().unwrap();
+
+    assert!(
+        statuses(&queue(&pool, a).await)
+            .iter()
+            .all(|s| *s == ("cancelled", Some("departed"))),
+        "{:?}",
+        queue(&pool, a).await
+    );
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(0)]);
+}
+
+/// The enable has filled the queue and not committed when the holder
+/// leaves: the departure waits for it and cancels what it queued.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn departure_during_enable_cancels_the_fill_when_enable_commits_first(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    assert!(stations::set_disabled(&pool, "kd7aaa", true).await.unwrap());
+    deliver(&pool, bob, 2).await;
+
+    pause_after_audit(&pool, "station.enabled").await;
+    let enable = {
+        let pool = pool.clone();
+        tokio::spawn(async move { stations::set_disabled(&pool, "kd7aaa", false).await })
+    };
+    paused(&pool).await;
+    home::holder_depart(&pool, bob, "kd7aaa").await.unwrap();
+    assert!(enable.await.unwrap().unwrap());
+
+    assert_eq!(enabled_queued(&pool, a).await, [serde_json::json!(2)]);
+    assert_eq!(
+        statuses(&queue(&pool, a).await),
+        [
+            ("cancelled", Some("departed")),
+            ("cancelled", Some("departed"))
+        ]
+    );
 }
 
 /// Wait until some other session is blocked on a row lock.
