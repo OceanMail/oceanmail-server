@@ -317,6 +317,35 @@ because without it the mailbox cannot be read. After each mailcow update, check 
 `mail_crypt` is still loaded. The checked source lines, what this protects and what it does
 not, and the operating rules are in [examples/mailcow/MAIL_CRYPT.md](examples/mailcow/MAIL_CRYPT.md).
 
+## mailcow credentials: custody and rotation (owner decision Q62, #5)
+
+The owner's answer of 2026-12-21 (Q62, recorded on [#5](https://github.com/OceanMail/oceanmail-server/issues/5)).
+It names who holds each mailcow credential and who rotates it. Nothing here is automated, and
+rotation tooling is not part of this repository.
+
+| Credential | Held by | Setting | Rotated by |
+|---|---|---|---|
+| DKIM signing key | mailcow, which signs outbound mail (ADR-027 decision 8). Never in the Wharf or this repository | mailcow's own | Operator |
+| SMTP relay account password | the Wharf (#39) | `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE` | Operator |
+| Dovecot master user password | the Wharf (#36) | `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE` | Operator |
+| mailcow API key | the Wharf for now (#40). It moves to Harbormaster with mailbox provisioning (ADR-029 decision 11, #104) | `OCEANMAIL_MAILCOW_API_KEY_FILE` | Operator |
+
+- **When:** yearly, and on any staff change. Both are named defaults, tunable, and lab
+  placeholders until the owner sets them.
+- **Custody:** the three Wharf credentials are Server keys in owner-only files. They are lab
+  only on disk (Q25, ADR-027 decision 3) until HSM custody at Server 0.5 (ADR-027 decision 9).
+  The loader is `keyfile.rs`, and #101 wipes them in memory after use.
+- **Changing one:** change it in mailcow first, then replace the file and restart `serve`. Each
+  file is read once, when its client is built: the SMTP relay password when `serve` starts the
+  outbound worker. `serve` does not build the IMAP or API clients yet. Between the change in
+  mailcow and the restart, submissions fail at the relay login. The outbound queue holds those
+  recipients as `setup` for the operator (see "Outbound Internet mail"), and
+  `outbound release` sends them once the restart is done.
+- **Backups** follow ADR-029 decision 16.15: nightly encrypted backups to a second provider
+  and site, a monthly restore test, and backup keys also kept offline. A credential file is
+  backed up under the same Q25 handling as any other Server key.
+- Examples and docs use placeholders only, never a real credential, host or inventory.
+
 ## Inbound Internet mail (lab only)
 
 ```text
