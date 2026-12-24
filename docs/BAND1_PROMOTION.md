@@ -1,0 +1,163 @@
+# Band 1 promotion records (v1, proposed)
+
+Status: **PROPOSED** contract. The reference verifier is implemented, along with the
+signing function and the fixtures. The request flow, from a Harbormaster Operator to the
+Wharf, is not implemented, and neither is the route that carries records to Stations
+(see [Open](#open)). Issue: #3 (Server Q10).
+
+[ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md)
+and ADR-009 let only an authenticated, authorized Server designation move eligible public
+shared data, such as a security update or a piracy notice, from Band 3 to Band 1. A client
+flag is not enough.
+
+**Decided (owner, 2026-12-21, on #3):**
+
+- A Harbormaster **Operator** requests a Band 1 promotion.
+- The **Wharf signs** a promotion record with its directory signing key, the key Stations
+  already trust (ADR-029 decision 14).
+- The record binds:
+  - the scope;
+  - the item ID (the content fingerprint);
+  - the issue time;
+  - a short expiry;
+  - a unique ID, so a replay can be refused.
+- Stations verify records offline. They refuse a record that is expired, replayed,
+  unsigned or of the wrong scope.
+- A promotion never becomes Emergency or the route-establishment exception.
+
+Everything else here is working design.
+
+## Record
+
+The signed bytes are UTF-8 JSON:
+
+```json
+{
+  "format": "oceanmail-band1-promotion",
+  "v": 1,
+  "kind": "promotion",
+  "promotion_id": "6c1f4e2a-8d3b-4f5a-9e7c-1b2d3f4a5c6e",
+  "item_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "item_size": 18432,
+  "scope": {"grid": true, "call_signs": []},
+  "issued_at": "2027-01-15T12:00:00Z",
+  "expires_at": "2027-01-15T18:00:00Z",
+  "directory_key_id": "(32 hex)"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format`, `v` | Always `oceanmail-band1-promotion` and `1`. Readers refuse anything else. |
+| `kind` | `promotion` carries the item in Band 1. `withdrawal` cancels the promotion with the same `promotion_id`. |
+| `promotion_id` | A UUID, unique per promotion. It is the replay key. A withdrawal carries the ID it cancels. |
+| `item_id` | The OCP fingerprint of the public update: the first 16 bytes of the SHA-256 of the item as sent, in lowercase hex. Public items (Bands 1 and 3) are not sealed (ADR-009), so the fingerprint is stable. |
+| `item_size` | The item's size in bytes, more than 0, so a Station can judge it against its Band 1 cap before it fetches the item. |
+| `scope` | Either the whole Grid (`grid: true` with an empty `call_signs`) or the listed Stations (`grid: false` with at least one call sign). Any other combination is refused. |
+| `issued_at`, `expires_at` | The validity period. It must not be empty, and it may be at most `MAX_PROMOTION_LIFETIME`, a named default of 24 hours. |
+| `directory_key_id` | Which directory key signed the record. |
+
+The record has **no band field**, and readers refuse unknown fields. So a record can never
+ask for Band 0, nor for the full-lease route-establishment exception. Accepting it means
+exactly one thing: carry this item in Band 1, under the normal Band 1 cap, until
+`expires_at`.
+
+A record is carried as:
+
+```json
+{"record": "(base64url bytes)", "signature": "(base64url, 64 bytes)", "directory_key_id": "(32 hex)"}
+```
+
+## Signature
+
+- The record is signed with the **directory key** (Ed25519,
+  [KEY_DIRECTORY.md](KEY_DIRECTORY.md)), under its own prefix:
+  `"OceanMail band 1 promotion v1\0"`, followed by the record bytes exactly as carried.
+- The prefix differs from the key-record prefix (`"OceanMail station key record v1\0"`). So a
+  key-record signature never verifies as a promotion, and a promotion signature never
+  verifies as a key record (fixture `key-record-context`).
+- Readers verify the signature over the bytes before they parse them, and never
+  re-serialize a record.
+- Under Q25 the directory key is lab only on disk until HSM custody (ADR-027 decisions 3
+  and 9).
+
+## What a Station does with a record
+
+All of this works offline: it needs only the provisioned directory public key and the
+Station's clock. The checks run in this order, and the first failure decides the result.
+
+1. **Key:** `directory_key_id` must be the provisioned key's ID. If not: `wrong_directory_key`.
+2. **Encoding:** `record` and `signature` must be base64url. If not: `encoding`.
+3. **Signature:** it must verify under the promotion prefix. If not: `bad_signature`. That
+   covers an unsigned record, tampered bytes and another key claiming the right ID.
+4. **Shape:** the strict JSON and field rules above. If not: `format`. The lifetime rule's
+   failure is `lifetime`.
+5. **Clock:** `now + 5 minutes` must not be before `issued_at` (`not_yet_valid`), and `now`
+   must be before `expires_at` (`expired`). Five minutes is `CLOCK_SKEW`, a named default.
+6. **Scope:** the Station's own call sign must be covered. If not: `wrong_scope`.
+7. **Replay:** the Station keeps every `promotion_id` it has acted on, until the latest
+   `expires_at` of any record it accepted for that ID.
+   - A `promotion` whose ID was already promoted is refused as `replayed`, whatever its bytes.
+   - A `promotion` whose ID was already withdrawn is refused as `withdrawn`.
+   - A second `withdrawal` for an ID is refused as `replayed`.
+   - A `withdrawal` is acted on even when the Station never saw the promotion, so a promotion
+     that arrives later is refused.
+   - Refused records are not remembered.
+
+When all checks pass, a promotion makes the item Band 1 until `expires_at`, and a withdrawal
+returns it to Band 3. The Station promotes only an item it holds, or one it fetches as an
+ordinary public item, whose fingerprint equals `item_id`.
+
+**Every failure fails closed:** the item stays where it was (Band 3), the Station logs the
+reason code, and nothing is escalated. A record that fails one Station's check can still be
+passed on to other Stations, because each Station checks its own scope.
+
+A withdrawal should carry the same `expires_at` as its promotion. A shorter one still blocks
+the promotion, because IDs are kept until the latest expiry seen for them.
+
+The reference implementation is `SignedPromotion::verify`, `Promotion::check` and
+`ReplayGuard::admit` in
+[`crates/oceanmail-server/src/keys/promotion.rs`](../crates/oceanmail-server/src/keys/promotion.rs).
+
+## Fixtures
+
+[fixtures/promotion/](fixtures/promotion/) holds 19 files. Each has:
+
+- `directory_public_key` (base64url);
+- the Station's call sign;
+- `steps` to run in order against one fresh replay store. Each step is
+  `{"now", "signed", "expect"}`, and `expect` is `band1`, `withdrawn` or
+  `refused:<code>`.
+
+The keys are fixed test keys, and Ed25519 signatures are deterministic, so the files are
+reproducible. Two tests in `promotion/fixtures.rs` keep them honest. One checks that the
+files are exactly what the builders make: rewrite them with
+`OCEANMAIL_WRITE_FIXTURES=1 cargo test -p oceanmail-server promotion`. The other runs every
+file from disk as a Station would.
+
+| Fixture | Expect |
+|---|---|
+| `grid`, `scoped`, `clock-skew`, `independent` | accepted |
+| `wrong-scope`, `expired`, `not-yet-valid`, `lifetime` | refused by clock, scope or lifetime |
+| `replayed`, `replayed-other-bytes`, `withdrawn`, `withdrawn-first` | replay and withdrawal rules |
+| `bad-signature`, `unsigned`, `tampered`, `wrong-key`, `key-id-spoof`, `key-record-context` | refused by key or signature |
+| `band-field` | a record naming Band 0 is refused as `format` |
+
+The Station runs these as negative tests of its own verifier (#3, criterion 4: a Station
+issue, filed once this contract lands).
+
+## Open
+
+1. **The request flow.** A Harbormaster Operator's request reaches the Wharf through the
+   internal API (`HARBORMASTER_API.md`, proposed in #136; not in its 0.1), and the Wharf
+   signs it. Until Harbormaster exists, an operator command on the Wharf can stand in for
+   it. Its audit event must name the Operator.
+2. **Carriage to Stations.** Records ride the gateway exchange (`GATEWAY_API.md` (proposed in #136))
+   and Band 1 broadcasts. Records are public and signed, so any path is safe. The route and
+   the OCP item kind are not specified yet.
+3. **Limits.** These are lab placeholders until the owner sets them:
+   - `MAX_PROMOTION_LIFETIME`: 24 hours;
+   - `CLOCK_SKEW`: 5 minutes;
+   - whether a Station caps how many promotions it holds at once.
+4. **Clock trust.** A Station whose clock is far wrong refuses valid records or keeps
+   expired ones. How a Station without GPS or NTP sets its clock is Station work.
