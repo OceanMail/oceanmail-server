@@ -1,0 +1,16 @@
+{
+  "description": "A record that tries to name a band (here Band 0, Emergency): unknown fields are refused.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "station": "wkrp",
+  "steps": [
+    {
+      "expect": "refused:format",
+      "now": "2027-01-15T12:10:00Z",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJiYW5kIjowLCJkaXJlY3Rvcnlfa2V5X2lkIjoiZmU4MTJjMTJmM2FiNGNlNmFjNWRiNjlhYzM1MmY5MDYiLCJleHBpcmVzX2F0IjoiMjAyNy0wMS0xNVQxODowMDowMFoiLCJmb3JtYXQiOiJvY2Vhbm1haWwtYmFuZDEtcHJvbW90aW9uIiwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJpdGVtX2lkIjoiMGYxZTJkM2M0YjVhNjk3ODg3OTZhNWI0YzNkMmUxZjAiLCJpdGVtX3NpemUiOjE4NDMyLCJraW5kIjoicHJvbW90aW9uIiwicHJvbW90aW9uX2lkIjoiNmMxZjRlMmEtOGQzYi00ZjVhLTllN2MtMWIyZDNmNGE1YzZlIiwic2NvcGUiOnsiY2FsbF9zaWducyI6W10sImdyaWQiOnRydWV9LCJ2IjoxfQ",
+        "signature": "NLFLrZSHoTP4JtTL4PDo69h3IuVuEKVtMdAA-aNh2FeWvxsNLaz7an8flMUXpc5iu-yeSldbPmL_21HJLwlfCQ"
+      }
+    }
+  ]
+}

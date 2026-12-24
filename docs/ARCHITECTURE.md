@@ -499,6 +499,11 @@ renews and revokes with `oceanmail-server keys ...`; the Ed25519 signing key is 
 those commands, never by `serve`. Built on ADR-027, which is PROPOSED. The signing key on disk
 is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 
+The same key signs **Band 1 promotion records** for urgent public updates, under a separate
+signing prefix (#3, owner decision 2026-12-21). `keys::promotion` holds the reference
+Station-side checks: signature, shape, expiry, scope and replay. A promotion is only ever
+Band 1. Nothing signs or serves records yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
+
 ## Retention and cleanup (provisional)
 
 `retention` deletes short-lived operational rows in batches of 5000: ended sessions,
