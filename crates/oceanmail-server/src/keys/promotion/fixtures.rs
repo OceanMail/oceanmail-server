@@ -211,6 +211,18 @@ fn all() -> Vec<(String, Value)> {
             ],
         ),
         fixture(
+            "withdrawn-first-short",
+            "A withdrawal valid for 1 hour arrives first; a copy of the 6-hour promotion arrives 2 hours later and is still refused.",
+            vec![
+                step(
+                    t0(),
+                    &signed(&promotion(PromotionKind::Withdrawal, ID_A, grid(), 1)),
+                    "withdrawn",
+                ),
+                step(t0() + Duration::hours(2), &p, "refused:withdrawn"),
+            ],
+        ),
+        fixture(
             "independent",
             "Two promotions with different ids are both acted on.",
             vec![

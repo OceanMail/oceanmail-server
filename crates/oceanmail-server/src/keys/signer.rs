@@ -23,7 +23,7 @@ pub const DIRECTORY_ALG: &str = "ed25519";
 /// sign something that verifies as anything other than a key record.
 pub const SIGNING_CONTEXT: &[u8] = b"OceanMail station key record v1\0";
 /// Prefix of a Band 1 promotion record (`docs/BAND1_PROMOTION.md`). It differs
-/// from [`SIGNING_CONTEXT`] in its tenth byte, so a signature over one can
+/// from [`SIGNING_CONTEXT`] at its eleventh byte (index 10), so a signature over one can
 /// never verify as the other.
 pub const PROMOTION_CONTEXT: &[u8] = b"OceanMail band 1 promotion v1\0";
 

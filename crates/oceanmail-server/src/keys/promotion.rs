@@ -219,6 +219,10 @@ pub enum Admitted {
 
 /// The ids a Station has acted on, kept until their records expire, so the
 /// same record (or another with the same id) is never acted on twice.
+///
+/// This reference keeps them in memory. A Station must keep them **durably**
+/// and write an entry before it acts on the record, so a restart never lets a
+/// withdrawn promotion back in (`docs/BAND1_PROMOTION.md`, step 7).
 #[derive(Debug, Default)]
 pub struct ReplayGuard {
     seen: HashMap<Uuid, (PromotionKind, OffsetDateTime)>,
@@ -238,12 +242,19 @@ impl ReplayGuard {
         p.check(call_sign, now)?;
         // An id can be forgotten once its record could no longer pass `check`.
         self.seen.retain(|_, (_, expires)| *expires > now);
-        // Keep an id as long as any record seen for it is valid, so a
-        // withdrawal that expires first cannot let its promotion back in.
-        let keep = self
-            .seen
-            .get(&p.promotion_id)
-            .map_or(p.expires_at, |(_, e)| (*e).max(p.expires_at));
+        // Keep an id as long as any record for it could still pass `check`.
+        // A promotion it cancels was issued no later than the withdrawal, so
+        // it expires by the withdrawal's `issued_at` plus the longest
+        // lifetime: keeping a withdrawn id that long blocks the promotion even
+        // when it arrives after the withdrawal and the withdrawal's own expiry
+        // is shorter.
+        let mut keep = p.expires_at;
+        if p.kind == PromotionKind::Withdrawal {
+            keep = keep.max(p.issued_at + MAX_PROMOTION_LIFETIME);
+        }
+        if let Some((_, e)) = self.seen.get(&p.promotion_id) {
+            keep = keep.max(*e);
+        }
         match (p.kind, self.seen.get(&p.promotion_id).map(|(k, _)| *k)) {
             (PromotionKind::Promotion, None) => {
                 self.seen

@@ -96,13 +96,19 @@ Station's clock. The checks run in this order, and the first failure decides the
    must be before `expires_at` (`expired`). Five minutes is `CLOCK_SKEW`, a named default.
 6. **Scope:** the Station's own call sign must be covered. If not: `wrong_scope`.
 7. **Replay:** the Station keeps every `promotion_id` it has acted on, until the latest
-   `expires_at` of any record it accepted for that ID.
+   `expires_at` of any record it accepted for that ID. A withdrawn ID is kept at least until
+   the withdrawal's `issued_at` plus `MAX_PROMOTION_LIFETIME`. Any promotion it cancels was
+   issued earlier, so it has expired by then.
+   - The Station keeps this store **durably**, across restarts, until those times. It writes
+     the entry before it acts on the record. A reboot must never undo a withdrawal: that
+     would let a relayed copy of the promotion put the item back in Band 1.
    - A `promotion` whose ID was already promoted is refused as `replayed`, whatever its bytes.
    - A `promotion` whose ID was already withdrawn is refused as `withdrawn`.
    - A second `withdrawal` for an ID is refused as `replayed`.
    - A `withdrawal` is acted on even when the Station never saw the promotion, so a promotion
      that arrives later is refused.
-   - Refused records are not remembered.
+   - Refused records are not remembered. So a forged or replayed record can never make the
+     Station keep an ID longer.
 
 When all checks pass, a promotion makes the item Band 1 until `expires_at`, and a withdrawal
 returns it to Band 3. The Station promotes only an item it holds, or one it fetches as an
@@ -112,8 +118,11 @@ ordinary public item, whose fingerprint equals `item_id`.
 reason code, and nothing is escalated. A record that fails one Station's check can still be
 passed on to other Stations, because each Station checks its own scope.
 
-A withdrawal should carry the same `expires_at` as its promotion. A shorter one still blocks
-the promotion, because IDs are kept until the latest expiry seen for them.
+**The Wharf's duty:** a withdrawal carries the same `expires_at` as the promotion it cancels.
+A Station cannot check that, since it may never have seen the promotion. The Station's rule
+in step 7 still blocks the promotion when a withdrawal is shorter, and also when the
+withdrawal arrives first (fixture `withdrawn-first-short`). Over store-and-forward, a late
+copy of the promotion is the normal case.
 
 The reference implementation is `SignedPromotion::verify`, `Promotion::check` and
 `ReplayGuard::admit` in
@@ -121,7 +130,7 @@ The reference implementation is `SignedPromotion::verify`, `Promotion::check` an
 
 ## Fixtures
 
-[fixtures/promotion/](fixtures/promotion/) holds 19 files. Each has:
+[fixtures/promotion/](fixtures/promotion/) holds 20 files. Each has:
 
 - `directory_public_key` (base64url);
 - the Station's call sign;
@@ -139,7 +148,7 @@ file from disk as a Station would.
 |---|---|
 | `grid`, `scoped`, `clock-skew`, `independent` | accepted |
 | `wrong-scope`, `expired`, `not-yet-valid`, `lifetime` | refused by clock, scope or lifetime |
-| `replayed`, `replayed-other-bytes`, `withdrawn`, `withdrawn-first` | replay and withdrawal rules |
+| `replayed`, `replayed-other-bytes`, `withdrawn`, `withdrawn-first`, `withdrawn-first-short` | replay and withdrawal rules |
 | `bad-signature`, `unsigned`, `tampered`, `wrong-key`, `key-id-spoof`, `key-record-context` | refused by key or signature |
 | `band-field` | a record naming Band 0 is refused as `format` |
 
