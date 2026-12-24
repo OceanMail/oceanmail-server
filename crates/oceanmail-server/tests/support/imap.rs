@@ -1,6 +1,6 @@
 //! Fake IMAP server: a Dovecot master-user login, then read-only access to a
 //! fixed INBOX per user (RFC 9051 subset: CAPABILITY, LOGIN, AUTHENTICATE
-//! PLAIN, SELECT, EXAMINE, FETCH, UID FETCH, NOOP, LOGOUT).
+//! PLAIN, SELECT, EXAMINE, FETCH, UID FETCH, UID SEARCH SINCE, NOOP, LOGOUT).
 //!
 //! Dovecot accepts a master user in two forms, and so does the fake:
 //! `LOGIN "user*master" "master-password"` (the `*` separator) and
@@ -30,8 +30,11 @@ pub struct Login {
 struct State {
     master: String,
     password: String,
-    /// user -> INBOX messages; message i has UID i + 1.
-    inboxes: HashMap<String, Vec<Vec<u8>>>,
+    /// user -> INBOX messages with their internal date; message i has
+    /// UID i + 1.
+    inboxes: HashMap<String, Vec<(Vec<u8>, time::Date)>>,
+    /// Commands received after login, as sent (tag removed).
+    commands: Vec<String>,
     logins: Vec<Login>,
     failed_logins: usize,
 }
@@ -58,12 +61,23 @@ impl FakeImap {
         }
     }
 
-    /// Appends a message to `user`'s INBOX; returns its UID.
+    /// Appends a message to `user`'s INBOX, filed today (UTC); returns its UID.
     pub fn add_message(&self, user: &str, raw: &[u8]) -> u32 {
+        self.add_message_on(user, raw, time::OffsetDateTime::now_utc().date())
+    }
+
+    /// Appends a message to `user`'s INBOX with internal date `date`;
+    /// returns its UID.
+    pub fn add_message_on(&self, user: &str, raw: &[u8], date: time::Date) -> u32 {
         let mut st = self.state.lock().unwrap();
         let inbox = st.inboxes.entry(user.into()).or_default();
-        inbox.push(raw.to_vec());
+        inbox.push((raw.to_vec(), date));
         inbox.len() as u32
+    }
+
+    /// Every command sent after a login, in order, without its tag.
+    pub fn commands(&self) -> Vec<String> {
+        self.state.lock().unwrap().commands.clone()
     }
 
     pub fn logins(&self) -> Vec<Login> {
@@ -114,6 +128,9 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
         }
         let mut out = Vec::new();
         let mut done = false;
+        if user.is_some() {
+            state.lock().unwrap().commands.push(rest.join(" "));
+        }
         match (cmd.as_str(), user.is_some()) {
             ("CAPABILITY", _) => {
                 out.extend_from_slice(b"* CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN\r\n");
@@ -183,6 +200,38 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                     no(&mut out, tag, "[NONEXISTENT] only INBOX exists here");
                 }
             }
+            ("UID", true)
+                if selected
+                    && args
+                        .first()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("SEARCH")) =>
+            {
+                match args {
+                    [_, since, date] if since.eq_ignore_ascii_case("SINCE") => {
+                        match parse_date(date) {
+                            Some(since) => {
+                                let st = state.lock().unwrap();
+                                let inbox = st
+                                    .inboxes
+                                    .get(user.as_deref().unwrap())
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let mut line = String::from("* SEARCH");
+                                for (i, (_, d)) in inbox.iter().enumerate() {
+                                    if *d >= since {
+                                        line.push_str(&format!(" {}", i + 1));
+                                    }
+                                }
+                                line.push_str("\r\n");
+                                out.extend_from_slice(line.as_bytes());
+                                ok(&mut out, tag, "SEARCH done");
+                            }
+                            None => bad(&mut out, tag, "bad date"),
+                        }
+                    }
+                    _ => bad(&mut out, tag, "only UID SEARCH SINCE is supported"),
+                }
+            }
             ("FETCH", true) | ("UID", true) if selected => {
                 let by_uid = cmd == "UID";
                 let set = if by_uid {
@@ -202,7 +251,7 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
                         for n in members(set, inbox.len() as u32) {
-                            let raw = &inbox[n as usize - 1];
+                            let raw = &inbox[n as usize - 1].0;
                             out.extend_from_slice(
                                 format!(
                                     "* {n} FETCH (UID {n} RFC822.SIZE {} BODY[] {{{}}}\r\n",
@@ -350,4 +399,21 @@ fn members(set: &str, max: u32) -> Vec<u32> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// `d-Mon-yyyy` (RFC 9051 `date`), the only form the client sends.
+fn parse_date(s: &str) -> Option<time::Date> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = s.split('-');
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month = parts.next()?;
+    let year: i32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let m = MONTHS.iter().position(|x| *x == month)?;
+    let month = time::Month::try_from(u8::try_from(m + 1).ok()?).ok()?;
+    time::Date::from_calendar_date(year, month, day).ok()
 }

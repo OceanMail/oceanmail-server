@@ -21,6 +21,7 @@
 pub mod address;
 pub mod api;
 pub mod crypto;
+pub mod fill;
 pub mod outbound;
 pub mod queue;
 pub mod store;
