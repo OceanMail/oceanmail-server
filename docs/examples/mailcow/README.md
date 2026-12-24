@@ -46,3 +46,8 @@ is removed (owner Q63, #120). The IMAP pickup is #107.
   Q25, lab only until the HSM custody decision (ADR-027 decisions 3 and 9). The master
   user stays the access method (decision 10).
 - **Outbound mail** to the Internet goes to mailcow by authenticated SMTP submission (#39, ADR-027 decision 8).
+- **Credentials.** Who holds and who rotates the DKIM key, the relay password, the master
+  password and the mailcow API key (owner decision Q62: the Operator, yearly and on any staff
+  change; the API key moves to Harbormaster) is in
+  [ARCHITECTURE.md](../../ARCHITECTURE.md#mailcow-credentials-custody-and-rotation-owner-decision-q62-5).
+  No file in this example holds a credential.
