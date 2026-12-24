@@ -1,0 +1,34 @@
+{
+  "description": "Station back after cursor_keep: refused, then exchanges again with ack_cursor null for a full manifest (8.3).",
+  "request": {
+    "method": "POST",
+    "path": "/v0/station/exchange",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "exchange_id": "<uuid>",
+      "ack_cursor": "<text, older than cursor_keep>",
+      "directory_version": 12,
+      "accounts": [
+        "<uuid>"
+      ],
+      "confirmations": [],
+      "deletes": [],
+      "flags": [],
+      "usage": [],
+      "relay": []
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "error": "<text>",
+      "code": "refused",
+      "reason": "cursor_expired"
+    }
+  }
+}

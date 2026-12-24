@@ -1,0 +1,25 @@
+{
+  "description": "The same push again: same receipt, nothing filed twice (5.2, 8.1).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/station/items/5d2c8e0a4b6f1e3d7c9a2b4e6f8d0c1a",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "2210"
+    },
+    "body": "<the same bytes>"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "item_id": "5d2c8e0a4b6f1e3d7c9a2b4e6f8d0c1a",
+      "status": "wharf_stored",
+      "at": "{at}",
+      "receipt": "{r}"
+    }
+  }
+}

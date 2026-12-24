@@ -1,0 +1,32 @@
+{
+  "description": "The Wharf reports running usage totals (5.1).",
+  "request": {
+    "method": "POST",
+    "path": "/v0/wharf/usage",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "report_id": "<uuid>",
+      "reports": [
+        {
+          "account_id": "<uuid>",
+          "period": "2026-12",
+          "limits_revision": 17,
+          "used_send_bytes": 1200450,
+          "used_receive_bytes": 3002210,
+          "as_of": "<rfc3339>"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "applied"
+    }
+  }
+}

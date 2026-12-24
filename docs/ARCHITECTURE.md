@@ -251,10 +251,12 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/station/grant-events` | Station certificate | a crew join or departure notice (ADR-015) |
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 
-Not implemented: Station key records (ADR-016, waits on
-oceanmail-project #36), and the channel that carries mail items over this listener. That
-channel is a standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen
-(ADR-025 point 4); it is not OCP.
+Not implemented: the channel that carries mail items over this listener. It is a standard
+Internet protocol over the ADR-023 mutual-TLS identity (ADR-025 point 4), never OCP.
+[GATEWAY_API.md](GATEWAY_API.md) proposes HTTPS on this listener (gateway API 0.1.0, #2):
+manifest exchange, item pull and push by item ID, Wharf receipts, budgets and directory
+deltas. [HARBORMASTER_API.md](HARBORMASTER_API.md) proposes the internal API between
+Harbormaster and the Wharf. Both are PROPOSED.
 
 ## Account-home grant set (provisional)
 

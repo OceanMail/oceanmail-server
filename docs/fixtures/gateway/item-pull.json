@@ -1,0 +1,21 @@
+{
+  "description": "Pull the OMail version by its content ID: a fresh seal to this Station, with the item ID of these bytes (5.1).",
+  "request": {
+    "method": "GET",
+    "path": "/v0/station/available/3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "<text>",
+      "OceanMail-Item-Id": "<hex32>"
+    },
+    "body": "<bytes: sealed OMail object; SHA-256 starts with OceanMail-Item-Id; unsealed content's SHA-256 starts with the content ID>"
+  }
+}
