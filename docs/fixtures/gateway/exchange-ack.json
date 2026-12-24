@@ -1,0 +1,105 @@
+{
+  "description": "Next exchange: acknowledges c1, confirms the pulled item, deletes a message, reports radio usage; gets a sender status and a directory delta (4, 6, 7).",
+  "request": {
+    "method": "POST",
+    "path": "/v0/station/exchange",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "exchange_id": "<uuid as ex2>",
+      "ack_cursor": "{c1}",
+      "directory_version": 43,
+      "accounts": [
+        "alice"
+      ],
+      "confirmations": [
+        {
+          "item_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "msg_id": "<msg id>",
+          "status": "destination_station_stored",
+          "account": "alice",
+          "at": "<rfc3339>",
+          "receipt": "<base64url>"
+        }
+      ],
+      "deletes": [
+        {
+          "delete_id": "<uuid as d1>",
+          "account": "alice",
+          "msg_id": "<msg id>",
+          "at": "<rfc3339>"
+        }
+      ],
+      "flags": [],
+      "usage": [
+        {
+          "account": "alice",
+          "period": "2026-12",
+          "seq": 52,
+          "radio_send_bytes": 81234,
+          "radio_receive_bytes": 220511,
+          "at": "<rfc3339>"
+        }
+      ],
+      "relay": []
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "exchange_id": "{ex2}",
+      "next_cursor": "<text>",
+      "more": false,
+      "available": [],
+      "statuses": [
+        {
+          "account": "alice",
+          "msg_id": "<msg id>",
+          "status": "left_outbox",
+          "recipient": "<text>",
+          "at": "<rfc3339>"
+        }
+      ],
+      "results": [
+        {
+          "item_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "result": "applied"
+        },
+        {
+          "delete_id": "{d1}",
+          "result": "applied"
+        },
+        {
+          "account": "alice",
+          "period": "2026-12",
+          "seq": 52,
+          "result": "applied"
+        }
+      ],
+      "limits": [
+        {
+          "account": "alice",
+          "limits_revision": 17,
+          "period": "2026-12",
+          "send_bytes": 5000000,
+          "receive_bytes": 20000000,
+          "used_send_bytes": 1200450,
+          "used_receive_bytes": 3002210,
+          "as_of": "<rfc3339>"
+        }
+      ],
+      "directory": {
+        "from": 43,
+        "to": 44,
+        "delta": "<base64url>",
+        "signature": "<base64url:64>",
+        "directory_key_id": "<hex32>"
+      },
+      "wharf_holds": []
+    }
+  }
+}

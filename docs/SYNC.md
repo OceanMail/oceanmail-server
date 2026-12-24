@@ -74,7 +74,8 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
   instead of `mailbox_messages`. This note does not restate those rules. IMAP pickup into
   the queue is #107; queue rows that reference the mailcow message are #106.
 - **Transfer to Stations** is not implemented. It will use the encrypted gateway API
-  over the ADR-023 mutual-TLS identity (ADR-025); it is never OCP. A Station asks for the
+  over the ADR-023 mutual-TLS identity (ADR-025); it is never OCP. The proposed spec is
+  [GATEWAY_API.md](GATEWAY_API.md) (#2). A Station asks for the
   Original or the OMail version of a message by its item ID (ADR-029 decisions 8 and 9).
 - **Flag changes** (seen, flagged, deleted-flag) made in mailcow: open. The queue holds
   whole messages today; whether flag changes travel as queue rows of their own kind, or as

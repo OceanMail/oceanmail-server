@@ -1,0 +1,21 @@
+{
+  "description": "Pull the OMail version by its item ID (5.1).",
+  "request": {
+    "method": "GET",
+    "path": "/v0/station/items/3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "1874",
+      "OceanMail-Item-Id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e"
+    },
+    "body": "<bytes>"
+  }
+}

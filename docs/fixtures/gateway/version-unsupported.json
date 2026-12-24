@@ -1,0 +1,34 @@
+{
+  "description": "A version the Wharf does not speak (2.3, 2.4).",
+  "request": {
+    "method": "POST",
+    "path": "/v0/station/exchange",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.9"
+    },
+    "body": {
+      "exchange_id": "<uuid>",
+      "ack_cursor": null,
+      "directory_version": 0,
+      "accounts": [
+        "alice"
+      ],
+      "confirmations": [],
+      "deletes": [],
+      "flags": [],
+      "usage": [],
+      "relay": []
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {},
+    "body": {
+      "error": "<text>",
+      "code": "version_unsupported",
+      "supported": [
+        "0.1"
+      ]
+    }
+  }
+}

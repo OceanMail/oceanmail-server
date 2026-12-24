@@ -1,0 +1,76 @@
+{
+  "description": "First exchange: Available entry with both versions, limits, full directory needed (4, 6, 7).",
+  "request": {
+    "method": "POST",
+    "path": "/v0/station/exchange",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "exchange_id": "<uuid as ex1>",
+      "ack_cursor": null,
+      "directory_version": 0,
+      "accounts": [
+        "alice"
+      ],
+      "confirmations": [],
+      "deletes": [],
+      "flags": [],
+      "usage": [],
+      "relay": []
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "exchange_id": "{ex1}",
+      "next_cursor": "<text as c1>",
+      "more": false,
+      "available": [
+        {
+          "entry": "add",
+          "account": "alice",
+          "msg_id": "<msg id>",
+          "class": "ordinary",
+          "received_at": "<rfc3339>",
+          "versions": [
+            {
+              "kind": "original",
+              "item_id": "9c1e5b7a3d2f4e6c8b0a1d3f5e7c9b2a",
+              "size": 48211
+            },
+            {
+              "kind": "omail",
+              "item_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+              "size": 1874
+            }
+          ],
+          "parts": [],
+          "summary": "<base64url>"
+        }
+      ],
+      "statuses": [],
+      "results": [],
+      "limits": [
+        {
+          "account": "alice",
+          "limits_revision": 17,
+          "period": "2026-12",
+          "send_bytes": 5000000,
+          "receive_bytes": 20000000,
+          "used_send_bytes": 1200450,
+          "used_receive_bytes": 3002210,
+          "as_of": "<rfc3339>"
+        }
+      ],
+      "directory": {
+        "full": true,
+        "version": 43
+      },
+      "wharf_holds": []
+    }
+  }
+}

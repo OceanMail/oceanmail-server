@@ -1,0 +1,18 @@
+{
+  "description": "Version discovery (HARBORMASTER_API.md 2).",
+  "request": {
+    "method": "GET",
+    "path": "/v0/api-versions",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "body": {
+      "internal": [
+        "0.1"
+      ]
+    }
+  }
+}
