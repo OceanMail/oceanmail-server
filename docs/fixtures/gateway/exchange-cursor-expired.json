@@ -11,7 +11,7 @@
       "ack_cursor": "<text, older than cursor_keep>",
       "directory_version": 12,
       "accounts": [
-        "alice"
+        "<uuid>"
       ],
       "confirmations": [],
       "deletes": [],

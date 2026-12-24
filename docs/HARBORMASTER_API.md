@@ -190,9 +190,16 @@ pushes it back (4.4). Idempotent by `event_id`.
 ## 6. Retry queues and offline behaviour
 
 - Each side keeps a durable **outgoing queue** for its pushes and reports (decision 16.14).
-  An entry leaves the queue on a `200`. `503`, network errors and timeouts retry with
-  exponential backoff from 5 seconds up to 10 minutes. A `4xx` other than `409` is logged and
-  dropped, since resending the same body cannot succeed; a `409` is an alert.
+  An entry leaves the queue **only on a `200`**. Nothing is dropped:
+  - `503`, network errors and timeouts: retry with exponential backoff from 5 seconds up to
+    10 minutes.
+  - `400 version_unsupported` (one side upgraded first): ask `GET /v0/api-versions` again,
+    pick the highest common version, and resend. If there is none, raise an alert and keep
+    retrying every 10 minutes.
+  - `409`, `403 role_refused`, `422` and any other `4xx`: raise an alert, keep the entry and
+    retry every 10 minutes until an operator fixes the cause.
+  - Station and grant pushes (4.3, 4.4) carry revocations, so they are sent ahead of other
+    pending entries.
 - The queue keeps only the newest pending state per object (4.x) and every usage report
   until sent.
 - **Harbormaster unreachable:** the Wharf keeps working from the last accounts, limits,

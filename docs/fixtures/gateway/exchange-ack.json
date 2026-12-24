@@ -11,14 +11,15 @@
       "ack_cursor": "{c1}",
       "directory_version": 43,
       "accounts": [
-        "alice"
+        "<uuid>"
       ],
       "confirmations": [
         {
-          "item_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "content_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "item_id": "<hex32>",
           "msg_id": "<msg id>",
           "status": "destination_station_stored",
-          "account": "alice",
+          "account": "<uuid>",
           "at": "<rfc3339>",
           "receipt": "<base64url>"
         }
@@ -26,7 +27,7 @@
       "deletes": [
         {
           "delete_id": "<uuid as d1>",
-          "account": "alice",
+          "account": "<uuid>",
           "msg_id": "<msg id>",
           "at": "<rfc3339>"
         }
@@ -34,7 +35,7 @@
       "flags": [],
       "usage": [
         {
-          "account": "alice",
+          "account": "<uuid>",
           "period": "2026-12",
           "seq": 52,
           "radio_send_bytes": 81234,
@@ -57,7 +58,7 @@
       "available": [],
       "statuses": [
         {
-          "account": "alice",
+          "account": "<uuid>",
           "msg_id": "<msg id>",
           "status": "left_outbox",
           "recipient": "<text>",
@@ -66,7 +67,8 @@
       ],
       "results": [
         {
-          "item_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "content_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+          "status": "destination_station_stored",
           "result": "applied"
         },
         {
@@ -74,7 +76,7 @@
           "result": "applied"
         },
         {
-          "account": "alice",
+          "account": "<uuid>",
           "period": "2026-12",
           "seq": 52,
           "result": "applied"
@@ -82,7 +84,7 @@
       ],
       "limits": [
         {
-          "account": "alice",
+          "account": "<uuid>",
           "limits_revision": 17,
           "period": "2026-12",
           "send_bytes": 5000000,

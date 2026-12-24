@@ -11,7 +11,7 @@
       "ack_cursor": null,
       "directory_version": 0,
       "accounts": [
-        "alice"
+        "<uuid>"
       ],
       "confirmations": [],
       "deletes": [],

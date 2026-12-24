@@ -1,0 +1,21 @@
+{
+  "description": "Content not in a current available entry for this Station: the same 404 as content that does not exist (5.1).",
+  "request": {
+    "method": "GET",
+    "path": "/v0/station/available/0123456789abcdef0123456789abcdef",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "error": "<text>",
+      "code": "not_found"
+    }
+  }
+}

@@ -109,8 +109,9 @@ status and the code, never on the text.
 
 `422` reasons in 0.1: `fingerprint_mismatch`, `no_grant` (an account without an active grant
 on this Station), `over_budget`, `blocked`, `account_state` (the account is receive-only or
-suspended, HARBORMASTER_API.md 4.1), `cursor_expired` (section 8.3), `unknown_account`. `unknown_account` and `no_grant` are the same answer to a Station that
-could not otherwise know the account exists: the Wharf answers `no_grant` for both.
+suspended, HARBORMASTER_API.md 4.1) and `cursor_expired` (section 8.3). An account the Wharf
+does not know and an account with no grant here are the same answer, `no_grant`, to a Station that
+could not otherwise know the account exists.
 
 ## 3. Control routes served today
 
@@ -145,12 +146,20 @@ named interval (`exchange_interval`, default 5 minutes) while it is connected.
 
 ### 4.1 Request
 
+**Accounts are named by account ID** everywhere in this API: Harbormaster's durable account
+ID, a UUID (HARBORMASTER_API.md 4.1), never the username, which can change (ADR-029 decision
+16.9). `GET /v0/station/grants` gains `account_id` in 0.1, so a Station learns the ID for each
+crew member it reported by name. A rename changes nothing the Station keys on: queued entries
+and grants keep their account ID, and the new username reaches the Station in the answer's
+`account_names` (4.2). Examples below write `<account id>` or a name such as `alice` for
+readability; the value is always the ID.
+
 ```json
 {
   "exchange_id": "<uuid, new for each exchange, reused on retry>",
   "ack_cursor": "<the next_cursor of the last answer this Station stored, or null>",
   "directory_version": 41,
-  "accounts": ["alice", "bob"],
+  "accounts": ["<account id>", "<account id>"],
   "confirmations": [ ... ],
   "deletes": [ ... ],
   "flags": [ ... ],
@@ -164,7 +173,7 @@ named interval (`exchange_interval`, default 5 minutes) while it is connected.
 | `exchange_id` | Idempotency key (8.1). |
 | `ack_cursor` | The Station has durably stored everything up to this cursor. The Wharf may then forget entries before it. `null` on first contact or after a reset. |
 | `directory_version` | The newest directory version the Station holds (section 7). |
-| `accounts` | The accounts this exchange is for: the Station's active grants. An account without an active grant is refused per entry, not for the whole exchange (4.4). |
+| `accounts` | The account IDs this exchange is for: the Station's active grants. An account without an active grant is refused per entry, not for the whole exchange (4.4). |
 | `confirmations` | Receipts the Station issues: `destination_station_stored` for each item it now holds complete (omail-object §6 flow 2). |
 | `deletes` | Users' delete notices: the user's delete flag on a message (Trash rules, sender-mail-status spec). |
 | `flags` | Read and star flag changes, sent only on an Internet link (ADR-029 decision 16.3). |
@@ -174,7 +183,7 @@ named interval (`exchange_interval`, default 5 minutes) while it is connected.
 Entry shapes:
 
 ```json
-{"item_id": "<hex32>", "msg_id": "<msg id>", "status": "destination_station_stored", "account": "alice", "at": "<rfc3339>", "receipt": "<base64url signed receipt object>"}
+{"content_id": "<hex32>", "item_id": "<hex32>", "msg_id": "<msg id>", "status": "destination_station_stored", "account": "alice", "at": "<rfc3339>", "receipt": "<base64url signed receipt object>"}
 {"delete_id": "<uuid>", "account": "alice", "msg_id": "<msg id>", "at": "<rfc3339>"}
 {"flag_id": "<uuid>", "account": "alice", "msg_id": "<msg id>", "seen": true, "flagged": false, "at": "<rfc3339>"}
 {"item_id": "<hex32>", "state": "held" | "deleted_unconfirmed", "at": "<rfc3339>"}
@@ -207,6 +216,7 @@ Entry shapes:
 | `results` | One per request entry, by its id: `applied`, `duplicate`, or a refusal reason from 2.4. |
 | `limits` | Each account's current limits as the Wharf last received them from Harbormaster (section 6). |
 | `directory` | A signed delta from the Station's `directory_version`, or `{"full": true}` (section 7). |
+| `account_names` | Current usernames for the Station's account IDs, sent when one changed: `[{"account": "<account id>", "username": "<name>"}]`. |
 | `wharf_holds` | For `relay` entries: the item IDs the Wharf holds, as the Wharf confirmation a relay may act on (omail-object OPEN-11). |
 
 An `available` entry:
@@ -219,8 +229,8 @@ An `available` entry:
   "class": "ordinary",
   "received_at": "<rfc3339>",
   "versions": [
-    {"kind": "original", "item_id": "<hex32>", "size": 48211},
-    {"kind": "omail",    "item_id": "<hex32>", "size": 1874}
+    {"kind": "original", "content_id": "<hex32>", "size": 48211},
+    {"kind": "omail",    "content_id": "<hex32>", "size": 1874}
   ],
   "summary": "<base64url, sealed to the Station: sender, subject, attachment list>"
 }
@@ -236,10 +246,18 @@ An `available` entry:
 - `summary` is private recipient metadata (Available contract): sealed to the Station's key,
   never in the clear in the JSON beyond what is above. Its inner format is the OMail `notice`
   object (omail-object §2).
-- **Item IDs** are the OCP fingerprint: the first 16 bytes of SHA-256 over the item as sent,
-  lowercase hex (`hex32`). The OMail version is built on request by repeatable rules
-  (decision 8), so its item ID is stable for a given rulebook version. A rulebook change makes
-  new IDs; the Wharf then sends `remove` and `add` for entries the Station still lists.
+- **Content IDs, not item IDs, in Available.** A version's `content_id` is the first 16 bytes
+  of SHA-256 over the version's **unsealed** bytes, lowercase hex (`hex32`): for the Original,
+  the message as mailcow holds it; for the OMail version, the output of the trimming rules.
+  Both are repeatable (decision 8), so a content ID is stable for a given rulebook version. A
+  rulebook change makes new OMail content IDs; the Wharf then sends `remove` and `add` for
+  entries the Station still lists. This is ADR-029 decision 8's "content-fingerprint item ID".
+- **Why not the OCP item ID.** The bytes a Station receives are a sealed OMail object, and its
+  OCP item ID is the fingerprint over those exact bytes (ocp-draft §2). Sealing (ADR-022)
+  uses a fresh HPKE ephemeral key and nonce each time, so two seals of the same version differ
+  and the Wharf, which keeps no copy (decision 10), cannot list an item ID in advance. The
+  item ID of what a Station received comes with the pull (5.1) and is what the Station uses
+  for OCP custody onward.
 
 A `statuses` entry:
 
@@ -277,21 +295,26 @@ every `available` entry of that account (server #55's rules for the queue apply)
 Items are sealed OMail objects (omail-object), opaque to this API apart from their
 fingerprint and size.
 
-### 5.1 Pull: `GET /v0/station/items/{item_id}`
+### 5.1 Pull: `GET /v0/station/available/{content_id}`
 
-- `200` with the item bytes, `Content-Type: application/octet-stream`, `Content-Length`, and
-  `OceanMail-Item-Id: <hex32>`.
-- **Resume:** `Range: bytes=<from>-` gives `206` from that offset. A Station resuming a pull
-  checks the fingerprint over the whole item when it has every byte.
-- **Who may pull:** the item must be in an `available` entry the Wharf sent this Station for
-  an account with an active grant here, or a status receipt for this Station. Otherwise `404`,
-  the same answer as for an item that does not exist.
-- **Version choice** is the item ID (ADR-029 decision 8): there is no trim flag.
+- `200` with a sealed OMail object holding that version, sealed to this Station,
+  `Content-Type: application/octet-stream`, `Content-Length`, and
+  `OceanMail-Item-Id: <hex32>`, the OCP fingerprint of exactly these bytes.
+- **Checks on the Station:** the first 16 bytes of the SHA-256 of the body equal
+  `OceanMail-Item-Id`, and once unsealed, the first 16 bytes of the SHA-256 of the content
+  equal `content_id`. Either mismatch: discard and pull again.
+- **No resume in 0.1.** Each pull is sealed afresh, so bytes from two pulls never fit
+  together, and the Wharf keeps no sealed copy to resume from (decision 10). An interrupted
+  pull starts over. Resume is open (section 10).
+- **Who may pull:** the content ID must be in a current `available` entry the Wharf sent this
+  Station, for an account with an active grant here. Receipts and statuses never make
+  anything pullable. Otherwise `404`, the same answer as for content that does not exist.
+- **Version choice** is the content ID (ADR-029 decision 8): there is no trim flag.
 - **The Wharf stores no mail** (ADR-029 decision 10): it reads the Original from mailcow on
   request and builds the OMail version from it. `503` when mailcow does not answer. `410` when
   the message was deleted in mailcow by its owner since the entry was sent.
 - **Upgrade** (ADR-029 decision 9): a Station that holds the OMail version and now has
-  Internet pulls the Original by its item ID from the same entry.
+  Internet pulls the Original by its content ID from the same entry.
 - **Budget:** a pull is the user's approved receive. The Wharf refuses it with
   `422 over_budget` only when Harbormaster's limits say the account may not receive. Mail
   stays Available when over budget (ADR-029 decision 16.5), so the entry is not removed.
@@ -394,9 +417,9 @@ registration, then signed, versioned deltas in the manifest exchange.
 | Request | Key | Repeat |
 |---|---|---|
 | Exchange | `exchange_id` | Same answer, for `exchange_replay_keep` (default 24 hours). The same id with a different body is `409 conflict`. |
-| Exchange entries | `delete_id`, `flag_id`, `(item_id, status)`, `(account, period, seq)` | `duplicate` in `results`, no second effect. |
+| Exchange entries | `delete_id`, `flag_id`, `(content_id, status)`, `(account, period, seq)` | `duplicate` in `results`, no second effect. |
 | Push | `item_id` | Same receipt; nothing filed twice. |
-| Pull | `item_id` | Safe to repeat. |
+| Pull | `content_id` | Safe to repeat; each answer is a new seal with its own item ID. |
 | Control routes | as served (`event_id`, telemetry `seq`) | as served |
 
 ### 8.2 Retries
@@ -450,8 +473,8 @@ Wharf vectors. They become Station test vectors when the routes exist.
 | [exchange-first.json](fixtures/gateway/exchange-first.json) | First exchange: Available with both versions, limits, full directory |
 | [exchange-ack.json](fixtures/gateway/exchange-ack.json) | Next exchange: ack, confirmation, delete, usage, a status, a delta |
 | [exchange-cursor-expired.json](fixtures/gateway/exchange-cursor-expired.json) | Back after `cursor_keep` |
-| [item-pull.json](fixtures/gateway/item-pull.json) | Pull the OMail version |
-| [item-pull-resume.json](fixtures/gateway/item-pull-resume.json) | Resume a pull with `Range` |
+| [item-pull.json](fixtures/gateway/item-pull.json) | Pull the OMail version by content ID |
+| [item-pull-unlisted.json](fixtures/gateway/item-pull-unlisted.json) | Content not listed for this Station |
 | [item-push.json](fixtures/gateway/item-push.json) | Push and the Wharf receipt |
 | [item-push-repeat.json](fixtures/gateway/item-push-repeat.json) | Same push again |
 | [item-push-mismatch.json](fixtures/gateway/item-push-mismatch.json) | Body does not match the item ID |
@@ -467,7 +490,7 @@ decision 16.16):
 | `api-versions`, the version header and error codes on every Station route | 0.1 | nothing |
 | Item push with the Wharf receipt, into the outbound queue to mailcow | 0.1 | receipt key (Open 2) |
 | Exchange with `available` and `statuses`, cursors and replay | 0.1 | IMAP pickup (#107), queue rows by mailcow reference (#106) |
-| Item pull, Original and OMail versions, `Range` | 0.1 | trimming rules (ADR-029 Open) |
+| Item pull by content ID, Original and OMail versions | 0.1 | trimming rules (ADR-029 Open) |
 | Directory deltas in the exchange | 0.2 | delta format (Open 3) |
 | First contact and Internet Station login check | 0.2 | Open 4 |
 | Limits and usage in the exchange; usage to Harbormaster | 0.3 | Harbormaster |
@@ -480,10 +503,14 @@ The Station side turns the fixtures into vectors for its mock Wharf
 1. **The transport choice** (2.1) is proposed, not decided, until the owner accepts this spec.
 2. **Receipt signing key** (omail-object OPEN-10): which Wharf key signs `wharf_stored`.
 3. **Directory delta record format** (section 7), with address entries and hidden users.
-4. **First contact by claim** (ADR-029 decision 15) and the Internet Station's login check
-   through the Wharf (decision 13): routes for gateway 0.2, with the Internet Station (version
-   plan, decision 16.16).
-5. **Resumable push** for large Original attachments (5.3).
+4. **First contact by claim** (ADR-029 decision 15), the Internet Station's login check
+   through the Wharf (decision 13), and the **first sign-in from a boat Station** through the
+   Wharf with its result and revocation reaching the Station (#134, ADR-013 owner amendments,
+   section C): to be added to these specs by #134, for gateway 0.2.
+5. **Resumable push** for large Original attachments (5.3), and **resumable pull** (5.1). Pull
+   resume needs either a sealed build the Wharf keeps for a while, which needs an owner answer
+   against ADR-029 decision 10, or deterministic sealing toward a Station, which is an ADR-022
+   change with a crypto review.
 6. **Flag sync from mailcow to Stations** (SYNC.md open question 4): 0.1 sends flags only from
    Stations to the Wharf.
 7. **Address book backup, spam reports and blocks** from Stations (decision 14, 16.7): routes
