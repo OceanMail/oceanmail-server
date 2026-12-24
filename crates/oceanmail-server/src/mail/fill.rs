@@ -26,8 +26,10 @@
 //! departure (grant update, then [`super::queue::cancel`]).
 //!
 //! INBOX only in this step (#107 adds the other folders' pickup). IMAP's
-//! `SINCE` compares dates only, so the window may hold up to one day more
-//! than `stations.fill_window_days`.
+//! `SINCE` compares dates only, in mailcow's own time zone, so the search
+//! starts one day before the UTC date of the window's start: the window may
+//! hold up to two days more than `stations.fill_window_days`, never less,
+//! whatever mailcow's time zone.
 //!
 //! A failed read (mailcow down, login refused) keeps the request and retries
 //! it with backoff: 1 minute, doubling, at most 1 hour. Logs carry ids and an
@@ -99,8 +101,11 @@ pub async fn run_due(
             account,
             window_days,
         };
-        let since =
-            (OffsetDateTime::now_utc() - time::Duration::days(i64::from(req.window_days))).date();
+        // One day early: mailcow compares dates in its own zone, which may be
+        // west of UTC, and the window must never lose mail at its start.
+        let since = (OffsetDateTime::now_utc()
+            - time::Duration::days(i64::from(req.window_days) + 1))
+        .date();
         let owner = format!("{}@{mail_domain}", req.account);
         match read(imap, &owner, since).await {
             Ok((uid_validity, uids)) => match queue(db, &req, uid_validity, &uids).await? {

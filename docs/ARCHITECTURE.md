@@ -322,7 +322,9 @@ for the next pass. It records `mail` / `fill.queued` with ids and counts only. A
 overtakes queues nothing, and one it waits for has its rows cancelled. A failed read keeps
 the request and retries it after 1 minute, doubling to at most 1 hour; the log gives ids and
 an error kind, never the mailbox address. INBOX only for now. IMAP `SINCE` compares dates
-only, so the window can hold up to one day more than `fill_window_days`. The poll task in
+only, in mailcow's own time zone, so the search starts one day before the UTC date of the
+window's start: the window can hold up to two days more than `fill_window_days`, never less,
+whatever mailcow's time zone. The poll task in
 `serve`, and the mail domain setting it needs, come with the IMAP pickup (#107).
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)

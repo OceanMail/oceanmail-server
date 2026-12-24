@@ -627,15 +627,16 @@ impl ImapSession {
     /// The UIDs of the messages in the open mailbox whose internal date (when
     /// mailcow filed them) is on or after `since`, ascending (`UID SEARCH
     /// SINCE`). IMAP compares dates only, ignoring the time and the time zone
-    /// (RFC 9051 section 6.4.4), so a caller that wants "the last N days"
-    /// gets up to one day more.
+    /// (RFC 9051 section 6.4.4), and the server reads the date in its own
+    /// time zone: a caller that wants "the last N days" passes a date one day
+    /// earlier than the UTC start and gets up to two days more, never less.
     pub async fn uids_since(&mut self, since: time::Date) -> Result<Vec<u32>, ImapError> {
         self.selected()?;
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
         let month = MONTHS[usize::from(u8::from(since.month())) - 1];
-        let args = format!("SINCE {}-{month}-{}", since.day(), since.year());
+        let args = format!("SINCE {}-{month}-{:04}", since.day(), since.year());
         let done = self.command("UID SEARCH", &args).await?;
         let mut uids = Vec::new();
         for r in &done.untagged {

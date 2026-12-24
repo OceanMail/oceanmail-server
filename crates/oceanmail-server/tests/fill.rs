@@ -167,13 +167,15 @@ async fn a_confirmed_grant_is_filled_from_the_mailcow_inbox(pool: PgPool) {
     let logins = fake.logins();
     assert_eq!(logins.len(), 1);
     assert_eq!(logins[0].user, format!("bob@{DOMAIN}"));
-    let since = OffsetDateTime::now_utc().date() - time::Duration::days(14);
+    // One day before the UTC date of the window's start, the year in four
+    // digits.
+    let since = (OffsetDateTime::now_utc() - time::Duration::days(15)).date();
     let commands = fake.commands();
     assert!(
         commands.iter().any(|c| c.starts_with("EXAMINE"))
-            && commands.iter().any(
-                |c| c.starts_with("UID SEARCH SINCE") && c.ends_with(&since.year().to_string())
-            ),
+            && commands.iter().any(|c| c.starts_with("UID SEARCH SINCE")
+                && c.contains(&format!("SINCE {}-", since.day()))
+                && c.ends_with(&format!("-{:04}", since.year()))),
         "{commands:?}"
     );
     assert!(
@@ -196,6 +198,34 @@ async fn a_confirmed_grant_is_filled_from_the_mailcow_inbox(pool: PgPool) {
         fill::run_due(&pool, &imap, DOMAIN, 10).await.unwrap(),
         FillReport::default()
     );
+}
+
+/// mailcow dates a message in its own time zone. West of UTC, a message
+/// filed just after the window's start can carry the day before that start's
+/// UTC date, so the search starts a day early: that message is queued, and one
+/// a day older still is not.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_message_dated_west_of_utc_at_the_window_start_is_queued(pool: PgPool) {
+    let dir = tmpdir();
+    let start = (OffsetDateTime::now_utc() - time::Duration::days(14)).date();
+    let fake = FakeImap::start(MASTER, MASTER_PW).await;
+    let user = format!("bob@{DOMAIN}");
+    fake.add_message_on(
+        &user,
+        b"Subject: before\r\n\r\nbefore\r\n",
+        start - time::Duration::days(2),
+    );
+    fake.add_message_on(
+        &user,
+        b"Subject: edge\r\n\r\nedge\r\n",
+        start - time::Duration::days(1),
+    );
+    let imap = imap_client(&fake, &dir.0, MASTER_PW);
+    let (_, a) = confirmed(&pool, &dir).await;
+
+    let report = fill::run_due(&pool, &imap, DOMAIN, 10).await.unwrap();
+    assert_eq!(report.queued, 1);
+    assert_eq!(rows(&pool, a).await, queued(&[2]));
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
