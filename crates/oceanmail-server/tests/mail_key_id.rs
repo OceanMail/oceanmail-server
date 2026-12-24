@@ -63,6 +63,39 @@ async fn insert_foreign_message(pool: &PgPool, other: &MailKey, account_id: Uuid
     id
 }
 
+/// File a message for `account_id` as `deliver_inbound` does (the account's
+/// content key wrapped by `key`), with SQL that still works on the schema
+/// before migration 0021. `deliver_inbound` itself writes the queue columns
+/// of migration 0022 (#106), which that schema does not have.
+async fn deliver_before_0021(pool: &PgPool, key: &MailKey, account_id: Uuid) -> Uuid {
+    let wrapped = key.new_wrapped_content_key(account_id).unwrap();
+    sqlx::query("INSERT INTO account_mail_keys (account_id, wrapped_key) VALUES ($1, $2)")
+        .bind(account_id)
+        .bind(&wrapped)
+        .execute(pool)
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let ck = key.content_key(account_id, &wrapped).unwrap();
+    let seal = |f, v: &[u8]| ck.seal(f, account_id, id, v).unwrap();
+    sqlx::query(
+        "INSERT INTO mailbox_messages \
+           (id, account_id, source, envelope_from_sealed, envelope_rcpt_sealed, size_bytes, \
+            sha256, raw_sealed) \
+         VALUES ($1, $2, 'internet', $3, $4, 1, $5, $6)",
+    )
+    .bind(id)
+    .bind(account_id)
+    .bind(seal(Field::EnvelopeFrom, b"alice@example.org"))
+    .bind(seal(Field::EnvelopeRcpt, b"bob@oceanmail.test"))
+    .bind(&[0u8; 32][..])
+    .bind(seal(Field::Raw, b"x"))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn key_id_is_stored_and_checked_on_load(pool: PgPool) {
     let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
@@ -184,7 +217,7 @@ async fn migration_0021_clears_ids_of_the_earlier_form(pool: PgPool) {
         .await
         .unwrap();
     let a = key_a();
-    let m = deliver(&pool, &a, bob.id, "Subject: one\r\n\r\nx\r\n").await;
+    let m = deliver_before_0021(&pool, &a, bob.id).await;
     // As stored before #114: an 8-byte id the HMAC derivation never gives.
     let old_id = [0x5a_u8; 8];
     assert_ne!(old_id, a.key_id());

@@ -1,0 +1,266 @@
+//! Activation fills from the mailcow mailbox (server #106).
+//!
+//! When a grant becomes active, a Station is enabled again or gets new
+//! hardware, [`super::queue::fill`] records a request in
+//! `station_fill_requests`. [`run_due`] takes the due requests, reads the
+//! account's mailcow INBOX over IMAP as the master user (ADR-027 decision 6),
+//! and queues one `station_delivery_queue` row per message filed within the
+//! Station's fill window. A row names its message as (account, folder,
+//! `UIDVALIDITY`, UID): the Wharf stores no mail (ADR-029 decision 10).
+//!
+//! The IMAP read runs outside any transaction. The rows are then queued in a
+//! transaction of their own that:
+//!
+//! 1. locks the grant `FOR SHARE` and checks that it is still active and the
+//!    Station enabled. A departure in flight is waited for, and its grant is
+//!    then no longer active, so nothing is queued. A departure that starts
+//!    later waits for this transaction, and its cancel then sees the rows.
+//! 2. locks the request `FOR UPDATE` and checks that it is the one read. A
+//!    cancel (departure or revocation) deletes the request, so a fill it
+//!    overtook queues nothing. A newer request (another activation) is left
+//!    for the next pass, which reads the mailbox again.
+//! 3. queues the rows (a row cancelled earlier is queued again), deletes the
+//!    request and records `mail` / `fill.queued` with ids and counts only.
+//!
+//! Locks are taken in the order grant, then request, the same order as a
+//! departure (grant update, then [`super::queue::cancel`]).
+//!
+//! INBOX only in this step (#107 adds the other folders' pickup). IMAP's
+//! `SINCE` compares dates only, in mailcow's own time zone, so the search
+//! starts one day before the UTC date of the window's start: the window may
+//! hold up to two days more than `stations.fill_window_days`, never less,
+//! whatever mailcow's time zone.
+//!
+//! A failed read (mailcow down, login refused) keeps the request and retries
+//! it with backoff: 1 minute, doubling, at most 1 hour. Logs carry ids and an
+//! error kind, never the mailbox address.
+//!
+//! Nothing calls [`run_due`] from `serve` yet: the poll task comes with the
+//! IMAP pickup (#107), which also needs the mail domain in the configuration.
+
+use sqlx::PgPool;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::audit;
+use crate::mailcow::imap::{ImapError, MailcowImap};
+
+/// The folder this step reads.
+pub const FOLDER: &str = "INBOX";
+/// Longest wait between retries of a failed read.
+pub const MAX_BACKOFF_SECS: i64 = 3600;
+
+/// What one [`run_due`] pass did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FillReport {
+    /// Requests whose rows were queued (or that had nothing left to queue).
+    pub done: usize,
+    /// Rows queued, new or queued again.
+    pub queued: u64,
+    /// Requests skipped: cancelled, replaced or no longer active.
+    pub skipped: usize,
+    /// Requests whose mailbox read failed; they are retried later.
+    pub failed: usize,
+}
+
+struct Request {
+    account_id: Uuid,
+    station_id: Uuid,
+    requested_at: OffsetDateTime,
+    attempts: i32,
+    account: String,
+    window_days: i32,
+}
+
+/// Do up to `limit` due fill requests. `mail_domain` makes the mailbox owner
+/// `name@mail_domain` (the account's own address, as in `mail::outbound`).
+pub async fn run_due(
+    db: &PgPool,
+    imap: &MailcowImap,
+    mail_domain: &str,
+    limit: i64,
+) -> Result<FillReport, sqlx::Error> {
+    let due: Vec<(Uuid, Uuid, OffsetDateTime, i32, String, i32)> = sqlx::query_as(
+        "SELECT r.account_id, r.station_id, r.requested_at, r.attempts, a.name, s.fill_window_days \
+         FROM station_fill_requests r \
+         JOIN accounts a ON a.id = r.account_id \
+         JOIN stations s ON s.id = r.station_id \
+         WHERE r.next_attempt_at <= now() \
+         ORDER BY r.next_attempt_at, r.requested_at LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    let mut report = FillReport::default();
+    for (account_id, station_id, requested_at, attempts, account, window_days) in due {
+        let req = Request {
+            account_id,
+            station_id,
+            requested_at,
+            attempts,
+            account,
+            window_days,
+        };
+        // One day early: mailcow compares dates in its own zone, which may be
+        // west of UTC, and the window must never lose mail at its start.
+        let since = (OffsetDateTime::now_utc()
+            - time::Duration::days(i64::from(req.window_days) + 1))
+        .date();
+        let owner = format!("{}@{mail_domain}", req.account);
+        match read(imap, &owner, since).await {
+            Ok((uid_validity, uids)) => match queue(db, &req, uid_validity, &uids).await? {
+                Some(n) => {
+                    report.done += 1;
+                    report.queued += n;
+                }
+                None => report.skipped += 1,
+            },
+            Err(e) => {
+                report.failed += 1;
+                tracing::warn!(
+                    account_id = %req.account_id,
+                    station_id = %req.station_id,
+                    error = error_kind(&e),
+                    attempts = req.attempts + 1,
+                    "fill from mailcow failed; will retry"
+                );
+                retry_later(db, &req).await?;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// The INBOX's `UIDVALIDITY` and the UIDs filed on or after `since`.
+async fn read(
+    imap: &MailcowImap,
+    owner: &str,
+    since: time::Date,
+) -> Result<(u32, Vec<u32>), ImapError> {
+    let mut session = imap.open(owner).await?;
+    let status = session.examine(FOLDER).await?;
+    let uids = session.uids_since(since).await?;
+    // The answer is complete; a failed LOGOUT does not undo it.
+    let _ = session.logout().await;
+    Ok((status.uid_validity, uids))
+}
+
+/// Queue the rows for one request. `None` when the request was cancelled or
+/// replaced, or the grant is no longer active.
+async fn queue(
+    db: &PgPool,
+    req: &Request,
+    uid_validity: u32,
+    uids: &[u32],
+) -> Result<Option<u64>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let active: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM account_station_grants g \
+         JOIN stations s ON s.id = g.station_id \
+         WHERE g.account_id = $1 AND g.station_id = $2 AND g.status = 'active' \
+           AND s.disabled_at IS NULL \
+         FOR SHARE OF g",
+    )
+    .bind(req.account_id)
+    .bind(req.station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let current: Option<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT requested_at FROM station_fill_requests \
+         WHERE account_id = $1 AND station_id = $2 FOR UPDATE",
+    )
+    .bind(req.account_id)
+    .bind(req.station_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current != Some(req.requested_at) {
+        // Cancelled (gone) or replaced by a newer activation (done next pass).
+        return Ok(None);
+    }
+    if active.is_none() {
+        sqlx::query("DELETE FROM station_fill_requests WHERE account_id = $1 AND station_id = $2")
+            .bind(req.account_id)
+            .bind(req.station_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let uids: Vec<i64> = uids.iter().map(|u| i64::from(*u)).collect();
+    let queued = sqlx::query(
+        "INSERT INTO station_delivery_queue \
+           (account_id, station_id, mailcow_folder, mailcow_uid_validity, mailcow_uid) \
+         SELECT $1, $2, $3, $4, u FROM unnest($5::bigint[]) AS u \
+         ON CONFLICT (station_id, account_id, mailcow_folder, mailcow_uid_validity, mailcow_uid) \
+           WHERE message_id IS NULL DO UPDATE \
+           SET status = 'queued', queued_at = now(), cancelled_at = NULL, cancel_reason = NULL \
+           WHERE station_delivery_queue.status = 'cancelled'",
+    )
+    .bind(req.account_id)
+    .bind(req.station_id)
+    .bind(FOLDER)
+    .bind(i64::from(uid_validity))
+    .bind(&uids)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("DELETE FROM station_fill_requests WHERE account_id = $1 AND station_id = $2")
+        .bind(req.account_id)
+        .bind(req.station_id)
+        .execute(&mut *tx)
+        .await?;
+    audit::record(
+        &mut *tx,
+        "mail",
+        "fill.queued",
+        Some(&req.account_id.to_string()),
+        serde_json::json!({
+            "station_id": req.station_id,
+            "folder": FOLDER,
+            "uid_validity": uid_validity,
+            "found": uids.len(),
+            "queued": queued,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(queued))
+}
+
+/// Keep a request whose read failed, due again after the backoff. A request
+/// replaced or cancelled meanwhile is left alone.
+async fn retry_later(db: &PgPool, req: &Request) -> Result<(), sqlx::Error> {
+    let shift = u32::try_from(req.attempts.clamp(0, 12)).unwrap_or(12);
+    let backoff = (60_i64 << shift).min(MAX_BACKOFF_SECS);
+    sqlx::query(
+        "UPDATE station_fill_requests \
+         SET attempts = attempts + 1, next_attempt_at = now() + make_interval(secs => $4) \
+         WHERE account_id = $1 AND station_id = $2 AND requested_at = $3",
+    )
+    .bind(req.account_id)
+    .bind(req.station_id)
+    .bind(req.requested_at)
+    .bind(backoff as f64)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A short name for the log. Never the error text, which can hold the
+/// mailbox address or text from mailcow.
+fn error_kind(e: &ImapError) -> &'static str {
+    match e {
+        ImapError::PasswordFile { .. }
+        | ImapError::PasswordFormat(_)
+        | ImapError::CaFile { .. } => "setup",
+        ImapError::Io(_) => "io",
+        ImapError::Tls(_) => "tls",
+        ImapError::Timeout(_) => "timeout",
+        ImapError::Closed => "closed",
+        ImapError::Protocol(_) => "protocol",
+        ImapError::LoginRefused { .. } => "login_refused",
+        ImapError::Refused { .. } => "refused",
+        ImapError::Broken => "broken",
+        ImapError::Invalid { .. } => "invalid",
+    }
+}

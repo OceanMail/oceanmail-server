@@ -299,10 +299,33 @@ and under ADR-029 (proposed) the Wharf stores no mail of its own. [SYNC.md](SYNC
 describes that design, what is still open and the follow-up code issues. Only the first read-only slice
 is implemented: `mailcow::imap` (#36) logs in as the master user on behalf of one mailbox
 owner (`AUTHENTICATE PLAIN`, owner as authorization identity), opens a mailbox with
-`EXAMINE`, lists its UIDs and fetches one message with `BODY.PEEK[]`. Nothing calls it
-yet. The section below describes today's lab mailbox, which that design replaces:
-`mailbox_messages` is lab code, not the production path (IMAP pickup is #107, queue rows
-that reference the mailcow message are #106).
+`EXAMINE`, lists its UIDs, searches them by filing date (`UID SEARCH SINCE`) and fetches
+one message with `BODY.PEEK[]`. Activation fills use it (#106, next paragraph); `serve` does
+not run them yet. The section below describes today's lab mailbox, which that design
+replaces: `mailbox_messages` is lab code, not the production path (IMAP pickup is #107).
+
+**Queue rows reference the mailcow message (#106).** A `station_delivery_queue` row names
+its message as (account, folder, `UIDVALIDITY`, UID) in the account's mailcow mailbox, or,
+for the lab table only, by `mailbox_messages` id; a check allows exactly one of the two.
+Every row carries its account, and a lab row's message must belong to it (composite foreign
+key), so no row can reference another account's message. Migration 0022 kept the existing
+lab rows and gave each its message's account. Reading mailcow is network I/O, so a fill no
+longer reads the mailbox inside the grant transaction: it records a request in
+`station_fill_requests` (one per account and Station, a newer one replacing an older one).
+`mail::fill::run_due` then reads the account's INBOX as the master user (owner
+`name@<mail domain>`), finds the messages filed within the Station's fill window, and queues
+them in a transaction of its own. That transaction locks the grant `FOR SHARE` and then the
+request `FOR UPDATE`, the same order as a departure. It queues nothing if the grant is no
+longer active, the Station is disabled, or the request was cancelled. A newer request is left
+for the next pass. It records `mail` / `fill.queued` with ids and counts only. A cancel
+(departure, revocation) deletes the requests it covers before it cancels rows, so a fill it
+overtakes queues nothing, and one it waits for has its rows cancelled. A failed read keeps
+the request and retries it after 1 minute, doubling to at most 1 hour; the log gives ids and
+an error kind, never the mailbox address. INBOX only for now. IMAP `SINCE` compares dates
+only, in mailcow's own time zone, so the search starts one day before the UTC date of the
+window's start: the window can hold up to two days more than `fill_window_days`, never less,
+whatever mailcow's time zone. The poll task in
+`serve`, and the mail domain setting it needs, come with the IMAP pickup (#107).
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)
 
@@ -350,10 +373,10 @@ Internet --SMTP--> mailcow (public MX edge, filtering)
   confirmation does for its account (#98), so a delivery or confirmation in flight is queued by
   one side or the other. Every fill of a whole Station (enable, new hardware) locks the active
   grants it fills `FOR SHARE`, so a holder departure in flight is waited for and not refilled,
-  and one that starts later waits and cancels what the fill queued. When the queue moves to mailcow references (#106, #107), enable must
-  still fill the window. The window is `stations.fill_window_days`: 14 days by default, a
-  lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet. Under
-  ADR-027 (proposed) the fill will read the mailcow mailbox instead of this table.
+  and one that starts later waits and cancels what the fill queued. Each of these fills also
+  records a mailcow fill request (#106, above), so enable and new hardware fill the window
+  from mailcow too. The window is `stations.fill_window_days`: 14 days by default, a
+  lab placeholder (ADR-015 leaves the default to tuning). No command sets it yet.
 - Stored mail is sealed at rest (#22). Each account has its own random 256-bit content key,
   stored in `account_mail_keys` only wrapped (AES-256-GCM) by the mail key in
   `OCEANMAIL_MAIL_KEY_FILE`. The raw message and both envelope addresses are sealed with

@@ -70,9 +70,10 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
   active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
   the queue follow grant changes (cancel on departure or revocation, fill on activation
-  within a per-Station window); under ADR-027 its fill reads the mailcow mailbox (#36)
-  instead of `mailbox_messages`. This note does not restate those rules. IMAP pickup into
-  the queue is #107; queue rows that reference the mailcow message are #106.
+  within a per-Station window). Since #106 a row references the mailcow message (account,
+  folder, `UIDVALIDITY`, UID), and the activation fill reads the mailcow mailbox over IMAP,
+  outside the grant transaction (ARCHITECTURE.md, "Queue rows reference the mailcow
+  message"). This note does not restate those rules. IMAP pickup into the queue is #107.
 - **Transfer to Stations** is not implemented. It will use the encrypted gateway API
   over the ADR-023 mutual-TLS identity (ADR-025); it is never OCP. A Station asks for the
   Original or the OMail version of a message by its item ID (ADR-029 decisions 8 and 9).
@@ -145,7 +146,8 @@ Numbers are kept so earlier references stay valid; answered questions say where.
 7. Whether `mailbox_messages` stays as a transient copy. **Answered:** no, the Wharf
    stores no mail (ADR-029). `station_delivery_queue.message_id` references
    `mailbox_messages (id)` with `ON DELETE CASCADE` (migration 0005), so queue rows need
-   the mailcow reference instead (account, folder, `UIDVALIDITY`, UID): #106.
+   the mailcow reference instead (account, folder, `UIDVALIDITY`, UID). Done in #106:
+   rows carry it, and the `message_id` form stays for lab rows only.
 8. Client access and per-user IMAP auth. **Answered:** clients only talk to Stations
    (ADR-029 decision 1); the master user stays (ADR-027 decision 10).
 
