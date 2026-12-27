@@ -49,6 +49,8 @@ Everything else is **working design**. Open points: [section 8](#8-open).
 - 0.x versions are compatible only at the exact MINOR. No backward compatibility before 1.0
   (fleet broadcast #26).
 - Unknown or missing version: `400 version_unsupported` with `supported`.
+  `GET /v0/api-versions` itself needs no version header: it is how the caller finds one, on
+  first contact and after `version_unsupported` (section 6).
 
 ## 3. Errors
 
@@ -95,10 +97,10 @@ revision wins, and a retry changes nothing.
 
 - `account_id` is Harbormaster's durable account ID (a UUID), never the username, which can
   change (decision 16.9: the old address keeps working for 1 year, `old_addresses`).
-- `state` follows decision 16.11: `receive_only` on non-payment, then `suspended`; `closed` on
-  close. The Wharf refuses item pushes from a `receive_only` or `suspended` account with
-  `422` reason `account_state` (GATEWAY_API.md 2.4), and serves a `suspended` or `closed`
-  account no new Available entries.
+- `state` follows decision 16.11: `receive_only` on non-payment, then `suspended`; `closed`
+  on close. The Wharf refuses item pushes from a `receive_only`, `suspended` or `closed`
+  account with `422` reason `account_state` (GATEWAY_API.md 2.4), and serves a `suspended` or
+  `closed` account no new Available entries.
 - `directory: hidden` keeps the user's personal address out of the directory, so they are
   reachable only through the Wharf (decision 14).
 - `mailbox` is the mailcow mailbox the Wharf reads as the master user (ADR-027 decision 6).

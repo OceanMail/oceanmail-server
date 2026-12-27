@@ -107,11 +107,11 @@ status and the code, never on the text.
 | `429` | `rate_limited` | Rate limit; `Retry-After` header in seconds | Retry after it |
 | `503` | `unavailable` | The Wharf or mailcow cannot answer now; may have no body | Retry with backoff (8.2) |
 
-`422` reasons in 0.1: `fingerprint_mismatch`, `no_grant` (an account without an active grant
-on this Station), `over_budget`, `blocked`, `account_state` (the account is receive-only or
-suspended, HARBORMASTER_API.md 4.1) and `cursor_expired` (section 8.3). An account the Wharf
-does not know and an account with no grant here are the same answer, `no_grant`, to a Station that
-could not otherwise know the account exists.
+`422` reasons in 0.1: `fingerprint_mismatch`, `no_grant` (an account without an active grant on
+this Station), `over_budget`, `blocked`, `account_state` (the account is receive-only,
+suspended or closed, HARBORMASTER_API.md 4.1) and `cursor_expired` (section 8.3). An account
+the Wharf does not know and an account with no grant here are the same answer, `no_grant`, to a
+Station that could not otherwise know the account exists.
 
 ## 3. Control routes served today
 
@@ -286,9 +286,13 @@ to whichever Station serves the sender next, not necessarily the one that carrie
 ### 4.4 Grants
 
 Request entries for an account without an active grant on this Station get `no_grant` in
-`results`. Answer entries only ever name accounts with an active grant on this Station when
-the answer is built. When a grant ends, the Wharf sends `remove` with `reason: no_grant` for
-every `available` entry of that account (server #55's rules for the queue apply).
+`results`, with one exception: `usage` (section 6) for a period that began while the account's
+grant on this Station was active is still accepted for 30 days after the grant ends (named
+default), so radio traffic the Wharf could not see reaches the tally and Harbormaster. It
+allows nothing else: no pulls, pushes or other account entries. Answer entries only ever name
+accounts with an active grant on this Station when the answer is built. When a grant ends, the
+Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account
+(the queue rules of server #70 apply).
 
 ## 5. Items
 
@@ -417,7 +421,7 @@ registration, then signed, versioned deltas in the manifest exchange.
 | Request | Key | Repeat |
 |---|---|---|
 | Exchange | `exchange_id` | Same answer, for `exchange_replay_keep` (default 24 hours). The same id with a different body is `409 conflict`. |
-| Exchange entries | `delete_id`, `flag_id`, `(content_id, status)`, `(account, period, seq)` | `duplicate` in `results`, no second effect. |
+| Exchange entries | `delete_id`, `flag_id`, `(account, msg_id, content_id, status)` for confirmations, `(account, period, seq)` | `duplicate` in `results`, no second effect. |
 | Push | `item_id` | Same receipt; nothing filed twice. |
 | Pull | `content_id` | Safe to repeat; each answer is a new seal with its own item ID. |
 | Control routes | as served (`event_id`, telemetry `seq`) | as served |
