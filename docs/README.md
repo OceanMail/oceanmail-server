@@ -65,3 +65,6 @@ The earlier 0.1 design is historical source material. Reuse architecture-neutral
 [Project ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) defines Bands 0–3 and allows the Server to designate normally background shared data, such as a security update or piracy notice, for Band 1 distribution. Designations must have authenticated Server authority and validated scope/freshness; no wire/signing format is selected yet.
 
 Station enforces the configured normal Band 1 cap (four minutes in ten is an arithmetic example, not a default), not the full-lease route-establishment exception. Promotion does not make an update Band 0 Emergency. Ordinary shared data remains Band 3 with no reserved lease share, using idle or announced broadcasts. Station owns channel scheduling and single-radio behavior; Server remains transport-neutral. This is a required future contract, not implemented production capability.
+
+The Wharf's signed promotion record, and the Station's offline checks for it, are proposed in
+[BAND1_PROMOTION.md](BAND1_PROMOTION.md) (#3).
