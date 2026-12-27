@@ -1,6 +1,6 @@
 //! Fake IMAP server: a Dovecot master-user login, then read-only access to a
 //! fixed INBOX per user (RFC 9051 subset: CAPABILITY, LOGIN, AUTHENTICATE
-//! PLAIN, SELECT, EXAMINE, FETCH, UID FETCH, UID SEARCH SINCE, NOOP, LOGOUT).
+//! PLAIN, SELECT, EXAMINE, FETCH, UID FETCH, UID SEARCH [set] SINCE, NOOP, LOGOUT).
 //!
 //! Dovecot accepts a master user in two forms, and so does the fake:
 //! `LOGIN "user*master" "master-password"` (the `*` separator) and
@@ -206,8 +206,13 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                         .first()
                         .is_some_and(|a| a.eq_ignore_ascii_case("SEARCH")) =>
             {
-                match args {
-                    [_, since, date] if since.eq_ignore_ascii_case("SINCE") => {
+                let (set, since, date) = match args {
+                    [_, since, date] => (None, since, date),
+                    [_, set, since, date] => (Some(set.as_str()), since, date),
+                    _ => (None, &args[0], &args[0]),
+                };
+                match since.eq_ignore_ascii_case("SINCE") {
+                    true => {
                         match parse_date(date) {
                             Some(since) => {
                                 let st = state.lock().unwrap();
@@ -216,10 +221,14 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                                     .get(user.as_deref().unwrap())
                                     .map(Vec::as_slice)
                                     .unwrap_or(&[]);
+                                // Sequence numbers equal UIDs here.
+                                let wanted = set.map(|s| members(s, inbox.len() as u32));
                                 let mut line = String::from("* SEARCH");
                                 for (i, (_, d)) in inbox.iter().enumerate() {
-                                    if *d >= since {
-                                        line.push_str(&format!(" {}", i + 1));
+                                    let n = i as u32 + 1;
+                                    if *d >= since && wanted.as_ref().is_none_or(|w| w.contains(&n))
+                                    {
+                                        line.push_str(&format!(" {n}"));
                                     }
                                 }
                                 line.push_str("\r\n");
@@ -229,7 +238,7 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
                             None => bad(&mut out, tag, "bad date"),
                         }
                     }
-                    _ => bad(&mut out, tag, "only UID SEARCH SINCE is supported"),
+                    false => bad(&mut out, tag, "only UID SEARCH [set] SINCE is supported"),
                 }
             }
             ("FETCH", true) | ("UID", true) if selected => {

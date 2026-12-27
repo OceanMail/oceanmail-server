@@ -43,6 +43,7 @@ ALTER TABLE station_delivery_queue
         OR
         (message_id IS NULL
             AND mailcow_folder IS NOT NULL AND mailcow_folder <> ''
+            AND mailcow_uid_validity IS NOT NULL AND mailcow_uid IS NOT NULL
             AND mailcow_uid_validity BETWEEN 1 AND 4294967295
             AND mailcow_uid BETWEEN 1 AND 4294967295)
     );

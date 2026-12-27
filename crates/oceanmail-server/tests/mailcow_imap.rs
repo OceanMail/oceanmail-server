@@ -440,9 +440,10 @@ async fn uids_since_searches_by_filing_date() {
     );
     s.logout().await.unwrap();
     // RFC 9051 `date`: day without a leading zero, English month, year.
+    // The search names the messages EXAMINE counted.
     let commands = imap.commands();
     assert!(
-        commands.contains(&"UID SEARCH SINCE 5-Jan-2027".to_string()),
+        commands.contains(&"UID SEARCH 1:3 SINCE 5-Jan-2027".to_string()),
         "{commands:?}"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -499,5 +500,41 @@ async fn a_search_answer_that_is_not_uids_breaks_the_session() {
         Err(ImapError::Protocol(_))
     ));
     assert!(matches!(s.uids_since(since).await, Err(ImapError::Broken)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex P2 on #139: a `SEARCH` answer is one line, and the client reads
+/// lines of at most 64 KiB. 14,000 five-digit UIDs would make one line of
+/// about 84,000 bytes; searched in slices of 4,096 messages, every answer
+/// fits and all the UIDs come back.
+#[tokio::test]
+async fn a_large_mailbox_is_searched_in_slices() {
+    let imap = FakeImap::start(MASTER, PASSWORD).await;
+    let user = "alice@oceanmail.test";
+    let day = time::Date::from_calendar_date(2027, time::Month::January, 5).unwrap();
+    for _ in 0..14_000 {
+        imap.add_message_on(user, b"Subject: a\r\n\r\na\r\n", day);
+    }
+    let dir = tmpdir();
+    let client = MailcowImap::from_config(&config(imap.addr, &dir, PASSWORD)).unwrap();
+    let mut s = client.open(user).await.unwrap();
+    s.examine("INBOX").await.unwrap();
+    let uids = s.uids_since(day).await.unwrap();
+    assert_eq!(uids, (1..=14_000).collect::<Vec<u32>>());
+    s.logout().await.unwrap();
+    let searches: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .filter(|c| c.starts_with("UID SEARCH"))
+        .collect();
+    assert_eq!(
+        searches,
+        [
+            "UID SEARCH 1:4096 SINCE 5-Jan-2027",
+            "UID SEARCH 4097:8192 SINCE 5-Jan-2027",
+            "UID SEARCH 8193:12288 SINCE 5-Jan-2027",
+            "UID SEARCH 12289:14000 SINCE 5-Jan-2027",
+        ]
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

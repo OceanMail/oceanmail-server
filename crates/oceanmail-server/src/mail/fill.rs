@@ -11,19 +11,24 @@
 //! The IMAP read runs outside any transaction. The rows are then queued in a
 //! transaction of their own that:
 //!
-//! 1. locks the grant `FOR SHARE` and checks that it is still active and the
-//!    Station enabled. A departure in flight is waited for, and its grant is
-//!    then no longer active, so nothing is queued. A departure that starts
-//!    later waits for this transaction, and its cancel then sees the rows.
-//! 2. locks the request `FOR UPDATE` and checks that it is the one read. A
+//! 1. locks the Station row `FOR KEY SHARE` and checks that the Station is
+//!    enabled. Revocation, disabling and Station notices hold that row `FOR
+//!    UPDATE` before they touch grants or requests, so one in flight is
+//!    waited for first, and one that starts later waits for this transaction.
+//! 2. locks the grant `FOR SHARE` and checks that it is still active. A
+//!    departure in flight is waited for, and its grant is then no longer
+//!    active, so nothing is queued. A departure that starts later waits for
+//!    this transaction, and its cancel then sees the rows.
+//! 3. locks the request `FOR UPDATE` and checks that it is the one read. A
 //!    cancel (departure or revocation) deletes the request, so a fill it
 //!    overtook queues nothing. A newer request (another activation) is left
 //!    for the next pass, which reads the mailbox again.
-//! 3. queues the rows (a row cancelled earlier is queued again), deletes the
+//! 4. queues the rows (a row cancelled earlier is queued again), deletes the
 //!    request and records `mail` / `fill.queued` with ids and counts only.
 //!
-//! Locks are taken in the order grant, then request, the same order as a
-//! departure (grant update, then [`super::queue::cancel`]).
+//! Locks are taken in the order Station, grant, request: the Station first
+//! as revocation and disabling take it, and grant before request as a
+//! departure does (grant update, then [`super::queue::cancel`]).
 //!
 //! INBOX only in this step (#107 adds the other folders' pickup). IMAP's
 //! `SINCE` compares dates only, in mailcow's own time zone, so the search
@@ -154,17 +159,26 @@ async fn queue(
     uids: &[u32],
 ) -> Result<Option<u64>, sqlx::Error> {
     let mut tx = db.begin().await?;
+    // The Station row first, `FOR KEY SHARE` (the lock the rows' foreign key
+    // takes anyway). Revocation, disabling and Station notices lock it `FOR
+    // UPDATE` before they touch grants or requests; taking it after the
+    // request would deadlock against them. Its `disabled_at` only changes
+    // under `FOR UPDATE`, so the value read here holds until commit.
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT disabled_at IS NULL FROM stations WHERE id = $1 FOR KEY SHARE")
+            .bind(req.station_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let active: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM account_station_grants g \
-         JOIN stations s ON s.id = g.station_id \
-         WHERE g.account_id = $1 AND g.station_id = $2 AND g.status = 'active' \
-           AND s.disabled_at IS NULL \
-         FOR SHARE OF g",
+        "SELECT 1 FROM account_station_grants \
+         WHERE account_id = $1 AND station_id = $2 AND status = 'active' \
+         FOR SHARE",
     )
     .bind(req.account_id)
     .bind(req.station_id)
     .fetch_optional(&mut *tx)
-    .await?;
+    .await?
+    .filter(|_| enabled == Some(true));
     let current: Option<OffsetDateTime> = sqlx::query_scalar(
         "SELECT requested_at FROM station_fill_requests \
          WHERE account_id = $1 AND station_id = $2 FOR UPDATE",

@@ -10,6 +10,7 @@ use oceanmail_server::accounts::{AccountKind, store as accounts};
 use oceanmail_server::config::MailcowImapConfig;
 use oceanmail_server::home::store::{self as home, EventKind};
 use oceanmail_server::mail::fill::{self, FillReport};
+use oceanmail_server::mail::queue::{self, CancelReason};
 use oceanmail_server::mailcow::imap::MailcowImap;
 use oceanmail_server::stations::StationCa;
 use oceanmail_server::stations::store as stations;
@@ -173,9 +174,11 @@ async fn a_confirmed_grant_is_filled_from_the_mailcow_inbox(pool: PgPool) {
     let commands = fake.commands();
     assert!(
         commands.iter().any(|c| c.starts_with("EXAMINE"))
-            && commands.iter().any(|c| c.starts_with("UID SEARCH SINCE")
-                && c.contains(&format!("SINCE {}-", since.day()))
-                && c.ends_with(&format!("-{:04}", since.year()))),
+            && commands
+                .iter()
+                .any(|c| c.starts_with("UID SEARCH 1:3 SINCE")
+                    && c.contains(&format!("SINCE {}-", since.day()))
+                    && c.ends_with(&format!("-{:04}", since.year()))),
         "{commands:?}"
     );
     assert!(
@@ -439,6 +442,26 @@ async fn no_row_can_reference_a_message_in_another_account(pool: PgPool) {
         code(insert(None, bob, Some("INBOX"), Some(0)).await).as_deref(),
         Some("23514")
     );
+    // A mailcow reference needs the folder and both UIDs (Codex P2 on
+    // #139): a NULL would make the check NULL, which a check lets pass.
+    for (uid_validity, uid) in [(None, Some(7_i64)), (Some(1_i64), None), (None, None)] {
+        let r = sqlx::query(
+            "INSERT INTO station_delivery_queue \
+               (account_id, station_id, mailcow_folder, mailcow_uid_validity, mailcow_uid) \
+             VALUES ($1, $2, 'INBOX', $3, $4)",
+        )
+        .bind(bob)
+        .bind(a)
+        .bind(uid_validity)
+        .bind(uid)
+        .execute(&pool)
+        .await;
+        assert_eq!(
+            code(r).as_deref(),
+            Some("23514"),
+            "{uid_validity:?} {uid:?}"
+        );
+    }
     // A mailcow row is per account: the same UID for Carol is her own row.
     insert(None, bob, Some("INBOX"), Some(7)).await.unwrap();
     insert(None, carol, Some("INBOX"), Some(7)).await.unwrap();
@@ -604,4 +627,66 @@ async fn a_fill_during_a_revocation_queues_nothing(pool: PgPool) {
     assert_eq!(revoke.await.unwrap().unwrap(), 1);
     assert_eq!(report.queued, 0);
     assert!(rows(&pool, a).await.is_empty());
+}
+
+/// Codex P2 on #139: revocation locks the Station row `FOR UPDATE` and then
+/// deletes the fill requests. A fill that locked its request first and only
+/// then needed the Station row (the queue rows' foreign key) would deadlock
+/// with it. The fill takes the Station row first, so it waits for the
+/// revocation, then finds its request gone and queues nothing.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_fill_waits_for_a_revocation_holding_the_station(pool: PgPool) {
+    let dir = tmpdir();
+    let fake = bobs_mailbox().await;
+    let imap = imap_client(&fake, &dir.0, MASTER_PW);
+    let (_, a) = confirmed(&pool, &dir).await;
+
+    // A revocation in flight: the Station row is held `FOR UPDATE`.
+    let mut revoke = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM stations WHERE id = $1 FOR UPDATE")
+        .bind(a)
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+    let fill = tokio::spawn({
+        let pool = pool.clone();
+        async move { fill::run_due(&pool, &imap, DOMAIN, 10).await }
+    });
+    // Wait until the fill has read the mailbox and is waiting on a lock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fill never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The revocation goes on: it cancels, which deletes the request. Were
+    // the fill holding the request, Postgres would end one of the two with
+    // a deadlock error.
+    queue::cancel(&mut revoke, a, None, CancelReason::Revoked)
+        .await
+        .unwrap();
+    revoke.commit().await.unwrap();
+
+    let report = fill.await.unwrap().unwrap();
+    assert_eq!(
+        report,
+        FillReport {
+            skipped: 1,
+            ..FillReport::default()
+        }
+    );
+    assert!(rows(&pool, a).await.is_empty());
+    assert!(requests(&pool).await.is_empty());
 }

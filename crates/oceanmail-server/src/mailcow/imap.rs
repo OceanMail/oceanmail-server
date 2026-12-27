@@ -40,6 +40,10 @@ use crate::keyfile::{self, Secret};
 
 /// Longest response line (outside literals) the client accepts.
 const MAX_LINE: usize = 64 * 1024;
+/// Messages per `UID SEARCH` in [`ImapSession::uids_since`]. A UID has at
+/// most ten digits, so the one-line answer for this many stays well under
+/// [`MAX_LINE`] (4,096 x 11 bytes is 45,056).
+const SEARCH_SLICE: u32 = 4096;
 /// Largest literal (a message body) the client accepts.
 pub const MAX_LITERAL: usize = 64 * 1024 * 1024;
 /// Most bytes (lines and literals together) read for one command, so a
@@ -630,28 +634,42 @@ impl ImapSession {
     /// (RFC 9051 section 6.4.4), and the server reads the date in its own
     /// time zone: a caller that wants "the last N days" passes a date one day
     /// earlier than the UTC start and gets up to two days more, never less.
+    ///
+    /// A `SEARCH` answer is one line, so the search runs in slices of 4,096
+    /// messages by sequence number, up to the count `EXAMINE` reported: each
+    /// answer stays under the 64 KiB line limit however large the mailbox. Messages filed after the `EXAMINE` are not searched.
     pub async fn uids_since(&mut self, since: time::Date) -> Result<Vec<u32>, ImapError> {
-        self.selected()?;
+        let status = self.selected()?;
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
         let month = MONTHS[usize::from(u8::from(since.month())) - 1];
-        let args = format!("SINCE {}-{month}-{:04}", since.day(), since.year());
-        let done = self.command("UID SEARCH", &args).await?;
+        let date = format!("{}-{month}-{:04}", since.day(), since.year());
         let mut uids = Vec::new();
-        for r in &done.untagged {
-            let Some(rest) = r.text.strip_prefix("* SEARCH") else {
-                continue;
-            };
-            for w in rest.split_ascii_whitespace() {
-                match w.parse::<u32>() {
-                    Ok(u) if u > 0 => uids.push(u),
-                    _ => {
-                        return self.guard(Err(ImapError::Protocol(
-                            "SEARCH answer holds something other than UIDs".into(),
-                        )));
+        let mut first = 1_u32;
+        while first <= status.exists {
+            let last = first.saturating_add(SEARCH_SLICE - 1).min(status.exists);
+            let done = self
+                .command("UID SEARCH", &format!("{first}:{last} SINCE {date}"))
+                .await?;
+            for r in &done.untagged {
+                let Some(rest) = r.text.strip_prefix("* SEARCH") else {
+                    continue;
+                };
+                for w in rest.split_ascii_whitespace() {
+                    match w.parse::<u32>() {
+                        Ok(u) if u > 0 => uids.push(u),
+                        _ => {
+                            return self.guard(Err(ImapError::Protocol(
+                                "SEARCH answer holds something other than UIDs".into(),
+                            )));
+                        }
                     }
                 }
+            }
+            match last.checked_add(1) {
+                Some(next) => first = next,
+                None => break,
             }
         }
         uids.sort_unstable();

@@ -314,8 +314,10 @@ longer reads the mailbox inside the grant transaction: it records a request in
 `station_fill_requests` (one per account and Station, a newer one replacing an older one).
 `mail::fill::run_due` then reads the account's INBOX as the master user (owner
 `name@<mail domain>`), finds the messages filed within the Station's fill window, and queues
-them in a transaction of its own. That transaction locks the grant `FOR SHARE` and then the
-request `FOR UPDATE`, the same order as a departure. It queues nothing if the grant is no
+them in a transaction of its own. That transaction locks the Station row `FOR KEY SHARE`,
+then the grant `FOR SHARE`, then the request `FOR UPDATE`: the Station first, as revocation,
+disabling and Station notices take it `FOR UPDATE`, and grant before request, as a departure
+does, so none of them can deadlock with a fill. It queues nothing if the grant is no
 longer active, the Station is disabled, or the request was cancelled. A newer request is left
 for the next pass. It records `mail` / `fill.queued` with ids and counts only. A cancel
 (departure, revocation) deletes the requests it covers before it cancels rows, so a fill it
@@ -324,7 +326,11 @@ the request and retries it after 1 minute, doubling to at most 1 hour; the log g
 an error kind, never the mailbox address. INBOX only for now. IMAP `SINCE` compares dates
 only, in mailcow's own time zone, so the search starts one day before the UTC date of the
 window's start: the window can hold up to two days more than `fill_window_days`, never less,
-whatever mailcow's time zone. The poll task in
+whatever mailcow's time zone. The search runs in slices of 4,096 messages (by sequence number,
+up to the count `EXAMINE` reported), so its one-line answer stays under the client's 64 KiB
+line limit however large the mailbox; mail filed after the `EXAMINE` is left to the pickup.
+A reference row needs the folder and both UIDs: the check refuses a row with any of them
+missing. The poll task in
 `serve`, and the mail domain setting it needs, come with the IMAP pickup (#107).
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)
