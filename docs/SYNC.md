@@ -68,7 +68,7 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
   leave the intake copy as the only one. The owner then removed the intake and its lab
   example (Q63, #120).
 - **Queue:** the Wharf turns a new message into `station_delivery_queue` rows, one per
-  active Station of the account, as `mail::store::deliver_inbound` does today. #55 makes
+  active Station of the account, as `mail::store::deliver_inbound` does today. #70 made
   the queue follow grant changes (cancel on departure or revocation, fill on activation
   within a per-Station window); under ADR-027 its fill reads the mailcow mailbox (#36)
   instead of `mailbox_messages`. This note does not restate those rules. IMAP pickup into
@@ -105,7 +105,7 @@ run the sync, for example:
 - per account and folder: the mailcow `UIDVALIDITY` and the highest UID seen, which only
   finds new mail; and the highest `MODSEQ` seen if flags sync, since detecting flag
   changes made in mailcow needs CONDSTORE/QRESYNC on Dovecot (open question 4);
-- per Station: the delivery queue (#55) and, if flag sync needs one, a sync cursor;
+- per Station: the delivery queue (#70) and, if flag sync needs one, a sync cursor;
 - audit rows with size and SHA-256 only, as today.
 
 Bodies pass through the Wharf on their way to a Station but are not stored: the Wharf
@@ -161,7 +161,7 @@ Existing, covering part of this note:
 | Forgejo #19 | outbound queue in front of #39: sealed storage, per-recipient results, retries in the database |
 | #43 | in-process IMAP, SMTP and HTTP fakes for tests |
 | #62 (merged) | encrypt the lab mailbox at rest (lab rows only; the table goes with #106) |
-| #55 (PR) | delivery queue follows grant changes |
+| #70 (merged) | delivery queue follows grant changes |
 | #71 (PR, merged) | delete and tombstone rules (docs), replacing #56 |
 | #25 (closed), #22 | protect (#103 for mailcow) and encrypt (open, #22) the never-deleted copy, now in mailcow |
 | #103, #106, #107 | write-back to mailcow, queue rows that reference mailcow, IMAP pickup |
