@@ -136,7 +136,7 @@ account whose budget pays (decision 16.8); the Wharf charges that account's tall
 
 Which Stations serve an account. This replaces the Wharf's own grant confirmation (server #11
 option A) once Harbormaster exists: the Wharf's queue and Available rules follow these
-grants (server #55).
+grants (server #70).
 
 ### 4.5 Blocks: `PUT /v0/hm/accounts/{account_id}/blocks`
 

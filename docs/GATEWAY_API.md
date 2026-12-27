@@ -287,12 +287,12 @@ to whichever Station serves the sender next, not necessarily the one that carrie
 
 Request entries for an account without an active grant on this Station get `no_grant` in
 `results`, with one exception: `usage` (section 6) for a period that began while the account's
-grant on this Station was active is still accepted for 30 days after the grant ends (named
-default), so radio traffic the Wharf could not see reaches the tally and Harbormaster. It
+grant on this Station was active is still accepted for `usage_after_grant_keep` (8.4) after the
+grant ends, so radio traffic the Wharf could not see reaches the tally and Harbormaster. It
 allows nothing else: no pulls, pushes or other account entries. Answer entries only ever name
 accounts with an active grant on this Station when the answer is built. When a grant ends, the
-Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account
-(the queue rules of server #70 apply).
+Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account (the
+queue rules of server #70 apply).
 
 ## 5. Items
 
@@ -459,6 +459,7 @@ queue locally, ship-to-ship mail continues, and users see "Server unreachable" a
 | `exchange_replay_keep` | 24 hours |
 | `cursor_keep` | 30 days |
 | `directory_delta_keep` | 30 days |
+| `usage_after_grant_keep` | 30 days |
 | `item_max_bytes` | 25 MiB |
 
 All are tunable and lab placeholders until the owner sets them.
