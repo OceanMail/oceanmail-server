@@ -505,8 +505,9 @@ async fn a_search_answer_that_is_not_uids_breaks_the_session() {
 
 /// Codex P2 on #139: a `SEARCH` answer is one line, and the client reads
 /// lines of at most 64 KiB. 14,000 five-digit UIDs would make one line of
-/// about 84,000 bytes; searched in slices of 4,096 messages, every answer
-/// fits and all the UIDs come back.
+/// about 84,000 bytes; searched in slices of 4,096 messages, each starting
+/// 64 before the last ended (for expunges), every answer fits and all the
+/// UIDs come back once.
 #[tokio::test]
 async fn a_large_mailbox_is_searched_in_slices() {
     let imap = FakeImap::start(MASTER, PASSWORD).await;
@@ -531,9 +532,9 @@ async fn a_large_mailbox_is_searched_in_slices() {
         searches,
         [
             "UID SEARCH 1:4096 SINCE 5-Jan-2027",
-            "UID SEARCH 4097:8192 SINCE 5-Jan-2027",
-            "UID SEARCH 8193:12288 SINCE 5-Jan-2027",
-            "UID SEARCH 12289:14000 SINCE 5-Jan-2027",
+            "UID SEARCH 4033:8128 SINCE 5-Jan-2027",
+            "UID SEARCH 8065:12160 SINCE 5-Jan-2027",
+            "UID SEARCH 12097:14000 SINCE 5-Jan-2027",
         ]
     );
     std::fs::remove_dir_all(dir).unwrap();

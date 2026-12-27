@@ -44,6 +44,9 @@ const MAX_LINE: usize = 64 * 1024;
 /// most ten digits, so the one-line answer for this many stays well under
 /// [`MAX_LINE`] (4,096 x 11 bytes is 45,056).
 const SEARCH_SLICE: u32 = 4096;
+/// Messages each slice of [`ImapSession::uids_since`] repeats from the one
+/// before, so an `EXPUNGE` that shifts sequence numbers skips nothing.
+const SEARCH_OVERLAP: u32 = 64;
 /// Largest literal (a message body) the client accepts.
 pub const MAX_LITERAL: usize = 64 * 1024 * 1024;
 /// Most bytes (lines and literals together) read for one command, so a
@@ -637,7 +640,11 @@ impl ImapSession {
     ///
     /// A `SEARCH` answer is one line, so the search runs in slices of 4,096
     /// messages by sequence number, up to the count `EXAMINE` reported: each
-    /// answer stays under the 64 KiB line limit however large the mailbox. Messages filed after the `EXAMINE` are not searched.
+    /// answer stays under the 64 KiB line limit however large the mailbox.
+    /// Messages filed after the `EXAMINE` are not searched. An `EXPUNGE` from
+    /// another session shifts the sequence numbers after it down, so each
+    /// slice starts 64 messages before the previous one ended: up to 64
+    /// expunges during one slice skip nothing (the answer is deduplicated).
     pub async fn uids_since(&mut self, since: time::Date) -> Result<Vec<u32>, ImapError> {
         let status = self.selected()?;
         const MONTHS: [&str; 12] = [
@@ -667,10 +674,10 @@ impl ImapSession {
                     }
                 }
             }
-            match last.checked_add(1) {
-                Some(next) => first = next,
-                None => break,
+            if last == status.exists {
+                break;
             }
+            first = last + 1 - SEARCH_OVERLAP;
         }
         uids.sort_unstable();
         uids.dedup();
