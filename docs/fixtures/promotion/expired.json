@@ -1,0 +1,16 @@
+{
+  "description": "At expires_at the record is expired.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "station": "wkrp",
+  "steps": [
+    {
+      "expect": "refused:expired",
+      "now": "2027-01-15T18:00:00Z",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtYmFuZDEtcHJvbW90aW9uIiwidiI6MSwia2luZCI6InByb21vdGlvbiIsInByb21vdGlvbl9pZCI6IjZjMWY0ZTJhLThkM2ItNGY1YS05ZTdjLTFiMmQzZjRhNWM2ZSIsIml0ZW1faWQiOiIwZjFlMmQzYzRiNWE2OTc4ODc5NmE1YjRjM2QyZTFmMCIsIml0ZW1fc2l6ZSI6MTg0MzIsInNjb3BlIjp7ImdyaWQiOnRydWUsImNhbGxfc2lnbnMiOltdfSwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJleHBpcmVzX2F0IjoiMjAyNy0wMS0xNVQxODowMDowMFoiLCJkaXJlY3Rvcnlfa2V5X2lkIjoiZmU4MTJjMTJmM2FiNGNlNmFjNWRiNjlhYzM1MmY5MDYifQ",
+        "signature": "cA4CvIc2IIoAv5uUcZwIdJyGX5Zj_HzIzhwScWC5tz-DfdYhYJZN_F4CvFzz7CP2SmyM-R9tHVIXraAlM2BmAA"
+      }
+    }
+  ]
+}
