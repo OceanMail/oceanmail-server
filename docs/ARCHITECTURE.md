@@ -8,7 +8,8 @@ Under project ADR-027 (proposed), the Server is split into mailcow (the Internet
 the Wharf (the service gateway Stations talk to), a web server and a database. This
 repository is the Wharf. Under ADR-025 (accepted) it never speaks OCP: OCP is
 Station-to-Station over radio and stops at the gateway Station. `cargo test` fails if
-`Cargo.lock` contains an OCP crate (`tests/no_ocp.rs`).
+`Cargo.lock` contains an OCP crate, a Station-repository package or a path crate from outside
+the workspace (`tests/no_ocp.rs`).
 
 ## Stack
 
@@ -461,8 +462,8 @@ Nothing is removed from the mailbox until the user flags that message for deleti
   so a purge of the same message either waits for the confirmation or makes the fill skip
   the deleted message. It never fails the confirmation.
 
-Not implemented: transfer from the queue to Stations (a standard Internet protocol over the
-ADR-023 mutual-TLS identity, to be chosen, ADR-025 point 4; never OCP), conversion for HF
+Not implemented: transfer from the queue to Stations (the gateway API over the ADR-023
+mutual-TLS identity, ADR-025 point 4, as [SYNC.md](SYNC.md) says; never OCP), conversion for HF
 (#47 D12), spam filtering, bounces, DKIM/SPF/DMARC. Outbound mail has its own section below.
 
 ## Outbound Internet mail (lab only)
