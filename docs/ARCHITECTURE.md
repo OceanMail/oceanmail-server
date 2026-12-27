@@ -330,8 +330,8 @@ window's start: the window can hold up to two days more than `fill_window_days`,
 whatever mailcow's time zone. The search runs in slices of 4,096 messages (by sequence number,
 up to the count `EXAMINE` reported), so its one-line answer stays under the client's 64 KiB
 line limit however large the mailbox; mail filed after the `EXAMINE` is left to the pickup.
-Each slice starts 64 messages before the previous one ended, so an expunge by another session,
-which shifts the sequence numbers down, skips nothing.
+An expunge by another session renumbers the messages after it, but only as the server reports
+it to this session, so each reported `EXPUNGE` moves the next slice down and nothing is skipped.
 A reference row needs the folder and both UIDs: the check refuses a row with any of them
 missing. The poll task in
 `serve`, and the mail domain setting it needs, come with the IMAP pickup (#107).

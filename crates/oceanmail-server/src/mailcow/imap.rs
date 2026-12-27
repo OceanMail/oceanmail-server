@@ -44,9 +44,6 @@ const MAX_LINE: usize = 64 * 1024;
 /// most ten digits, so the one-line answer for this many stays well under
 /// [`MAX_LINE`] (4,096 x 11 bytes is 45,056).
 const SEARCH_SLICE: u32 = 4096;
-/// Messages each slice of [`ImapSession::uids_since`] repeats from the one
-/// before, so an `EXPUNGE` that shifts sequence numbers skips nothing.
-const SEARCH_OVERLAP: u32 = 64;
 /// Largest literal (a message body) the client accepts.
 pub const MAX_LITERAL: usize = 64 * 1024 * 1024;
 /// Most bytes (lines and literals together) read for one command, so a
@@ -641,10 +638,13 @@ impl ImapSession {
     /// A `SEARCH` answer is one line, so the search runs in slices of 4,096
     /// messages by sequence number, up to the count `EXAMINE` reported: each
     /// answer stays under the 64 KiB line limit however large the mailbox.
-    /// Messages filed after the `EXAMINE` are not searched. An `EXPUNGE` from
-    /// another session shifts the sequence numbers after it down, so each
-    /// slice starts 64 messages before the previous one ended: up to 64
-    /// expunges during one slice skip nothing (the answer is deduplicated).
+    /// Messages filed after the `EXAMINE` are not searched.
+    ///
+    /// An expunge by another session renumbers the messages after it, but
+    /// the server renumbers this session's messages only when it sends the
+    /// `EXPUNGE` (RFC 9051 section 7.5.1). Each `* n EXPUNGE` in an answer
+    /// moves the next slice's start and the end down by one when `n` is
+    /// below them, so no message is skipped however many are expunged.
     pub async fn uids_since(&mut self, since: time::Date) -> Result<Vec<u32>, ImapError> {
         let status = self.selected()?;
         const MONTHS: [&str; 12] = [
@@ -653,13 +653,26 @@ impl ImapSession {
         let month = MONTHS[usize::from(u8::from(since.month())) - 1];
         let date = format!("{}-{month}-{:04}", since.day(), since.year());
         let mut uids = Vec::new();
+        // Sequence numbers in this session's current numbering.
+        let mut end = status.exists;
         let mut first = 1_u32;
-        while first <= status.exists {
-            let last = first.saturating_add(SEARCH_SLICE - 1).min(status.exists);
+        while first <= end {
+            let last = first.saturating_add(SEARCH_SLICE - 1).min(end);
             let done = self
                 .command("UID SEARCH", &format!("{first}:{last} SINCE {date}"))
                 .await?;
+            // The first message not searched yet, renumbered below.
+            let mut next = last + 1;
             for r in &done.untagged {
+                if let Some(n) = expunged(&r.text) {
+                    if n < next {
+                        next -= 1;
+                    }
+                    if n <= end {
+                        end -= 1;
+                    }
+                    continue;
+                }
                 let Some(rest) = r.text.strip_prefix("* SEARCH") else {
                     continue;
                 };
@@ -674,10 +687,7 @@ impl ImapSession {
                     }
                 }
             }
-            if last == status.exists {
-                break;
-            }
-            first = last + 1 - SEARCH_OVERLAP;
+            first = next;
         }
         uids.sort_unstable();
         uids.dedup();
@@ -745,6 +755,15 @@ fn check_untagged(r: &Response) -> Result<(), ImapError> {
     } else {
         Ok(())
     }
+}
+
+/// The sequence number in a `* n EXPUNGE` response.
+fn expunged(text: &str) -> Option<u32> {
+    text.strip_prefix("* ")?
+        .strip_suffix(" EXPUNGE")?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
 }
 
 /// The UID in an untagged `* n FETCH (... UID u ...)` response.
