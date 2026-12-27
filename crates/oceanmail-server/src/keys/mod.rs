@@ -15,6 +15,7 @@
 //! Contract: `docs/KEY_DIRECTORY.md`.
 
 pub mod api;
+pub mod promotion;
 pub mod record;
 pub mod signer;
 pub mod store;

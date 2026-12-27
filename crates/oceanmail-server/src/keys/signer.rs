@@ -22,6 +22,10 @@ pub const DIRECTORY_ALG: &str = "ed25519";
 /// Prefix of every signed message, so the directory key can never be made to
 /// sign something that verifies as anything other than a key record.
 pub const SIGNING_CONTEXT: &[u8] = b"OceanMail station key record v1\0";
+/// Prefix of a Band 1 promotion record (`docs/BAND1_PROMOTION.md`). It differs
+/// from [`SIGNING_CONTEXT`] at its eleventh byte (index 10), so a signature over one can
+/// never verify as the other.
+pub const PROMOTION_CONTEXT: &[u8] = b"OceanMail band 1 promotion v1\0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignerError {
@@ -50,8 +54,19 @@ pub fn key_id(public_key: &[u8]) -> String {
 
 /// Check an Ed25519 signature made by [`DirectorySigner::sign`].
 pub fn verify(directory_public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    let mut signed = Vec::with_capacity(SIGNING_CONTEXT.len() + message.len());
-    signed.extend_from_slice(SIGNING_CONTEXT);
+    verify_in(SIGNING_CONTEXT, directory_public_key, message, signature)
+}
+
+/// Check an Ed25519 signature made by [`DirectorySigner::sign_in`] under
+/// `context`.
+pub fn verify_in(
+    context: &[u8],
+    directory_public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let mut signed = Vec::with_capacity(context.len() + message.len());
+    signed.extend_from_slice(context);
     signed.extend_from_slice(message);
     UnparsedPublicKey::new(&ED25519, directory_public_key)
         .verify(&signed, signature)
@@ -102,10 +117,24 @@ impl DirectorySigner {
 
     /// Sign `message` under [`SIGNING_CONTEXT`]. Returns the 64-byte signature.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        let mut signed = Vec::with_capacity(SIGNING_CONTEXT.len() + message.len());
-        signed.extend_from_slice(SIGNING_CONTEXT);
+        self.sign_in(SIGNING_CONTEXT, message)
+    }
+
+    /// Sign `message` under `context`, one of this module's `*_CONTEXT`
+    /// prefixes. Returns the 64-byte signature.
+    pub fn sign_in(&self, context: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut signed = Vec::with_capacity(context.len() + message.len());
+        signed.extend_from_slice(context);
         signed.extend_from_slice(message);
         self.key.sign(&signed).as_ref().to_vec()
+    }
+
+    /// A key from a fixed seed, for reproducible test fixtures only.
+    #[cfg(test)]
+    pub(crate) fn from_test_seed(seed: &[u8; 32]) -> Self {
+        Self {
+            key: Ed25519KeyPair::from_seed_unchecked(seed).expect("32-byte seed"),
+        }
     }
 }
 
