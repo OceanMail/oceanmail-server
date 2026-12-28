@@ -288,15 +288,15 @@ to whichever Station serves the sender next, not necessarily the one that carrie
 ### 4.4 Grants
 
 Request entries for an account without an active grant on this Station get `no_grant` in
-`results`, with one exception: `usage` (section 6) for a period that began while the account's
-grant on this Station was active is still accepted for `usage_after_grant_keep` (8.4) after the
-grant ends, so radio traffic the Wharf could not see reaches the tally and Harbormaster. It
-allows nothing else: no pulls or other account entries, and no pushes of the account's own mail
-from this Station. This section is about entries that name an account; a relayed push acts for
-no account on the relay and follows section 5.2. Answer entries only ever name accounts with an
-active grant on this Station when the answer is built. When a grant ends, the Wharf sends
-`remove` with `reason: no_grant` for every `available` entry of that account (the queue rules
-of server #70 apply).
+`results`, with one exception: `usage` (section 6) for a period that overlaps the time the
+account's grant on this Station was active is still accepted for `usage_after_grant_keep` (8.4)
+after the grant ends, so radio traffic the Wharf could not see reaches the tally and
+Harbormaster. It allows nothing else: no pulls or other account entries, and no pushes of the
+account's own mail from this Station. This section is about entries that name an account; a
+relayed push acts for no account on the relay and follows section 5.2. Answer entries only ever
+name accounts with an active grant on this Station when the answer is built. When a grant ends,
+the Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account
+(the queue rules of server #70 apply).
 
 ## 5. Items
 
@@ -359,7 +359,10 @@ fingerprint and size.
   accepts depends on the object, not on who carried it. The Wharf opens the object and accepts
   it only when:
   1. its sender signature (omail-object §2, ADR-022 decision 3) verifies with the signing key the
-     directory has for a Station that is not revoked or disabled: the **origin Station**; and
+     directory has for a Station that is not revoked or disabled: the **origin Station**.
+     Records don't carry that key yet: `KEY_DIRECTORY.md` v1 has only the sealing key and the
+     certificate hash. Until a new record version adds it, the Wharf can't make this check,
+     and it accepts no pushed items. And
   2. the sending account named inside has an active grant on the **origin Station**.
 - **Refusals.** When the pushing Station is the origin Station, the answer names the reason
   (`no_grant`, `over_budget`, `blocked`, `account_state`). To any other Station every one of
@@ -550,3 +553,6 @@ The Station side turns the fixtures into vectors for its mock Wharf
    accept it for a while, as `usage_after_grant_keep` does for usage, is open.
 10. **Station-side change**: the Station's v0 contract reads `{"error": text}` and acts on
    status only; 0.1 adds `code`. No backward compatibility is needed before 1.0.
+11. **Station signing key in the key record.** ADR-022 decision 4 asks for it and
+   `KEY_DIRECTORY.md` v1 lacks it. Push (5.2) and the origin Station's `statuses` for refused
+   items wait for it.
