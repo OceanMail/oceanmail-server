@@ -132,6 +132,21 @@ impl MailcowImap {
     /// mailbox owner, e.g. `alice@example.org`).
     pub async fn open(&self, user: &str) -> Result<ImapSession, ImapError> {
         check_user(user)?;
+        let mut session = self.connect().await?;
+        session
+            .authenticate(user, &self.master_user, &self.password)
+            .await?;
+        Ok(session)
+    }
+
+    /// Connects, reads the greeting and logs out without logging in: shows
+    /// that mailcow answers and that TLS works (`oceanmail-server check`).
+    pub async fn probe(&self) -> Result<(), ImapError> {
+        self.connect().await?.logout().await
+    }
+
+    /// TCP, TLS if configured, and the server's greeting.
+    async fn connect(&self) -> Result<ImapSession, ImapError> {
         let tcp = within(
             self.timeout,
             TcpStream::connect((self.host.as_str(), self.port)),
@@ -156,9 +171,6 @@ impl MailcowImap {
             broken: false,
         };
         session.greeting().await?;
-        session
-            .authenticate(user, &self.master_user, &self.password)
-            .await?;
         Ok(session)
     }
 }

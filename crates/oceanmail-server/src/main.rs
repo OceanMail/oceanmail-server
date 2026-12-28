@@ -29,6 +29,7 @@ async fn main() -> ExitCode {
 
 const USAGE: &str = "usage:
   oceanmail-server [serve]
+  oceanmail-server check [--imap-mailbox ADDRESS]
   oceanmail-server retention run
   oceanmail-server account create (person|vessel) NAME   (password on stdin)
   oceanmail-server account disable NAME
@@ -54,6 +55,10 @@ const USAGE: &str = "usage:
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `check` runs no migration and needs no working database to report.
+    if let ["check", rest @ ..] = args.as_slice() {
+        return check(rest).await;
+    }
     let config = Config::from_env()?;
     let pool = db::connect(&config).await?;
     db::migrate(&pool).await?;
@@ -240,6 +245,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// `oceanmail-server check`: one line per check, exit code 1 on any `fail`.
+async fn check(rest: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let opts = match rest {
+        [] => oceanmail_server::check::Options::default(),
+        ["--imap-mailbox", mailbox] => oceanmail_server::check::Options {
+            imap_mailbox: Some((*mailbox).to_owned()),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    let config = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("fail  configuration: {e}");
+            return Err("check failed".into());
+        }
+    };
+    let report =
+        oceanmail_server::check::run(&config, &opts, time::OffsetDateTime::now_utc()).await;
+    print!("{report}");
+    if report.failed() {
+        return Err("check failed".into());
+    }
+    Ok(())
 }
 
 fn ca_dir(config: &Config) -> Result<&std::path::Path, &'static str> {

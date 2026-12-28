@@ -376,6 +376,16 @@ impl Submitter {
         result
     }
 
+    /// Connects and logs in, then quits without sending anything: shows
+    /// that the relay login works (`oceanmail-server check`).
+    pub async fn check_login(&self) -> Result<(), SubmitError> {
+        let mut s = self.connect().await?;
+        if !s.broken {
+            let _ = s.command("QUIT").await;
+        }
+        Ok(())
+    }
+
     /// Submits with retries: deferred recipients and temporary failures are
     /// tried again after `policy`'s backoff, up to its attempt limit.
     /// Permanent, set-up and unknown failures end the loop for the
