@@ -1,8 +1,8 @@
 {
-  "description": "Pull the OMail version by its content ID: a fresh seal to this Station, with the item ID of these bytes (5.1).",
+  "description": "Pull the OMail version by account and content ID: a fresh seal to this Station, with the item ID of these bytes (5.1).",
   "request": {
     "method": "GET",
-    "path": "/v0/station/available/3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
+    "path": "/v0/station/accounts/6f0e2a7c-4b1d-4e8a-9c35-2d7f1a0b8e64/available/3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
     "headers": {
       "OceanMail-Gateway-Version": "0.1"
     },

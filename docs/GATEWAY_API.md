@@ -59,8 +59,9 @@ and is registered, unrevoked, unexpired and of an enabled Station. Revocation ta
 the next request. The Station is the certificate's Station; no route takes a Station name
 from the request.
 
-Accounts named in requests must have an active grant on that Station (section 4.4). The
-Internet Station is a gateway-class Station (ADR-029 decision 2) and uses the same rules.
+Accounts named in requests must have an active grant on that Station (section 4.4). A pushed
+item names no account in the request; who may push what is in section 5.2. The Internet Station
+is a gateway-class Station (ADR-029 decision 2) and uses the same rules.
 
 ### 2.3 Versions (ADR-021 §3)
 
@@ -108,10 +109,11 @@ status and the code, never on the text.
 | `503` | `unavailable` | The Wharf or mailcow cannot answer now; may have no body | Retry with backoff (8.2) |
 
 `422` reasons in 0.1: `fingerprint_mismatch`, `no_grant` (an account without an active grant on
-this Station), `over_budget`, `blocked`, `account_state` (the account is receive-only,
-suspended or closed, HARBORMASTER_API.md 4.1) and `cursor_expired` (section 8.3). An account
-the Wharf does not know and an account with no grant here are the same answer, `no_grant`, to a
-Station that could not otherwise know the account exists.
+this Station), `not_accepted` (a relayed item, section 5.2), `over_budget`, `blocked`,
+`account_state` (the account is receive-only, suspended or closed, HARBORMASTER_API.md 4.1) and
+`cursor_expired` (section 8.3). An account the Wharf does not know and an account with no grant
+here are the same answer, `no_grant`, to a Station that could not otherwise know the account
+exists.
 
 ## 3. Control routes served today
 
@@ -289,17 +291,19 @@ Request entries for an account without an active grant on this Station get `no_g
 `results`, with one exception: `usage` (section 6) for a period that began while the account's
 grant on this Station was active is still accepted for `usage_after_grant_keep` (8.4) after the
 grant ends, so radio traffic the Wharf could not see reaches the tally and Harbormaster. It
-allows nothing else: no pulls, pushes or other account entries. Answer entries only ever name
-accounts with an active grant on this Station when the answer is built. When a grant ends, the
-Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account (the
-queue rules of server #70 apply).
+allows nothing else: no pulls or other account entries, and no pushes of the account's own mail
+from this Station. This section is about entries that name an account; a relayed push acts for
+no account on the relay and follows section 5.2. Answer entries only ever name accounts with an
+active grant on this Station when the answer is built. When a grant ends, the Wharf sends
+`remove` with `reason: no_grant` for every `available` entry of that account (the queue rules
+of server #70 apply).
 
 ## 5. Items
 
 Items are sealed OMail objects (omail-object), opaque to this API apart from their
 fingerprint and size.
 
-### 5.1 Pull: `GET /v0/station/available/{content_id}`
+### 5.1 Pull: `GET /v0/station/accounts/{account_id}/available/{content_id}`
 
 - `200` with a sealed OMail object holding that version, sealed to this Station,
   `Content-Type: application/octet-stream`, `Content-Length`, and
@@ -310,9 +314,13 @@ fingerprint and size.
 - **No resume in 0.1.** Each pull is sealed afresh, so bytes from two pulls never fit
   together, and the Wharf keeps no sealed copy to resume from (decision 10). An interrupted
   pull starts over. Resume is open (section 10).
+- **The account is in the path** because a content ID is not enough: two accounts on one Station
+  can have the same attachment, with one content ID. The account is the one whose user approved
+  the receive. The checks below, the budget and the tally (section 6) are that account's alone.
 - **Who may pull:** the content ID must be in a current `available` entry the Wharf sent this
-  Station, for an account with an active grant here. Receipts and statuses never make
-  anything pullable. Otherwise `404`, the same answer as for content that does not exist.
+  Station for that account, and the account must have an active grant here. Receipts and
+  statuses never make anything pullable. Otherwise `404`, the same answer as for content or an
+  account that does not exist, also when another account here has an entry with that content.
 - **Version choice** is the content ID (ADR-029 decision 8): there is no trim flag.
 - **The Wharf stores no mail** (ADR-029 decision 10): it reads the Original from mailcow on
   request and builds the OMail version from it. `503` when mailcow does not answer. `410` when
@@ -320,7 +328,7 @@ fingerprint and size.
 - **Upgrade** (ADR-029 decision 9): a Station that holds the OMail version and now has
   Internet pulls the Original by its content ID from the same entry.
 - **Budget:** a pull is the user's approved receive. The Wharf refuses it with
-  `422 over_budget` only when Harbormaster's limits say the account may not receive. Mail
+  `422 over_budget` only when Harbormaster's limits say that account may not receive. Mail
   stays Available when over budget (ADR-029 decision 16.5), so the entry is not removed.
 
 ### 5.2 Push: `PUT /v0/station/items/{item_id}`
@@ -345,6 +353,20 @@ fingerprint and size.
   evidence for this leg, and claims no more than it says.
 - `HEAD /v0/station/items/{item_id}` answers `200` with `OceanMail-Status: wharf_stored` when
   the Wharf already holds it and `404` otherwise, so a Station can skip a push.
+- **Who may push.** Any registered Station that is not revoked or disabled may push, for itself
+  or as a relay: carrying an item needs no grant for its sender, and gives none. The push
+  gives the pushing Station no access to the sender's account or mailbox. What the Wharf
+  accepts depends on the object, not on who carried it. The Wharf opens the object and accepts
+  it only when:
+  1. its sender signature (omail-object §2, ADR-022 decision 3) verifies with the signing key the
+     directory has for a Station that is not revoked or disabled: the **origin Station**; and
+  2. the sending account named inside has an active grant on the **origin Station**.
+- **Refusals.** When the pushing Station is the origin Station, the answer names the reason
+  (`no_grant`, `over_budget`, `blocked`, `account_state`). To any other Station every one of
+  these is `422 not_accepted`: the sender is sealed from a relay, and the answer must not tell
+  it. The relay does not push that item again. The origin Station gets the reason in
+  `statuses` (4.2) when the signature verified; an item whose signature does not verify is
+  recorded at the Wharf and tells nobody.
 - **Budget and blocks** (ADR-029 decision 13, 14): refused pushes are
   `422 over_budget` or `422 blocked`. Mail to safety and emergency addresses is never refused
   for budget (decision 16.5). The sending account is inside the sealed object, so the Wharf
@@ -423,7 +445,7 @@ registration, then signed, versioned deltas in the manifest exchange.
 | Exchange | `exchange_id` | Same answer, for `exchange_replay_keep` (default 24 hours). The same id with a different body is `409 conflict`. |
 | Exchange entries | `delete_id`, `flag_id`, `(account, msg_id, content_id, status)` for confirmations, `(account, period, seq)` | `duplicate` in `results`, no second effect. |
 | Push | `item_id` | Same receipt; nothing filed twice. |
-| Pull | `content_id` | Safe to repeat; each answer is a new seal with its own item ID. |
+| Pull | `(account_id, content_id)` | Safe to repeat; each answer is a new seal with its own item ID. |
 | Control routes | as served (`event_id`, telemetry `seq`) | as served |
 
 ### 8.2 Retries
@@ -478,10 +500,11 @@ Wharf vectors. They become Station test vectors when the routes exist.
 | [exchange-first.json](fixtures/gateway/exchange-first.json) | First exchange: Available with both versions, limits, full directory |
 | [exchange-ack.json](fixtures/gateway/exchange-ack.json) | Next exchange: ack, confirmation, delete, usage, a status, a delta |
 | [exchange-cursor-expired.json](fixtures/gateway/exchange-cursor-expired.json) | Back after `cursor_keep` |
-| [item-pull.json](fixtures/gateway/item-pull.json) | Pull the OMail version by content ID |
-| [item-pull-unlisted.json](fixtures/gateway/item-pull-unlisted.json) | Content not listed for this Station |
+| [item-pull.json](fixtures/gateway/item-pull.json) | Pull the OMail version by account and content ID |
+| [item-pull-unlisted.json](fixtures/gateway/item-pull-unlisted.json) | Content not listed for this account on this Station |
 | [item-push.json](fixtures/gateway/item-push.json) | Push and the Wharf receipt |
 | [item-push-repeat.json](fixtures/gateway/item-push-repeat.json) | Same push again |
+| [item-push-relay-refused.json](fixtures/gateway/item-push-relay-refused.json) | A relayed item the Wharf does not accept: the relay learns no reason |
 | [item-push-mismatch.json](fixtures/gateway/item-push-mismatch.json) | Body does not match the item ID |
 | [item-push-over-budget.json](fixtures/gateway/item-push-over-budget.json) | Budget used up |
 
@@ -521,5 +544,9 @@ The Station side turns the fixtures into vectors for its mock Wharf
 7. **Address book backup, spam reports and blocks** from Stations (decision 14, 16.7): routes
    not in 0.1.
 8. **The `summary` inner format** follows omail-object `notice`, still PROPOSED.
-9. **Station-side change**: the Station's v0 contract reads `{"error": text}` and acts on
+9. **Relayed mail whose sender left meanwhile.** An item signed while the sender's grant on the
+   origin Station was active can reach the Wharf through relays after the grant ended. 0.1
+   refuses it (5.2); a time inside the object is the origin Station's own word. Whether to
+   accept it for a while, as `usage_after_grant_keep` does for usage, is open.
+10. **Station-side change**: the Station's v0 contract reads `{"error": text}` and acts on
    status only; 0.1 adds `code`. No backward compatibility is needed before 1.0.

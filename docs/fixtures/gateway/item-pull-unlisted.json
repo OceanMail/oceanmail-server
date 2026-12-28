@@ -1,8 +1,8 @@
 {
-  "description": "Content not in a current available entry for this Station: the same 404 as content that does not exist (5.1).",
+  "description": "Content not in a current available entry of this account on this Station: the same 404 as content that does not exist (5.1).",
   "request": {
     "method": "GET",
-    "path": "/v0/station/available/0123456789abcdef0123456789abcdef",
+    "path": "/v0/station/accounts/6f0e2a7c-4b1d-4e8a-9c35-2d7f1a0b8e64/available/0123456789abcdef0123456789abcdef",
     "headers": {
       "OceanMail-Gateway-Version": "0.1"
     },
