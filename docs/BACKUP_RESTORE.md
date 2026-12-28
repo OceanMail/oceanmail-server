@@ -60,7 +60,7 @@ encrypted and separately from the database dump, and keep the backup keys offlin
 
 ## 3. Restore
 
-Order matters: the Wharf must not talk to Stations or to mailcow before the steps in
+Order matters: the Wharf must not talk to users, Stations or mailcow before the steps in
 section 4 are done.
 
 1. Stop `serve` if it runs. Create an empty database and an owner for it.
@@ -73,12 +73,16 @@ section 4 are done.
 
 3. Put back the mail key, the CA directory and the key-directory directory, owner-only (the
    loaders refuse loose permissions). They must be the ones the dump was made with.
-4. Start `serve` with the **Station listener off** (leave `OCEANMAIL_STATION_LISTEN` unset) and
+4. Keep **client ingress closed**: `OCEANMAIL_LISTEN` is loopback only, so close the reverse
+   proxy or firewall rule that forwards users to it. `serve` mounts the account and mail routes
+   whenever it runs, and a restored database can hold accounts and sessions that were shut off
+   after the dump.
+5. Do the operator steps of section 4 that need no running `serve`: the `account`, `station`,
+   `keys` and `outbound` commands work on the database directly.
+6. Start `serve` with the **Station listener off** (leave `OCEANMAIL_STATION_LISTEN` unset) and
    **mailcow SMTP off** (leave `OCEANMAIL_MAILCOW_SMTP_HOST` unset). The migrations are already
-   recorded in the restored database, so none run again. Use the operator commands (`station`,
-   `outbound`) in this state.
-5. Do section 4.
-6. Restart `serve` with the full configuration.
+   recorded in the restored database, so none run again.
+7. Finish section 4, then restart `serve` with the full configuration and open client ingress.
 
 ## 4. State that moved on after the dump
 
@@ -88,14 +92,17 @@ Everything after the dump time is gone from the restored database. For each kind
 |---|---|---|
 | A Station was **revoked** | It is live again: its old certificate works | **Before opening the Station listener**, run `oceanmail-server station revoke <call sign>` again for every Station revoked since the dump time. The test shows the revoked Station connecting to a restored Wharf until it is revoked again. The list comes from records kept outside the Wharf (the operator's log of revocations, or Harbormaster once it pushes Station state). |
 | A Station was **disabled** or enabled | The earlier state is back | Set it again with `station disable` or `station enable` before opening the listener. |
+| An **account was disabled** | It is enabled again, with the sessions it had at the dump | **Before opening client ingress**, run `oceanmail-server account disable NAME` again for every account disabled since the dump time, from the operator's log. It also revokes the restored sessions. |
+| A **password** or second factor was changed, or recovery codes were made again | The old ones work again | Tell the user; for a change made because of a compromise, disable the account until the user resets it. |
+| A **grant ended** (a user left a Station, or the Station sent a departure) | It is `active` again, its cancelled queue rows are `queued` again, and new mail goes to that Station. The Station does not send the departure again | There is no operator command that ends a grant yet (#161). The Wharf cannot undo it on its own. List those grants from the Stations' own records and from the users. If a departure must hold from the first moment, `station disable` that Station until the user has departed again after ingress opens. Otherwise ask the user to depart again right after ingress opens. |
 | A Station **renewed** its certificate | The new certificate is unknown, so that Station is refused. Its old certificate may still be on record, but a Station that switched no longer uses it | The Station registers again and the operator approves it. The test shows the renewed certificate missing from the restored database. |
 | A Station **registered** or was approved | Unknown, or still pending | It registers again. |
 | A message was **delivered to or confirmed by a Station** | Its queue row is `queued` again | Nothing: the Station gets it again, and it must drop an item it already holds. |
-| **Outbound mail** was sent | Its recipients are back to `pending`, `deferred` or `sending` | Keep mailcow SMTP off until checked. Recipients left in `sending` become `unknown` when the worker starts, and are held (`outbound held`). For `pending` and `deferred` recipients, check mailcow's log and run `outbound give-up MESSAGE_ID` for what was already sent before turning SMTP on, or it is sent twice. |
+| **Outbound mail** was sent | Its recipients are back to `pending`, `deferred` or `sending` | Keep mailcow SMTP off until checked, and check each message against mailcow's log. `outbound give-up MESSAGE_ID` expires **every** recipient of the message without a final result, so use it only when mailcow has every one of them. For a message mailcow has for some recipients only, there is no per-recipient command yet (#162): give it up and ask the sender to send again to the others, or let it go out again and accept duplicates. `give-up` also refuses a message while any recipient is `sending`, and only the worker (SMTP on) turns those into `unknown`, held for the operator (`outbound held`). |
 | A **mail key** was made or rotated | Rows from after the dump are gone. Rows in the dump are wrapped under the key named in `mail_key_id` | Restore with the mail key the dump was made under. A row wrapped under another key is refused with both ids named. |
 | An **account**, grant or content key was created | Gone | Recreate the account. The user and the Stations confirm grants again. |
 | **Audit events** were written | Gone. The restored trail is intact, new events follow it, and it stays append-only (the test checks all three) | Note the gap (dump time to restore time) in the operator's log. |
-| A **key-directory record** or promotion was signed | Gone from the database. Stations may hold the newer record | Do not sign for that Station yet: `keys sign` takes the next serial after the restored one, which a Station may already hold for a different record (#149). Senders use the newest valid record they hold (KEY_DIRECTORY.md). |
+| A **key-directory record** was signed or **revoked** (`keys revoke`), or a promotion signed | Gone from the database. The restored directory serves the record from before, so a key revoked after the dump is served again. Stations may hold the newer record | Before opening the Station listener, sign again with `keys sign` or `keys revoke --min-serial N` as [KEY_DIRECTORY.md, "After a restore"](KEY_DIRECTORY.md#after-a-restore) says (#149): N above any serial a Station may hold. A revocation after the dump must be signed again. Senders use the newest valid record they hold. |
 
 ## 5. Monthly restore test
 
