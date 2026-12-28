@@ -68,3 +68,6 @@ Station enforces the configured normal Band 1 cap (four minutes in ten is an ari
 
 The Wharf's signed promotion record, and the Station's offline checks for it, are proposed in
 [BAND1_PROMOTION.md](BAND1_PROMOTION.md) (#3).
+
+Backing up and restoring a Wharf, and what a restore loses, is in
+[BACKUP_RESTORE.md](BACKUP_RESTORE.md) (#145).

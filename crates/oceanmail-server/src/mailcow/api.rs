@@ -198,6 +198,15 @@ impl MailcowApi {
         })
     }
 
+    /// Asks for mailcow's version, a read-only call: shows that mailcow
+    /// answers and accepts the API key (`oceanmail-server check`).
+    pub async fn check_key(&self) -> Result<(), MailcowApiError> {
+        match self.call("GET", "/api/v1/get/status/version", None).await? {
+            Value::Object(m) if m.contains_key("version") => Ok(()),
+            _ => Err(MailcowApiError::Protocol("unexpected version answer")),
+        }
+    }
+
     async fn call(
         &self,
         method: &str,

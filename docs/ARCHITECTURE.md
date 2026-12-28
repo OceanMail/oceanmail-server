@@ -40,7 +40,7 @@ into its own crate and process without a rewrite.
 | Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
-| Shared: config, database, HTTP, audit | `config`, `db`, `http`, `audit` | bootstrap |
+| Shared: config, database, HTTP, audit, `check` | `config`, `db`, `http`, `audit`, `check` | bootstrap |
 
 ## Configuration
 
@@ -84,7 +84,31 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_API_KEY_FILE` | none, required with the URL | owner-only file holding the mailcow API key, sent only as `X-API-Key` (Server key, lab only under Q25) |
 | `OCEANMAIL_MAILCOW_API_TIMEOUT_SECS` | `30` | limit on each API call, 1 to 600 |
 
-The binary applies pending migrations on start.
+The binary applies pending migrations on start, except `check`.
+
+### Checking a Wharf before it serves (#146)
+
+`oceanmail-server check [--imap-mailbox ADDRESS]` (module `check`) reads the same
+configuration as `serve` and prints one line per check: `ok`, `warn`, `fail`, or `off` for a
+part that is not configured, with what to do. The exit code is 0 unless a line is `fail`. It
+checks:
+
+- **database:** it answers, and the migrations: pending ones are a `warn` and are **not run**
+  (`serve` runs them). A migration that failed part-way, one this build does not know, or one
+  whose checksum differs is a `fail`;
+- **mail key:** set, loads and owner-only (`serve` refuses to start without it, so unset is a
+  `fail`);
+- **Station CA** and **Station listener:** they load, and the remaining life: `warn` under
+  `CA_WARN_DAYS` (90) for the CA, and under `LISTENER_WARN_DAYS` (14) for the listener
+  certificate `serve` would issue now. That certificate is never valid past the CA's end;
+- **key directory key:** loads and is owner-only, when set;
+- **mailcow IMAP, SMTP and API**, each when configured, with a login that changes nothing.
+  SMTP logs in and quits without sending. The API is asked for mailcow's version. IMAP connects
+  and logs out. Dovecot's master login always acts for a mailbox, so the login itself is tried
+  only with `--imap-mailbox` (any existing mailbox); without it the line is a `warn`.
+
+The output names no secret, mailbox address or relay login, and leaves out mailcow's reply
+texts: it prints only codes, stages, paths and setting names.
 
 ## HTTP
 
@@ -253,6 +277,8 @@ Station                                   Server (Station listener, TLS 1.3)
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 | `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
 | `POST /v0/station/exchange` | Station certificate, gateway version | the manifest exchange (below) |
+| `PUT /v0/station/keys/sealing` | Station certificate | submit the Station's sealing key for a key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
+| `GET /v0/station/key-directory` | Station certificate | every Station's newest signed key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 
 Every error answer on this listener has a body `{"error": "<text>", "code": "<code>"}`
 (gateway API 0.1, PROPOSED). Stations act on the status and the code, never on the text.
@@ -294,9 +320,10 @@ Not implemented, each waiting for a decision: `available` entries (the format of
 summary), `limits` (Harbormaster), signed directory deltas, and pushing and pulling items.
 `gateway::log::notify` records a sender's status notice, and nothing calls it yet.
 
-Not implemented: Station key records (ADR-016, waits on oceanmail-project #36), and the
-channel that carries mail items over this listener. That channel is a standard Internet
-protocol over the ADR-023 mutual-TLS identity (ADR-025 point 4), never OCP.
+Station key records are served on this listener (section "Station key directory").
+
+Not implemented: the channel that carries mail items over this listener. That channel is a
+standard Internet protocol over the ADR-023 mutual-TLS identity (ADR-025 point 4), never OCP.
 [GATEWAY_API.md](GATEWAY_API.md) proposes HTTPS on this listener (gateway API 0.1.0, #2):
 manifest exchange, item pull by account and content ID, push by item ID (relays too), Wharf
 receipts, budgets and directory deltas. [HARBORMASTER_API.md](HARBORMASTER_API.md) proposes
@@ -420,7 +447,8 @@ rotation tooling is not part of this repository.
   `outbound release` sends them once the restart is done.
 - **Backups** follow ADR-029 decision 16.15: nightly encrypted backups to a second provider
   and site, a monthly restore test, and backup keys also kept offline. A credential file is
-  backed up under the same Q25 handling as any other Server key.
+  backed up under the same Q25 handling as any other Server key. What to back up, the restore
+  order and what a restore loses are in [BACKUP_RESTORE.md](BACKUP_RESTORE.md) (#145).
 - Examples and docs use placeholders only, never a real credential, host or inventory.
 
 ## Inbound Internet mail (lab only)
@@ -579,8 +607,9 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   command that changes a held recipient must lock its message row first (`release` and
   `give-up` do). `give-up` restarts the retention period from the operator's decision.
 
-Not implemented: the Station-facing transport that enqueues mail, a copy in the user's
-mailcow Sent folder (open in `docs/SYNC.md`), and bounces to the sender.
+Not implemented: the Station-facing transport that enqueues mail, and bounces to the sender.
+Decided and not built: the Wharf files a copy in the user's mailcow Sent folder (ADR-029
+decision 16.3, `docs/SYNC.md` open question 6).
 
 ## Station telemetry (provisional)
 
@@ -703,6 +732,9 @@ issue #47, D10).
   Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
   They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
   checked against them has INTEGRATION evidence against a fake, not against mailcow.
+- DOCS: `python3 scripts/check-docs.py` checks JSON, local links, and that every path given
+  to `.route(...)` in crate sources is in a route table here, and every path in those tables
+  is served (test code is left out; `{id}` matches by name).
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:
