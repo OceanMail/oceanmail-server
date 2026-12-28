@@ -253,6 +253,8 @@ Station                                   Server (Station listener, TLS 1.3)
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 | `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
 | `POST /v0/station/exchange` | Station certificate, gateway version | the manifest exchange (below) |
+| `PUT /v0/station/keys/sealing` | Station certificate | submit the Station's sealing key for a key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
+| `GET /v0/station/key-directory` | Station certificate | every Station's newest signed key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 
 Every error answer on this listener has a body `{"error": "<text>", "code": "<code>"}`
 (gateway API 0.1, PROPOSED). Stations act on the status and the code, never on the text.
@@ -294,10 +296,11 @@ Not implemented, each waiting for a decision: `available` entries (the format of
 summary), `limits` (Harbormaster), signed directory deltas, and pushing and pulling items.
 `gateway::log::notify` records a sender's status notice, and nothing calls it yet.
 
-Not implemented: Station key records (ADR-016, waits on
-oceanmail-project #36), and the channel that carries mail items over this listener. That
-channel is a standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen
-(ADR-025 point 4); it is not OCP.
+Station key records are served on this listener (section "Station key directory").
+
+Not implemented: the channel that carries mail items over this listener. That channel is a
+standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen (ADR-025
+point 4); it is not OCP.
 
 ## Account-home grant set (provisional)
 
@@ -577,8 +580,9 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   command that changes a held recipient must lock its message row first (`release` and
   `give-up` do). `give-up` restarts the retention period from the operator's decision.
 
-Not implemented: the Station-facing transport that enqueues mail, a copy in the user's
-mailcow Sent folder (open in `docs/SYNC.md`), and bounces to the sender.
+Not implemented: the Station-facing transport that enqueues mail, and bounces to the sender.
+Decided and not built: the Wharf files a copy in the user's mailcow Sent folder (ADR-029
+decision 16.3, `docs/SYNC.md` open question 6).
 
 ## Station telemetry (provisional)
 
@@ -701,6 +705,9 @@ issue #47, D10).
   Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
   They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
   checked against them has INTEGRATION evidence against a fake, not against mailcow.
+- DOCS: `python3 scripts/check-docs.py` checks JSON, local links, and that every path given
+  to `.route(...)` in crate sources is in a route table here, and every path in those tables
+  is served (test code is left out; `{id}` matches by name).
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:
