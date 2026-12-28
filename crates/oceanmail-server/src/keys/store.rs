@@ -94,6 +94,9 @@ pub async fn submit(
         }
         Some((_, b64)) => Some(public_key(b64, SIGNING_ALG).map_err(KeysError::BadSigningKey)?),
     };
+    if sk.as_ref() == Some(&pk) {
+        return Err(KeysError::BadSigningKey("same bytes as the sealing key"));
+    }
 
     let mut tx = db.begin().await?;
     // The same Station row lock as `sign` and `revoke` (Forgejo server #27):

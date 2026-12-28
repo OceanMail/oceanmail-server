@@ -120,6 +120,21 @@ pub enum VerifyError {
     BadSignature,
     #[error("record is not a v1 or v2 Station key record")]
     Format,
+    /// Signed by the directory key, of this format, with a call sign and a
+    /// serial, but of a version this reader does not know. It still counts
+    /// in the serial order ([`select_current_among`]): a reader that knows
+    /// only v1 must not keep using an older key the Station has replaced.
+    #[error("Station key record version {0:?} is not supported here")]
+    UnsupportedVersion(Unsupported),
+}
+
+/// What a reader keeps of a record of a version it does not know: enough to
+/// know that the Station's older records are replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsupported {
+    pub v: u64,
+    pub call_sign: String,
+    pub serial: i64,
 }
 
 impl VerifyError {
@@ -130,6 +145,7 @@ impl VerifyError {
             Self::Encoding => "encoding",
             Self::BadSignature => "bad_signature",
             Self::Format => "format",
+            Self::UnsupportedVersion(_) => "unsupported_version",
         }
     }
 }
@@ -206,6 +222,9 @@ impl SignedRecord {
         }
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| VerifyError::Format)?;
+        if let Some(unsupported) = unsupported_version(&value) {
+            return Err(VerifyError::UnsupportedVersion(unsupported));
+        }
         let has = |field: &str| value.as_object().is_some_and(|o| o.contains_key(field));
         // v1 has neither v2 field and v2 has both, `null` or not: no field of
         // v1 changes meaning, and a v2 record cannot drop one unnoticed.
@@ -263,6 +282,23 @@ impl SignedRecord {
     }
 }
 
+/// A record of this format with a call sign and a positive serial, but a
+/// version other than 1 and 2.
+fn unsupported_version(value: &serde_json::Value) -> Option<Unsupported> {
+    let v = value.get("v")?.as_u64()?;
+    if v == u64::from(RECORD_VERSION) || v == u64::from(RECORD_VERSION_2) {
+        return None;
+    }
+    if value.get("format")?.as_str()? != RECORD_FORMAT {
+        return None;
+    }
+    Some(Unsupported {
+        v,
+        call_sign: value.get("call_sign")?.as_str()?.to_owned(),
+        serial: value.get("serial")?.as_i64().filter(|s| *s > 0)?,
+    })
+}
+
 /// A v2 key record's signing key: Ed25519, 32 bytes, not all zero, and the id
 /// derived from it.
 fn signing_ok(signing: &SigningFields) -> bool {
@@ -285,10 +321,28 @@ pub fn select_current<'a>(
     call_sign: &str,
     now: OffsetDateTime,
 ) -> Option<&'a KeyRecord> {
+    select_current_among(records, &[], call_sign, now)
+}
+
+/// [`select_current`], counting the records of versions this reader does not
+/// know (KEY_DIRECTORY.md rule 1): if one of them has the highest serial,
+/// the call sign has no key this reader can use, and it seals to the Server.
+pub fn select_current_among<'a>(
+    records: impl IntoIterator<Item = &'a KeyRecord>,
+    unsupported: &[Unsupported],
+    call_sign: &str,
+    now: OffsetDateTime,
+) -> Option<&'a KeyRecord> {
+    let newest_unknown = unsupported
+        .iter()
+        .filter(|u| u.call_sign == call_sign)
+        .map(|u| u.serial)
+        .max();
     records
         .into_iter()
         .filter(|r| r.call_sign == call_sign)
         .max_by_key(|r| r.serial)
+        .filter(|r| newest_unknown.is_none_or(|u| r.serial > u))
         .filter(|r| r.is_valid_at(now))
 }
 
@@ -464,6 +518,14 @@ mod tests {
         zero_serial.serial = 0;
         let mut future_version = key_record(&s, 1, [7; 32]);
         future_version.v = 3;
+        assert_eq!(
+            SignedRecord::sign(&future_version, &s).verify(s.public_key()),
+            Err(VerifyError::UnsupportedVersion(Unsupported {
+                v: 3,
+                call_sign: "wdx1234".into(),
+                serial: 1,
+            }))
+        );
         // v2 without the signing fields.
         let mut v2_bare = key_record(&s, 1, [7; 32]);
         v2_bare.v = RECORD_VERSION_2;
@@ -475,7 +537,6 @@ mod tests {
             wrong_alg,
             no_expiry,
             zero_serial,
-            future_version,
             v2_bare,
             v1_signing,
         ] {

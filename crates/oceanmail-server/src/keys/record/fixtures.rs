@@ -268,12 +268,27 @@ fn all() -> Vec<(String, Value)> {
             )
         }),
         ("v3", {
+            let mut v = value(&v2_key(2));
+            v["v"] = 3.into();
+            fixture(
+                "A version this reader does not know is refused, but its serial still counts: it replaces the lower-serial v1 key, so the reader has no key for the Station and seals to the Server (rule 1).",
+                vec![
+                    (signed(&v1_key(1)), "v1:key"),
+                    (signed_raw(&v), "refused:unsupported_version"),
+                ],
+                None,
+            )
+        }),
+        ("v3-then-v1", {
             let mut v = value(&v2_key(1));
             v["v"] = 3.into();
             fixture(
-                "A version this reader does not know is refused.",
-                vec![(signed_raw(&v), "refused:format")],
-                None,
+                "A known version with a higher serial replaces a record of an unknown version.",
+                vec![
+                    (signed_raw(&v), "refused:unsupported_version"),
+                    (signed(&v1_key(2)), "v1:key"),
+                ],
+                Some(2),
             )
         }),
     ];
@@ -325,6 +340,7 @@ fn key_record_fixtures_run_as_a_station_would() {
         let key = unb64(v["directory_public_key"].as_str().unwrap()).unwrap();
         let now = OffsetDateTime::parse(v["now"].as_str().unwrap(), &Rfc3339).unwrap();
         let mut accepted = Vec::new();
+        let mut unsupported = Vec::new();
         for (i, r) in v["records"].as_array().unwrap().iter().enumerate() {
             let signed: SignedRecord = serde_json::from_value(r["signed"].clone()).unwrap();
             let got = match signed.verify(&key) {
@@ -333,7 +349,13 @@ fn key_record_fixtures_run_as_a_station_would() {
                     accepted.push(record);
                     got
                 }
-                Err(e) => format!("refused:{}", e.code()),
+                Err(e) => {
+                    let got = format!("refused:{}", e.code());
+                    if let VerifyError::UnsupportedVersion(u) = e {
+                        unsupported.push(u);
+                    }
+                    got
+                }
             };
             assert_eq!(
                 got,
@@ -342,8 +364,9 @@ fn key_record_fixtures_run_as_a_station_would() {
                 path.display()
             );
         }
+        let call_sign = v["call_sign"].as_str().unwrap();
         let current =
-            select_current(&accepted, v["call_sign"].as_str().unwrap(), now).map(|r| r.serial);
+            select_current_among(&accepted, &unsupported, call_sign, now).map(|r| r.serial);
         assert_eq!(current, v["current"].as_i64(), "{}", path.display());
     }
 }

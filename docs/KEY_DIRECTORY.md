@@ -76,9 +76,11 @@ API's push, `GATEWAY_API.md` 5.2). v2 is v1 plus two fields:
 | Field | Meaning |
 |---|---|
 | `signing_key_id` | First 16 bytes of SHA-256 of the raw signing public key, hex: the same derivation as `key_id`. `null` on a revocation. |
-| `signing_key` | The Station's Ed25519 public key: `ed25519`, 32 raw bytes, not all zero, base64url without padding. `null` on a revocation. |
+| `signing_key` | The Station's Ed25519 public key: `ed25519`, 32 raw bytes, not all zero, base64url without padding. `null` on a revocation. The Server checks only that, and that it is not the same bytes as the sealing key: it does not check that the bytes are a valid curve point of large order. A Station that uses the key to check signatures refuses a key that does not decompress or has small order. |
 
 - `key_id` stays the id of the sealing key.
+- The record's validity (`not_before` to `not_after`, at most 365 days) covers the signing key
+  as well as the sealing key.
 - A v2 record always has both fields, `null` or not. A v1 record has neither: v1 is exactly as
   before, and no field changes meaning.
 - A v2 `key` record must carry a signing key whose id matches. A v2 `revocation` has both
@@ -111,7 +113,14 @@ API's push, `GATEWAY_API.md` 5.2). v2 is v1 plus two fields:
    `signing_key_id` and `signing_key`, a `key` record whose signing key is not a valid
    Ed25519 key (above) or whose `signing_key_id` does not match it, and a `revocation` with
    either not `null`. For `v: 1`, refuse a record with either field.
-2. Keep, per call sign, the record with the **highest serial**. A lower serial never replaces a
+   **A record of a version the reader does not know still counts in rule 2.** If its signature
+   verifies, its `format` is this one and it has a `call_sign` and a positive integer `serial`,
+   keep that call sign and serial. When it has the highest serial for the call sign, the reader
+   has no key it can use for that Station: seal to the Server only. Never keep using an older
+   record the Station has replaced. (A reader that knows only v1 thus stops using a sealing key
+   the Station rotated away from in a v2 record.)
+2. Keep, per call sign, the record with the **highest serial**, counting the unknown versions of
+   rule 1. A lower serial never replaces a
    higher one, whatever order records arrive in or which version either is.
 3. That record gives a sealing key (and, if v2, a signing key) only if it is `kind: key` and `not_before <= now < not_after`.
    Otherwise (revoked, expired, or no record) there is no valid key: seal to the Server only and
@@ -122,7 +131,8 @@ API's push, `GATEWAY_API.md` 5.2). v2 is v1 plus two fields:
    with a higher serial clears this. The same bytes received twice are one record, not a
    conflict.
 
-The reference implementation of rules 1 to 3 is `SignedRecord::verify` and `select_current` in
+The reference implementation of rules 1 to 3 is `SignedRecord::verify` and `select_current_among`
+(`select_current` when no record of an unknown version was seen) in
 `crates/oceanmail-server/src/keys/record.rs`. Rule 4 needs the raw bytes a reader received, so it
 belongs to the Station's record cache; the Server never signs two records with one serial. Station-side fetch and cache are a separate Station
 issue, filed after this contract lands.
@@ -151,7 +161,7 @@ signing public key (#163). With a signing key the next record is v2; without one
   submission is dropped. Both must match: a submission without a signing key to a record with
   one, or with another signing key, is a new submission (`202`).
 - `422` with `reason: bad_key`: an unsupported `alg`, a key that is not base64url, of the wrong
-  length, or all zeros, for either key.
+  length, or all zeros, for either key, or a signing key with the same bytes as the sealing key.
 - `401` / `403`: no client certificate, or one that is not registered or is revoked.
 
 ### `GET /v0/station/key-directory`
@@ -214,10 +224,11 @@ and only repeats are not.
 
 ## Fixtures
 
-[fixtures/key-record/](fixtures/key-record/) holds 18 files for readers of v1 and v2. Each has
+[fixtures/key-record/](fixtures/key-record/) holds 19 files for readers of v1 and v2. Each has
 the `directory_public_key` (base64url), the `call_sign`, a `now`, the `records` to check in
 order, each `{"signed", "expect"}` with `expect` one of `v1:key`, `v1:revocation`, `v2:key`,
-`v2:revocation` or `refused:<code>`, and `current`: the serial of the record that gives keys
+`v2:revocation` or `refused:<code>` (`format`, or `unsupported_version` for a version the reader
+does not know), and `current`: the serial of the record that gives keys
 at `now` (rules 2 and 3), or `null`.
 
 | Fixture | Shows |
@@ -225,7 +236,8 @@ at `now` (rules 2 and 3), or `null`.
 | `v1-key`, `v1-revocation`, `v2-key`, `v2-revocation`, `v1-revokes-v2` | accepted records and revocations |
 | `v1-then-v2`, `v2-then-v1` | the serial decides, not the version |
 | `v2-signing-alg`, `v2-signing-key-short`, `v2-signing-key-zero`, `v2-signing-key-encoding`, `v2-signing-key-id`, `v2-signing-key-null`, `v2-signing-key-id-missing`, `v2-without-signing-fields`, `v2-revocation-with-signing-key` | v2 records with a field wrong, `refused:format` |
-| `v1-with-signing-key`, `v3` | a v1 record with v2 fields, and an unknown version, `refused:format` |
+| `v1-with-signing-key` | a v1 record with v2 fields, `refused:format` |
+| `v3`, `v3-then-v1` | an unknown version is refused but its serial counts: it replaces a lower serial, and a higher known serial replaces it |
 
 The keys are fixed test keys and Ed25519 signatures are deterministic, so the files are
 reproducible. Two tests in `keys/record/fixtures.rs` keep them honest: one checks the files are

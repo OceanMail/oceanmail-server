@@ -287,6 +287,7 @@ async fn endpoints_require_a_registered_certificate_and_a_valid_key(pool: PgPool
         sealing(json!({"alg": "ed25519", "public_key": b64(&[2; 33])})),
         sealing(json!({"alg": "ed25519", "public_key": b64(&[0; 32])})),
         sealing(json!({"alg": "ed25519", "public_key": "not base64url!"})),
+        sealing(json!({"alg": "ed25519", "public_key": b64(&[1; 32])})),
     ] {
         let (s, v) = call(
             &app,
