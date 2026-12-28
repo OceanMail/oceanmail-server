@@ -397,3 +397,226 @@ async fn a_session_is_closed_when_the_caller_cancels_mid_response() {
     s.logout().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn uids_since_searches_by_filing_date() {
+    let imap = FakeImap::start(MASTER, PASSWORD).await;
+    let user = "alice@oceanmail.test";
+    let d = |y, m, day| time::Date::from_calendar_date(y, m, day).unwrap();
+    imap.add_message_on(
+        user,
+        b"Subject: a\r\n\r\na\r\n",
+        d(2027, time::Month::January, 4),
+    );
+    imap.add_message_on(
+        user,
+        b"Subject: b\r\n\r\nb\r\n",
+        d(2027, time::Month::January, 5),
+    );
+    imap.add_message_on(
+        user,
+        b"Subject: c\r\n\r\nc\r\n",
+        d(2027, time::Month::March, 1),
+    );
+
+    let dir = tmpdir();
+    let client = MailcowImap::from_config(&config(imap.addr, &dir, PASSWORD)).unwrap();
+    let mut s = client.open(user).await.unwrap();
+    // No mailbox open yet: refused before anything is sent.
+    assert!(matches!(
+        s.uids_since(d(2027, time::Month::January, 5)).await,
+        Err(ImapError::Invalid { .. })
+    ));
+    s.examine("INBOX").await.unwrap();
+    assert_eq!(
+        s.uids_since(d(2027, time::Month::January, 5))
+            .await
+            .unwrap(),
+        [2, 3]
+    );
+    assert_eq!(
+        s.uids_since(d(2027, time::Month::March, 2)).await.unwrap(),
+        Vec::<u32>::new()
+    );
+    s.logout().await.unwrap();
+    // RFC 9051 `date`: day without a leading zero, English month, year.
+    // The search names the messages EXAMINE counted.
+    let commands = imap.commands();
+    assert!(
+        commands.contains(&"UID SEARCH 1:3 SINCE 5-Jan-2027".to_string()),
+        "{commands:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_search_answer_that_is_not_uids_breaks_the_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut r = tokio::io::BufReader::new(r);
+        w.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line)
+                .await
+                .unwrap_or(0)
+                == 0
+            {
+                return;
+            }
+            let tag = line.split(' ').next().unwrap_or("*").to_string();
+            let reply = if line.contains("AUTHENTICATE") {
+                w.write_all(b"+ \r\n").await.unwrap();
+                line.clear();
+                tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line)
+                    .await
+                    .unwrap();
+                format!("{tag} OK logged in\r\n")
+            } else if line.contains("EXAMINE") {
+                format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n{tag} OK [READ-ONLY] done\r\n")
+            } else if line.contains("UID SEARCH") {
+                format!("* SEARCH 2 x7\r\n{tag} OK done\r\n")
+            } else {
+                format!("{tag} OK\r\n")
+            };
+            if w.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let dir = tmpdir();
+    let client = MailcowImap::from_config(&config(addr, &dir, PASSWORD)).unwrap();
+    let mut s = client.open("alice@oceanmail.test").await.unwrap();
+    s.examine("INBOX").await.unwrap();
+    let since = time::Date::from_calendar_date(2027, time::Month::January, 1).unwrap();
+    assert!(matches!(
+        s.uids_since(since).await,
+        Err(ImapError::Protocol(_))
+    ));
+    assert!(matches!(s.uids_since(since).await, Err(ImapError::Broken)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex P2 on #139: a `SEARCH` answer is one line, and the client reads
+/// lines of at most 64 KiB. 14,000 five-digit UIDs would make one line of
+/// about 84,000 bytes; searched in slices of 4,096 messages, every answer
+/// fits and all the UIDs come back.
+#[tokio::test]
+async fn a_large_mailbox_is_searched_in_slices() {
+    let imap = FakeImap::start(MASTER, PASSWORD).await;
+    let user = "alice@oceanmail.test";
+    let day = time::Date::from_calendar_date(2027, time::Month::January, 5).unwrap();
+    for _ in 0..14_000 {
+        imap.add_message_on(user, b"Subject: a\r\n\r\na\r\n", day);
+    }
+    let dir = tmpdir();
+    let client = MailcowImap::from_config(&config(imap.addr, &dir, PASSWORD)).unwrap();
+    let mut s = client.open(user).await.unwrap();
+    s.examine("INBOX").await.unwrap();
+    let uids = s.uids_since(day).await.unwrap();
+    assert_eq!(uids, (1..=14_000).collect::<Vec<u32>>());
+    s.logout().await.unwrap();
+    let searches: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .filter(|c| c.starts_with("UID SEARCH"))
+        .collect();
+    assert_eq!(
+        searches,
+        [
+            "UID SEARCH 1:4096 SINCE 5-Jan-2027",
+            "UID SEARCH 4097:8192 SINCE 5-Jan-2027",
+            "UID SEARCH 8193:12288 SINCE 5-Jan-2027",
+            "UID SEARCH 12289:14000 SINCE 5-Jan-2027",
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex P2 on #139: another session expunges messages while the slices
+/// run. The server renumbers this session's messages only as it reports
+/// each `EXPUNGE`, so the next slice starts that many lower and nothing is
+/// skipped, however many are expunged.
+#[tokio::test]
+async fn expunges_during_the_search_move_the_next_slice() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut r = tokio::io::BufReader::new(r);
+        w.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
+            .await
+            .unwrap();
+        let mut searches = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line)
+                .await
+                .unwrap_or(0)
+                == 0
+            {
+                return;
+            }
+            let tag = line.split(' ').next().unwrap_or("*").to_string();
+            let reply = if line.contains("AUTHENTICATE") {
+                w.write_all(b"+ \r\n").await.unwrap();
+                line.clear();
+                tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line)
+                    .await
+                    .unwrap();
+                format!("{tag} OK logged in\r\n")
+            } else if line.contains("EXAMINE") {
+                format!("* 5000 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n{tag} OK [READ-ONLY] done\r\n")
+            } else if line.contains("UID SEARCH") {
+                log.lock()
+                    .unwrap()
+                    .push(line.trim_end().split_once(' ').unwrap().1.to_string());
+                searches += 1;
+                if searches == 1 {
+                    // 100 messages already searched go, then one not
+                    // searched yet (4400 in the new numbering).
+                    let mut out = String::from("* SEARCH 7\r\n");
+                    for _ in 0..100 {
+                        out.push_str("* 1 EXPUNGE\r\n");
+                    }
+                    out.push_str("* 4400 EXPUNGE\r\n");
+                    out.push_str(&format!("{tag} OK done\r\n"));
+                    out
+                } else {
+                    format!("* SEARCH 4200\r\n{tag} OK done\r\n")
+                }
+            } else {
+                format!("{tag} OK\r\n")
+            };
+            if w.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let dir = tmpdir();
+    let client = MailcowImap::from_config(&config(addr, &dir, PASSWORD)).unwrap();
+    let mut s = client.open("alice@oceanmail.test").await.unwrap();
+    s.examine("INBOX").await.unwrap();
+    let since = time::Date::from_calendar_date(2027, time::Month::January, 1).unwrap();
+    assert_eq!(s.uids_since(since).await.unwrap(), [7, 4200]);
+    // Message 4097 was renumbered 3997 by the 100 expunges below it; the
+    // mailbox now ends at 4899.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "UID SEARCH 1:4096 SINCE 1-Jan-2027",
+            "UID SEARCH 3997:4899 SINCE 1-Jan-2027",
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
