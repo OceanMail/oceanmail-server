@@ -344,7 +344,8 @@ rotation tooling is not part of this repository.
   `outbound release` sends them once the restart is done.
 - **Backups** follow ADR-029 decision 16.15: nightly encrypted backups to a second provider
   and site, a monthly restore test, and backup keys also kept offline. A credential file is
-  backed up under the same Q25 handling as any other Server key.
+  backed up under the same Q25 handling as any other Server key. What to back up, the restore
+  order and what a restore loses are in [BACKUP_RESTORE.md](BACKUP_RESTORE.md) (#145).
 - Examples and docs use placeholders only, never a real credential, host or inventory.
 
 ## Inbound Internet mail (lab only)
