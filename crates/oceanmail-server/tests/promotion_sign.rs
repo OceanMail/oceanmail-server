@@ -138,6 +138,10 @@ async fn refusals_sign_nothing_and_audit_nothing(pool: PgPool) {
     neither.grid = false;
     let mut too_long = request(&[]);
     too_long.lifetime = Some(MAX_PROMOTION_LIFETIME + Duration::minutes(1));
+    let mut huge = request(&[]);
+    huge.lifetime = Some(Duration::minutes(i64::MAX / 60));
+    let mut negative = request(&[]);
+    negative.lifetime = Some(Duration::minutes(-30));
     let mut zero = request(&[]);
     zero.lifetime = Some(Duration::ZERO);
     let mut bad_item = request(&[]);
@@ -166,6 +170,12 @@ async fn refusals_sign_nothing_and_audit_nothing(pool: PgPool) {
             matches!(e, IssueError::CallSign { .. })
         }),
         ("over the maximum", too_long, |e| {
+            matches!(e, IssueError::Lifetime)
+        }),
+        ("largest lifetime", huge, |e| {
+            matches!(e, IssueError::Lifetime)
+        }),
+        ("negative lifetime", negative, |e| {
             matches!(e, IssueError::Lifetime)
         }),
         ("zero lifetime", zero, |e| matches!(e, IssueError::Lifetime)),

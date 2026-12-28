@@ -97,7 +97,11 @@ impl Request {
                     let minutes = value
                         .parse::<i64>()
                         .map_err(|_| "--lifetime takes a whole number of minutes")?;
-                    lifetime = Some(Duration::minutes(minutes));
+                    // `Duration::minutes` panics when the seconds overflow.
+                    let seconds = minutes
+                        .checked_mul(60)
+                        .ok_or_else(|| IssueError::Lifetime.to_string())?;
+                    lifetime = Some(Duration::seconds(seconds));
                 }
                 _ => return Err(format!("unexpected or repeated argument {flag}")),
             }
@@ -231,6 +235,13 @@ mod tests {
         let r = Request::parse(&args("--grid --item-id ab --item-size 1 --operator ana")).unwrap();
         assert!(r.grid);
         assert_eq!(r.lifetime, None);
+
+        // Out of range but not overflowing: parsed, and refused by `sign`.
+        let r = Request::parse(&args(
+            "--grid --item-id ab --item-size 1 --operator ana --lifetime 153722867280912930",
+        ))
+        .unwrap();
+        assert_eq!(r.lifetime, Some(Duration::minutes(153_722_867_280_912_930)));
     }
 
     #[test]
@@ -243,6 +254,8 @@ mod tests {
             "--item-id ab --item-size 1 --operator ana --grid --band 0",
             "--item-id ab --item-size -1 --operator ana --grid",
             "--item-id ab --item-size 1 --operator ana --grid --lifetime soon",
+            "--item-id ab --item-size 1 --operator ana --grid --lifetime 9223372036854775807",
+            "--item-id ab --item-size 1 --operator ana --grid --lifetime -9223372036854775808",
             "--item-id ab --item-size 1 --operator",
         ] {
             assert!(Request::parse(&args(bad)).is_err(), "{bad}");
