@@ -420,3 +420,222 @@ async fn submit_waits_for_a_concurrent_revoke(pool: PgPool) {
     );
     assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
 }
+
+/// Server #149: after a restore, records signed since the dump are gone from
+/// the database but Stations may hold them. Without a floor the next record
+/// reuses such a serial with other bytes; `--min-serial` skips past it.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_serial_floor_skips_records_lost_in_a_restore(pool: PgPool) {
+    let f = fixture();
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+    let (a, cert_a) = station(&pool, &f.ca, "wdx1234").await;
+    let (b, cert_b) = station(&pool, &f.ca, "kx9zz").await;
+    for (id, cert) in [(a, cert_a), (b, cert_b)] {
+        submit(&app, cert, [1; 32]).await;
+        assert_eq!(
+            store::sign(&pool, &f.signer, &call_sign(&pool, id).await, now)
+                .await
+                .unwrap()
+                .serial,
+            1
+        );
+        submit(&app, cert, [2; 32]).await;
+        assert_eq!(
+            store::sign(&pool, &f.signer, &call_sign(&pool, id).await, now)
+                .await
+                .unwrap()
+                .serial,
+            2
+        );
+    }
+    // What Stations hold of serial 2, then the restore to before it.
+    let held = |id| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT record FROM station_key_records WHERE station_id = $1 AND serial = 2",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let held_b = held(b).await;
+    sqlx::query("DELETE FROM station_key_records WHERE serial = 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Without a floor: serial 2 again, with other bytes. This is the bug.
+    submit(&app, cert_b, [3; 32]).await;
+    assert_eq!(
+        store::sign(&pool, &f.signer, "kx9zz", now)
+            .await
+            .unwrap()
+            .serial,
+        2
+    );
+    assert_ne!(held(b).await, held_b);
+
+    // A floor at or below the stored serial is refused, and changes nothing.
+    submit(&app, cert_a, [3; 32]).await;
+    for n in [0, 1] {
+        assert!(matches!(
+            store::sign_at_least(&pool, &f.signer, "wdx1234", now, Some(n)).await,
+            Err(KeysError::MinSerialTooLow { stored: 1 })
+        ));
+    }
+    assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
+
+    // With a floor above what Stations hold: a new serial, audited.
+    let signed = store::sign_at_least(&pool, &f.signer, "wdx1234", now, Some(5))
+        .await
+        .unwrap();
+    assert_eq!((signed.serial, signed.rotated), (5, true));
+    let records = read_directory(&app, cert_a, f.signer.public_key()).await;
+    let current = records.iter().find(|r| r.call_sign == "wdx1234").unwrap();
+    assert_eq!(current.serial, 5);
+    assert_eq!(current.sealing_public_key().unwrap(), vec![3; 32]);
+    let raised: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'keys.record_signed' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            raised["serial"].clone(),
+            raised["serial_raised_from"].clone()
+        ),
+        (json!(5), json!(2))
+    );
+
+    // A floor that is exactly the next serial is not a raise.
+    let signed = store::sign_at_least(&pool, &f.signer, "wdx1234", now, Some(6))
+        .await
+        .unwrap();
+    assert_eq!(signed.serial, 6);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'keys.record_signed' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(detail.get("serial_raised_from").is_none(), "{detail}");
+
+    // Revocations take the floor too.
+    assert!(matches!(
+        store::revoke_at_least(&pool, &f.signer, "wdx1234", now, Some(6)).await,
+        Err(KeysError::MinSerialTooLow { stored: 6 })
+    ));
+    let revoked = store::revoke_at_least(&pool, &f.signer, "wdx1234", now, Some(9))
+        .await
+        .unwrap();
+    assert_eq!((revoked.kind, revoked.serial), (RecordKind::Revocation, 9));
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'keys.record_revoked' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["serial_raised_from"], json!(7));
+}
+
+async fn call_sign(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT call_sign FROM stations WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Server #149, Codex on PR 155: a restore can leave a revocation, or no
+/// record, as the newest one while Stations hold a key signed after it. With
+/// a floor, `keys revoke` withdraws it anyway; without one it still refuses.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_floor_revokes_a_key_the_restore_forgot(pool: PgPool) {
+    let f = fixture();
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let (_, other) = station(&pool, &f.ca, "kx9zz").await;
+    submit(&app, cert, [1; 32]).await;
+    store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    // Serial 3, a replacement key, was signed after the dump and is lost.
+    assert!(matches!(
+        store::revoke(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NothingToRevoke)
+    ));
+    let r = store::revoke_at_least(&pool, &f.signer, "wdx1234", now, Some(4))
+        .await
+        .unwrap();
+    assert_eq!((r.kind, r.serial), (RecordKind::Revocation, 4));
+
+    // A Station whose records were all lost.
+    assert!(matches!(
+        store::revoke(&pool, &f.signer, "kx9zz", now).await,
+        Err(KeysError::NothingToRevoke)
+    ));
+    let r = store::revoke_at_least(&pool, &f.signer, "kx9zz", now, Some(2))
+        .await
+        .unwrap();
+    assert_eq!((r.kind, r.serial), (RecordKind::Revocation, 2));
+    let records = read_directory(&app, other, f.signer.public_key()).await;
+    assert!(records.iter().all(|r| r.kind == RecordKind::Revocation));
+    assert_eq!(records.len(), 2);
+}
+
+/// Codex on PR 155: a floor cannot use up the serial range, so a Station's
+/// key can always be replaced or revoked afterwards.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_floor_cannot_use_up_the_serials(pool: PgPool) {
+    let f = fixture();
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    submit(&app, cert, [1; 32]).await;
+    for n in [store::MAX_MIN_SERIAL + 1, i64::MAX] {
+        assert!(matches!(
+            store::sign_at_least(&pool, &f.signer, "wdx1234", now, Some(n)).await,
+            Err(KeysError::MinSerialTooHigh)
+        ));
+    }
+    assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
+
+    // The highest floor still leaves room to renew and revoke.
+    let s = store::sign_at_least(
+        &pool,
+        &f.signer,
+        "wdx1234",
+        now,
+        Some(store::MAX_MIN_SERIAL),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.serial, store::MAX_MIN_SERIAL);
+    let s = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!(s.serial, store::MAX_MIN_SERIAL + 1);
+    let r = store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    assert_eq!(r.serial, store::MAX_MIN_SERIAL + 2);
+    let records = read_directory(&app, cert, f.signer.public_key()).await;
+    assert_eq!(records[0].serial, store::MAX_MIN_SERIAL + 2);
+}

@@ -171,8 +171,8 @@ pub async fn deliver_inbound(
     .execute(&mut *tx)
     .await?;
     let queued = sqlx::query(
-        "INSERT INTO station_delivery_queue (message_id, station_id) \
-         SELECT $1, g.station_id FROM account_station_grants g \
+        "INSERT INTO station_delivery_queue (message_id, account_id, station_id) \
+         SELECT $1, g.account_id, g.station_id FROM account_station_grants g \
          JOIN stations s ON s.id = g.station_id \
          WHERE g.account_id = $2 AND g.status = 'active' AND s.disabled_at IS NULL \
          FOR SHARE OF g",
