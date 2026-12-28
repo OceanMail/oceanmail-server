@@ -32,6 +32,8 @@ pub enum KeysError {
     NoCertificate,
     #[error("station has no key record to revoke")]
     NothingToRevoke,
+    #[error("--min-serial must be above the newest stored serial, {stored}")]
+    MinSerialTooLow { stored: i64 },
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -159,6 +161,30 @@ pub struct Signed {
     pub rotated: bool,
 }
 
+/// The serial of the next record after `stored` (0 if none). `min_serial` is
+/// the operator's floor after a restore (#149, BACKUP_RESTORE.md section 4): a
+/// record signed after the dump is gone from the database, but Stations may
+/// hold it, so its serial must not be issued again. The floor must be above
+/// `stored`, so a mistyped one is refused, not ignored. Returns the serial and,
+/// when the floor raised it, the serial it would otherwise have had.
+fn next_serial(stored: i64, min_serial: Option<i64>) -> Result<(i64, Option<i64>), KeysError> {
+    let next = stored + 1;
+    match min_serial {
+        None => Ok((next, None)),
+        Some(n) if n <= stored => Err(KeysError::MinSerialTooLow { stored }),
+        Some(n) if n == next => Ok((n, None)),
+        Some(n) => Ok((n, Some(next))),
+    }
+}
+
+/// The audit details of a signed record, with the floor's effect if it had one.
+fn serial_details(mut details: serde_json::Value, raised_from: Option<i64>) -> serde_json::Value {
+    if let Some(from) = raised_from {
+        details["serial_raised_from"] = from.into();
+    }
+    details
+}
+
 /// Lock the Station row and return its id and the latest record's serial,
 /// kind and sealing key.
 async fn lock_station(
@@ -225,10 +251,23 @@ pub async fn sign(
     call_sign: &str,
     now: OffsetDateTime,
 ) -> Result<Signed, KeysError> {
+    sign_at_least(db, signer, call_sign, now, None).await
+}
+
+/// [`sign`], with the serial at least `min_serial` (server #149). The floor
+/// must be above the newest stored serial, or nothing is signed.
+pub async fn sign_at_least(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+    min_serial: Option<i64>,
+) -> Result<Signed, KeysError> {
     let call_sign = station_name(call_sign)?;
     let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
     let mut tx = db.begin().await?;
     let (station_id, latest) = lock_station(&mut tx, &call_sign).await?;
+    let (serial, raised_from) = next_serial(latest.as_ref().map_or(0, |l| l.0), min_serial)?;
 
     let submitted: Option<(String, Vec<u8>)> = sqlx::query_as(
         "DELETE FROM station_key_submissions WHERE station_id = $1 RETURNING alg, public_key",
@@ -256,7 +295,6 @@ pub async fn sign(
     let not_after = (now + Duration::days(KEY_RECORD_DAYS))
         .min(cert_not_after.replace_nanosecond(0).expect("valid"));
 
-    let serial = latest.as_ref().map_or(0, |l| l.0) + 1;
     let key_id = sealing_key_id(&pk);
     let record = KeyRecord {
         format: RECORD_FORMAT.into(),
@@ -282,9 +320,12 @@ pub async fn sign(
         "keys",
         "keys.record_signed",
         Some(&station_id.to_string()),
-        serde_json::json!({
-            "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
-        }),
+        serial_details(
+            serde_json::json!({
+                "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
+            }),
+            raised_from,
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -307,6 +348,18 @@ pub async fn revoke(
     call_sign: &str,
     now: OffsetDateTime,
 ) -> Result<Signed, KeysError> {
+    revoke_at_least(db, signer, call_sign, now, None).await
+}
+
+/// [`revoke`], with the serial at least `min_serial` (server #149). The floor
+/// must be above the newest stored serial, or nothing is signed.
+pub async fn revoke_at_least(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+    min_serial: Option<i64>,
+) -> Result<Signed, KeysError> {
     let call_sign = station_name(call_sign)?;
     let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
     let mut tx = db.begin().await?;
@@ -324,8 +377,8 @@ pub async fn revoke(
     .bind(station_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let serial = match latest {
-        Some((serial, kind)) if kind == "key" => serial + 1,
+    let (serial, raised_from) = match latest {
+        Some((stored, kind)) if kind == "key" => next_serial(stored, min_serial)?,
         _ => return Err(KeysError::NothingToRevoke),
     };
     sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
@@ -353,7 +406,10 @@ pub async fn revoke(
         "keys",
         "keys.record_revoked",
         Some(&station_id.to_string()),
-        serde_json::json!({ "call_sign": call_sign, "serial": serial }),
+        serial_details(
+            serde_json::json!({ "call_sign": call_sign, "serial": serial }),
+            raised_from,
+        ),
     )
     .await?;
     tx.commit().await?;

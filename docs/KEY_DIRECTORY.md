@@ -43,7 +43,7 @@ The signed bytes are UTF-8 JSON:
 | `format`, `v` | Always `oceanmail-station-key-record` and `1`. Readers refuse anything else. |
 | `kind` | `key` publishes the Station's keys; `revocation` withdraws every lower serial of that Station. |
 | `call_sign` | The Station's Grid name (ADR-011), as registered. |
-| `serial` | Per Station, starts at 1 and only increases. |
+| `serial` | Per Station, starts at 1 and only increases. It may skip numbers (after a restore, see below); it never repeats. |
 | `key_id` | First 16 bytes of SHA-256 of the raw sealing public key, hex. `null` on a revocation. |
 | `sealing_key` | The key senders wrap content keys to (ADR-016 §3). v1 accepts only `x25519`, 32 raw bytes, base64url without padding. `null` on a revocation. |
 | `tls_cert_sha256` | SHA-256 of the Station's client certificate (DER) when the record was signed: the Station's TLS key, as the Server knows it. `null` on a revocation. |
@@ -130,8 +130,13 @@ The signing key is used only by these commands. The serving process never loads 
 | `oceanmail-server key-directory init` | Create the Ed25519 signing key (`directory.key`, `0600`, in a `0700` directory). Refuses to overwrite one. Prints the key id and public key to provision on Stations. |
 | `oceanmail-server key-directory show` | Print the key id and public key again. |
 | `oceanmail-server keys pending` | List submitted sealing keys waiting to be signed. |
-| `oceanmail-server keys sign CALL_SIGN` | Sign the pending submission (**rotation**), or, if none is pending, re-sign the current key with a new validity (**renewal**). Needs an unrevoked, unexpired client certificate and a Station that is not disabled. |
-| `oceanmail-server keys revoke CALL_SIGN` | Sign a revocation (ADR-016 §7) and drop any pending submission. After this only a new submission can be signed. |
+| `oceanmail-server keys sign CALL_SIGN [--min-serial N]` | Sign the pending submission (**rotation**), or, if none is pending, re-sign the current key with a new validity (**renewal**). Needs an unrevoked, unexpired client certificate and a Station that is not disabled. |
+| `oceanmail-server keys revoke CALL_SIGN [--min-serial N]` | Sign a revocation (ADR-016 §7) and drop any pending submission. After this only a new submission can be signed. |
+
+`--min-serial N` gives the new record a serial of at least N. It is for the first signing after a database
+restore (see [After a restore](#after-a-restore)). N must be above the newest stored serial, or the command
+refuses it and signs nothing. When N raises the serial, the audit event records the serial the record would
+otherwise have had (`serial_raised_from`).
 
 Each step records an audit event (`keys.submitted`, `keys.record_signed`, `keys.record_revoked`)
 with the call sign or Station id, serial and key id, never key material beyond the id.
@@ -146,6 +151,17 @@ Rotation and renewal:
   `station disable`. The directory keeps serving the Station's last record, and senders keep
   using its key, until an operator runs `keys revoke`. For a lost, replaced or compromised
   Station, run `keys revoke` as well as `station revoke` or `station disable`.
+
+## After a restore
+
+A restored database has no record that was signed after the dump, but Stations and senders may
+hold one. `keys sign` and `keys revoke` take the newest stored serial plus one, which would give
+a second, different record a serial that Stations already have (rule 4 above; server #149).
+So the first `keys sign` or `keys revoke` for each Station after a restore uses
+`--min-serial N`, with N above the highest serial any Station may hold for it. Read that serial
+from a copy of `GET /v0/station/key-directory` saved after the dump, or from a Station's record
+cache. If neither is at hand, pick N well above the stored serial: gaps in serials are allowed,
+and only repeats are not.
 
 ## Open
 
