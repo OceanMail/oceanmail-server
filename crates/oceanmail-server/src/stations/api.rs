@@ -54,8 +54,9 @@ pub fn router(state: StationState) -> Router {
         .merge(crate::keys::api::station_router())
         .merge(super::version::router());
     answer::limit_body(control, MAX_BODY_BYTES)
-        // Telemetry batches carry their own, larger limit.
+        // Telemetry batches and exchanges carry their own, larger limits.
         .merge(super::telemetry::router())
+        .merge(crate::gateway::exchange::router())
         .fallback(answer::no_route)
         .method_not_allowed_fallback(answer::no_method)
         .with_state(state)
