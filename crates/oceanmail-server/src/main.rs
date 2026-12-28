@@ -48,6 +48,8 @@ const USAGE: &str = "usage:
   oceanmail-server keys pending
   oceanmail-server keys sign CALL_SIGN [--min-serial N]
   oceanmail-server keys revoke CALL_SIGN [--min-serial N]
+  oceanmail-server promotion sign --item-id HEX --item-size BYTES --operator NAME
+                   (--grid | --call-sign CALL_SIGN ...) [--lifetime MINUTES]
   oceanmail-server outbound held [--show-addresses]
   oceanmail-server outbound release [--unknown] MESSAGE_ID
   oceanmail-server outbound give-up MESSAGE_ID";
@@ -185,6 +187,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 keys::store::revoke_at_least(&pool, &signer, call_sign, now, min_serial).await?
             };
             println!("{}", serde_json::to_string(&s)?);
+            Ok(())
+        }
+        ["promotion", "sign", rest @ ..] => {
+            let request = keys::promotion::issue::Request::parse(rest)
+                .map_err(|e| format!("{e}\n{USAGE}"))?;
+            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let signed = keys::promotion::issue::sign(&pool, &signer, &request, now).await?;
+            println!("{}", serde_json::to_string(&signed)?);
             Ok(())
         }
         ["outbound", "held", rest @ ..] => {

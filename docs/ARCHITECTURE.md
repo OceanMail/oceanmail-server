@@ -634,7 +634,11 @@ is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 The same key signs **Band 1 promotion records** for urgent public updates, under a separate
 signing prefix (#3, owner decision 2026-12-21). `keys::promotion` holds the reference
 Station-side checks: signature, shape, expiry, scope and replay. A promotion is only ever
-Band 1. Nothing signs or serves records yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
+Band 1. The operator command `oceanmail-server promotion sign` (#153) stands in for
+Harbormaster: it checks the scope (the Grid, or registered Stations that are not disabled),
+signs a record valid for at most `MAX_PROMOTION_LIFETIME`, records `keys` /
+`promotion.signed` with the Operator's name, and prints the record. Nothing serves records
+to Stations yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
 
 ## Retention and cleanup (provisional)
 
