@@ -18,6 +18,14 @@
 //!
 //! Each function runs in the caller's transaction, next to the grant or
 //! certificate change it follows.
+//!
+//! Rows name their message in the account's mailcow mailbox (folder,
+//! `UIDVALIDITY`, UID; server #106), or, for the lab table only, by
+//! `mailbox_messages` id. Reading mailcow is network I/O, so it never runs in
+//! these transactions: a fill records a request in `station_fill_requests`,
+//! and [`super::fill`] reads the mailbox and queues the rows later, in a
+//! transaction of its own that re-checks the grant. A cancel deletes the
+//! requests it covers, so a fill still waiting cannot queue the rows again.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -41,19 +49,31 @@ impl CancelReason {
 }
 
 /// Cancel the queued rows of `station_id`, for one account or (with `None`)
-/// for all. Returns how many were cancelled.
+/// for all, and drop the fill requests not yet done for the same scope.
+/// Returns how many rows were cancelled.
+///
+/// The requests are deleted first. A fill that holds one (server #106) is
+/// waited for: its rows then commit before this update runs, and are
+/// cancelled with the rest.
 pub async fn cancel(
     conn: &mut PgConnection,
     station_id: Uuid,
     account_id: Option<Uuid>,
     reason: CancelReason,
 ) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM station_fill_requests \
+         WHERE station_id = $1 AND ($2::uuid IS NULL OR account_id = $2)",
+    )
+    .bind(station_id)
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(sqlx::query(
-        "UPDATE station_delivery_queue q \
+        "UPDATE station_delivery_queue \
          SET status = 'cancelled', cancelled_at = now(), cancel_reason = $3 \
-         FROM mailbox_messages m \
-         WHERE q.message_id = m.id AND q.station_id = $1 AND q.status = 'queued' \
-           AND ($2::uuid IS NULL OR m.account_id = $2)",
+         WHERE station_id = $1 AND status = 'queued' \
+           AND ($2::uuid IS NULL OR account_id = $2)",
     )
     .bind(station_id)
     .bind(account_id)
@@ -64,8 +84,12 @@ pub async fn cancel(
 }
 
 /// Queue the account's mail received within the Station's fill window for
-/// that Station. Nothing for a disabled Station. Returns how many rows were
-/// queued (new, or cancelled before and queued again).
+/// that Station. Nothing for a disabled Station. Returns how many lab rows
+/// were queued (new, or cancelled before and queued again).
+///
+/// The account's mailcow mail is not read here: this records a fill request
+/// (a newer one replaces an older one), and [`super::fill`] queues that mail
+/// later. A disabled Station gets no request.
 ///
 /// The selected mailbox rows are locked `FOR KEY SHARE` (server #108). A
 /// retention purge of the same message then waits for this transaction, or
@@ -77,14 +101,24 @@ pub async fn fill(
     account_id: Uuid,
     station_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO station_fill_requests (account_id, station_id) \
+         SELECT $1, s.id FROM stations s WHERE s.id = $2 AND s.disabled_at IS NULL \
+         ON CONFLICT (account_id, station_id) DO UPDATE \
+           SET requested_at = now(), attempts = 0, next_attempt_at = now()",
+    )
+    .bind(account_id)
+    .bind(station_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(sqlx::query(
-        "INSERT INTO station_delivery_queue (message_id, station_id) \
-         SELECT m.id, s.id FROM mailbox_messages m \
+        "INSERT INTO station_delivery_queue (message_id, account_id, station_id) \
+         SELECT m.id, m.account_id, s.id FROM mailbox_messages m \
          JOIN stations s ON s.id = $2 AND s.disabled_at IS NULL \
          WHERE m.account_id = $1 \
            AND m.received_at >= now() - make_interval(days => s.fill_window_days) \
          FOR KEY SHARE OF m \
-         ON CONFLICT (message_id, station_id) DO UPDATE \
+         ON CONFLICT (message_id, station_id) WHERE message_id IS NOT NULL DO UPDATE \
            SET status = 'queued', queued_at = now(), cancelled_at = NULL, cancel_reason = NULL \
            WHERE station_delivery_queue.status = 'cancelled'",
     )
