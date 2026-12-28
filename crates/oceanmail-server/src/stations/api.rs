@@ -7,10 +7,11 @@
 //! - `POST /v0/station/certificate/renew` (current client certificate and a
 //!   new CSR; see [`super::renew`])
 //!
-//! Key directory routes are in `crate::keys::api`.
+//! Errors are answered as [`super::answer`] says. Key directory routes are in `crate::keys::api`.
 
 use std::sync::Arc;
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
@@ -19,10 +20,12 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::StationCa;
-use super::limit::SourceLimiter;
+use super::answer::{self, Body, Code, error, error_with, rate_limited, refused, unavailable};
+use super::limit::{self, SourceLimiter};
 use super::renew::{self, RenewError};
 use super::store::{self, StationIdentity, StationsError};
 use super::tls::StationPeer;
@@ -33,9 +36,12 @@ pub struct StationState {
     pub ca: Arc<StationCa>,
 }
 
+/// Largest body of the control routes.
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
 pub fn router(state: StationState) -> Router {
     let limiter = Arc::new(SourceLimiter::default());
-    Router::new()
+    let control = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/v0/stations/registrations",
@@ -46,19 +52,13 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/station/certificate/renew", post(renew_certificate))
         .merge(crate::home::api::station_router())
         .merge(crate::keys::api::station_router())
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        .merge(super::version::router());
+    answer::limit_body(control, MAX_BODY_BYTES)
         // Telemetry batches carry their own, larger limit.
         .merge(super::telemetry::router())
+        .fallback(answer::no_route)
+        .method_not_allowed_fallback(answer::no_method)
         .with_state(state)
-}
-
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
 /// A request from a registered, unrevoked Station.
@@ -73,7 +73,7 @@ impl FromRequestParts<StationState> for AuthenticatedStation {
             .get::<ConnectInfo<StationPeer>>()
             .map(|c| c.0);
         let Some(sha) = peer.and_then(|p| p.cert_sha256) else {
-            return Err(err(StatusCode::UNAUTHORIZED, "client certificate required"));
+            return Err(error(Code::NoCertificate, "client certificate required"));
         };
         match store::identify(&state.db, &sha).await {
             Ok(Some(id)) => {
@@ -90,13 +90,13 @@ impl FromRequestParts<StationState> for AuthenticatedStation {
                 }
                 Ok(Self(id))
             }
-            Ok(None) => Err(err(
-                StatusCode::FORBIDDEN,
+            Ok(None) => Err(error(
+                Code::StationRefused,
                 "certificate not registered or revoked",
             )),
             Err(e) => {
                 tracing::error!(error = %e, "station lookup failed");
-                Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                Err(unavailable())
             }
         }
     }
@@ -124,10 +124,10 @@ async fn register(
     State(s): State<StationState>,
     Extension(limiter): Extension<Arc<SourceLimiter>>,
     ConnectInfo(peer): ConnectInfo<StationPeer>,
-    Json(req): Json<RegisterRequest>,
+    Body(req): Body<RegisterRequest>,
 ) -> Response {
     if !limiter.allow(peer.addr.ip(), std::time::Instant::now()) {
-        return err(StatusCode::TOO_MANY_REQUESTS, "try again later");
+        return rate_limited("try again later", limit::WINDOW);
     }
     match store::request(&s.db, &req.call_sign, &req.csr_pem).await {
         Ok(r) => (
@@ -143,22 +143,24 @@ async fn register(
             }),
         )
             .into_response(),
-        Err(e @ (StationsError::CallSign(_) | StationsError::BadCsr)) => {
-            err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-        }
-        Err(StationsError::Busy) => err(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
+        Err(e @ StationsError::CallSign(_)) => refused("bad_call_sign", e.to_string()),
+        Err(e @ StationsError::BadCsr) => refused("bad_csr", e.to_string()),
+        Err(StationsError::Busy) => unavailable(),
         Err(e) => {
             tracing::error!(error = %e, "registration failed");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            unavailable()
         }
     }
 }
 
 async fn poll(
     State(s): State<StationState>,
-    Path(id): Path<Uuid>,
+    id: Result<Path<Uuid>, PathRejection>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let Ok(Path(id)) = id else {
+        return error(Code::Malformed, "a registration id is a UUID");
+    };
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -166,15 +168,15 @@ async fn poll(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, t)| t.trim().to_owned());
     let Some(token) = token else {
-        return err(StatusCode::UNAUTHORIZED, "poll token required");
+        return error(Code::NoPollToken, "poll token required");
     };
     match store::poll(&s.db, id, &token).await {
         Ok(Some(status)) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
         // Unknown id and wrong token look the same.
-        Ok(None) => err(StatusCode::NOT_FOUND, "no such registration"),
+        Ok(None) => error(Code::NotFound, "no such registration"),
         Err(e) => {
             tracing::error!(error = %e, "registration poll failed");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            unavailable()
         }
     }
 }
@@ -188,13 +190,6 @@ struct RenewRequest {
     csr_pem: String,
 }
 
-#[derive(Serialize)]
-struct NotDueBody {
-    error: String,
-    #[serde(with = "time::serde::rfc3339")]
-    renewable_from: time::OffsetDateTime,
-}
-
 /// Renew the client certificate this request was made with. The Station
 /// stores the returned certificate and uses it from its next connection; the
 /// old one is revoked on that first use.
@@ -202,33 +197,28 @@ async fn renew_certificate(
     State(s): State<StationState>,
     AuthenticatedStation(_): AuthenticatedStation,
     ConnectInfo(peer): ConnectInfo<StationPeer>,
-    Json(req): Json<RenewRequest>,
+    Body(req): Body<RenewRequest>,
 ) -> Response {
     // AuthenticatedStation has already required a certificate.
     let Some(sha) = peer.cert_sha256 else {
-        return err(StatusCode::UNAUTHORIZED, "client certificate required");
+        return error(Code::NoCertificate, "client certificate required");
     };
     match renew::renew(&s.db, &s.ca, &sha, &req.csr_pem).await {
         Ok(r) => ([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response(),
-        Err(RenewError::NotCurrent) => err(
-            StatusCode::FORBIDDEN,
+        Err(RenewError::NotCurrent) => error(
+            Code::StationRefused,
             "certificate not registered or revoked",
         ),
-        Err(e @ RenewError::NotDue { renewable_from }) => (
-            StatusCode::CONFLICT,
-            Json(NotDueBody {
-                error: e.to_string(),
-                renewable_from,
-            }),
-        )
-            .into_response(),
-        Err(RenewError::TooMany) => err(StatusCode::TOO_MANY_REQUESTS, "try again later"),
-        Err(e @ (RenewError::BadCsr | RenewError::KeyReused)) => {
-            err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-        }
+        Err(e @ RenewError::NotDue { renewable_from }) => match renewable_from.format(&Rfc3339) {
+            Ok(at) => error_with(Code::NotDue, e.to_string(), [("renewable_from", at.into())]),
+            Err(_) => unavailable(),
+        },
+        Err(RenewError::TooMany) => rate_limited("try again later", renew::LIMIT_WINDOW),
+        Err(e @ RenewError::BadCsr) => refused("bad_csr", e.to_string()),
+        Err(e @ RenewError::KeyReused) => refused("key_reused", e.to_string()),
         Err(e) => {
             tracing::error!(error = %e, "certificate renewal failed");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            unavailable()
         }
     }
 }

@@ -1,0 +1,64 @@
+# ADR-028 appendix A: cargo-deny configuration for OceanMail Rust workspaces.
+# This is Server's copy; the shared text is in oceanmail-project
+# docs/decisions/ADR-028-dependency-policy.md. Changes to [licenses] allow or
+# exceptions need the owner (ADR-028 rule 7); other changes need Primary.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = [
+    # Each entry: { id = "RUSTSEC-YYYY-NNNN", reason = "<why, who approved, issue>" }
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+allow = [
+    "AGPL-3.0-only",
+    "AGPL-3.0-or-later",
+    "GPL-2.0-or-later",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",          # owner Q39, 2026-12-11
+    "CDLA-Permissive-2.0",  # owner Q39, 2026-12-11
+]
+exceptions = [
+    # Owner-approved per-crate licence exceptions (ADR-028 rule 7), e.g.
+    # { allow = ["Unicode-3.0"], crate = "unicode-ident" },  # owner, <date>, <link>
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # Copyleft-incompatible or policy-banned crates go here with a reason.
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
