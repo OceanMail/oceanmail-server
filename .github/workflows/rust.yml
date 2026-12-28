@@ -61,6 +61,8 @@ jobs:
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: rustfmt
         run: cargo fmt --all --check
+      - name: Exact versions for direct dependencies (ADR-028 rule 2, server #144)
+        run: python3 scripts/check-exact-deps.py
       - name: Clippy, all targets, warnings denied
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests (unit and PostgreSQL integration)

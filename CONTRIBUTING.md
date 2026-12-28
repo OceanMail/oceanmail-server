@@ -10,3 +10,7 @@ This bootstrap repository currently contains documentation and validation toolin
 not a production service. Run `python3 scripts/check-docs.py` from a Git checkout
 for JSON syntax and inline local Markdown file targets. No application build is
 available yet. Do not include credentials, private mail or operational data.
+
+Declare a new direct Rust dependency at an exact version (`name = "=x.y.z"`,
+oceanmail-project ADR-028 rule 2). `python3 scripts/check-exact-deps.py` checks
+this, and CI runs it.

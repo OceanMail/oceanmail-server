@@ -18,8 +18,11 @@ updates:
         # changes come as their own PRs instead of failing the group
         # (station #568).
         update-types: ["minor", "patch"]
-        # No exact (`=`) pins in Cargo.toml today. One added on purpose
-        # belongs in an exclude-patterns list here, with the reason.
+        # Every direct dependency is an exact `=x.y.z` pin (ADR-028 rule 2,
+        # server #144). Dependabot's default for cargo raises a requirement
+        # only when it does not allow the new version, and an exact one never
+        # does, so each update PR rewrites the pin to the new `=x.y.z`
+        # (dependabot-core cargo RequirementsUpdater, BumpVersionsIfNecessary).
     commit-message:
       prefix: "deps(cargo)"
   # Workflow actions. Actions stay pinned by full SHA: Dependabot bumps the
