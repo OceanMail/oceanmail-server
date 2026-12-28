@@ -7,6 +7,7 @@
 //! the Station listener is then checked against the registry, so revocation
 //! takes effect on the next request.
 
+pub mod answer;
 pub mod api;
 pub mod ca;
 pub mod limit;
@@ -14,5 +15,6 @@ pub mod renew;
 pub mod store;
 pub mod telemetry;
 pub mod tls;
+pub mod version;
 
 pub use ca::StationCa;
