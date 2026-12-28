@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod audit;
+pub mod check;
 pub mod config;
 pub mod db;
 pub mod home;
