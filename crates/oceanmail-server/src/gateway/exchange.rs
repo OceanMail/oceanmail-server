@@ -102,6 +102,13 @@ pub async fn exchange(
 ) -> Result<Vec<u8>, ExchangeError> {
     let sha256 = Sha256::digest(serde_json::to_vec(request).expect("a request is plain JSON"));
     let mut tx = db.begin().await?;
+    // The Station's own row comes before the grants, as in
+    // `home::store::station_event`: the entries below refer to it, and taking
+    // it only then could deadlock with a join or a departure.
+    sqlx::query("SELECT 1 FROM stations WHERE id = $1 FOR KEY SHARE")
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
     let span = log::lock(&mut tx, station_id).await?;
 
     sqlx::query(
@@ -302,8 +309,9 @@ async fn flag(
     Ok(Outcome::of(done.rows_affected()))
 }
 
-/// The account's grant here ended not long ago, and covered some of the
-/// period: the Station counted radio bytes the Wharf could not see.
+/// A grant of the account here ended not long ago, and covered some of the
+/// period: the Station counted radio bytes the Wharf could not see. The grant
+/// row itself does not say it, as joining again starts that one over.
 async fn had_grant(
     conn: &mut PgConnection,
     station_id: Uuid,
@@ -313,8 +321,8 @@ async fn had_grant(
         return Ok(false);
     };
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM account_station_grants \
-         WHERE station_id = $1 AND account_id = $2 AND status = 'departed' \
+        "SELECT EXISTS (SELECT 1 FROM account_station_past_grants \
+         WHERE station_id = $1 AND account_id = $2 \
            AND departed_at > now() - make_interval(days => $3) \
            AND confirmed_at < $5 AND departed_at >= $4)",
     )
@@ -354,6 +362,9 @@ async fn tally(
     Ok(Outcome::of(done.rows_affected()))
 }
 
+/// The latest report of an item holds, by the Station's time and not by the
+/// order of arrival. A time ahead of the Wharf's clock counts as now, so it
+/// cannot shut out later reports. Of two at the same time, the deletion holds.
 async fn relay(
     conn: &mut PgConnection,
     station_id: Uuid,
@@ -363,19 +374,27 @@ async fn relay(
         RelayState::Held => "held",
         RelayState::DeletedUnconfirmed => "deleted_unconfirmed",
     };
-    let done = sqlx::query(
-        "INSERT INTO gateway_relays (station_id, item_id, state, at) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (station_id, item_id) DO UPDATE \
-             SET state = EXCLUDED.state, at = EXCLUDED.at, received_at = now() \
-             WHERE gateway_relays.state <> EXCLUDED.state",
+    let changed: bool = sqlx::query_scalar(
+        "WITH before AS ( \
+             SELECT state FROM gateway_relays WHERE station_id = $1 AND item_id = $2), \
+         kept AS ( \
+             INSERT INTO gateway_relays (station_id, item_id, state, at) \
+             VALUES ($1, $2, $3, LEAST($4, now())) \
+             ON CONFLICT (station_id, item_id) DO UPDATE \
+                 SET state = EXCLUDED.state, at = EXCLUDED.at, received_at = now() \
+                 WHERE (gateway_relays.at, gateway_relays.state = 'deleted_unconfirmed') \
+                     < (EXCLUDED.at, EXCLUDED.state = 'deleted_unconfirmed') \
+             RETURNING state) \
+         SELECT EXISTS (SELECT 1 FROM kept) \
+             AND (SELECT state FROM before) IS DISTINCT FROM $3",
     )
     .bind(station_id)
     .bind(&entry.item_id.0[..])
     .bind(state)
     .bind(entry.at)
-    .execute(conn)
+    .fetch_one(conn)
     .await?;
-    Ok(Outcome::of(done.rows_affected()))
+    Ok(Outcome::of(changed.into()))
 }
 
 /// The directory's version is how many records it ever had: records are only

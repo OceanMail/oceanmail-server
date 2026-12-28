@@ -278,8 +278,9 @@ and builds the answer.
 - **From the Station:** confirmations of stored mail, users' deletes and flag changes, radio
   usage totals, and the relayed items it holds. Each entry gets its own result: `applied`,
   `duplicate`, or `no_grant` for an account without an active grant on that Station. Usage is
-  still taken for 30 days after a grant ended, for a month the grant was active in. `applied`
-  means the Wharf has the entry. Nothing acts on the entries yet, and receipts are not checked.
+  still taken for 30 days after a grant ended, for a month the grant was active in, also when the
+  account has joined again since (`account_station_past_grants`). Of the reports on a relayed item
+  the latest by the Station's time holds. `applied` means the Wharf has the entry. Nothing acts on the entries yet, and receipts are not checked.
 - **To the Station:** entries are numbered per Station in `gateway_log` and wait for its
   acknowledgement (`ack_cursor`), at most 30 days after they were first sent. A cursor from
   before what is kept gets `422 cursor_expired`, and the Station begins again without one. An

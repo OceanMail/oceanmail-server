@@ -343,7 +343,7 @@ async fn after_a_departure_only_usage_from_before_is_taken(pool: PgPool) {
     assert_eq!(answer["next_cursor"], "c1");
 
     sqlx::query(
-        "UPDATE account_station_grants SET confirmed_at = now() - interval '40 days', \
+        "UPDATE account_station_past_grants SET confirmed_at = now() - interval '40 days', \
          departed_at = now() - interval '31 days'",
     )
     .execute(&pool)
@@ -401,6 +401,109 @@ async fn a_malformed_request_changes_nothing(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(rows, 0);
+}
+
+/// Joining again starts the grant row over. Usage from the time before is
+/// still taken, while the new claim waits and after it is confirmed.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn joining_again_keeps_the_earlier_time(pool: PgPool) {
+    let w = wharf(&pool).await;
+    let alice = account(&pool, "alice").await;
+    join(&pool, "kd7abc", alice, "alice").await;
+    holder_depart(&pool, alice, "kd7abc").await.unwrap();
+    let station: Uuid = sqlx::query_scalar("SELECT id FROM stations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let now = OffsetDateTime::now_utc();
+    let joined = EventKind::Joined;
+    station_event(&pool, station, Uuid::new_v4(), "alice", joined, now)
+        .await
+        .unwrap();
+    let usage = |seq: u32| {
+        json!([{"account": alice, "seq": seq, "radio_send_bytes": 1, "radio_receive_bytes": 1,
+                "period": format!("{}-{:02}", now.year(), u8::from(now.month())), "at": AT}])
+    };
+    let pending = ok(&w, &with(empty(Value::Null), "usage", usage(1))).await;
+    assert_eq!(outcomes(&pending), ["applied"]);
+
+    // Confirming twice does not move the start of the grant.
+    confirm(&pool, alice, "kd7abc").await.unwrap();
+    let start = "SELECT confirmed_at FROM account_station_grants";
+    let first: OffsetDateTime = sqlx::query_scalar(start).fetch_one(&pool).await.unwrap();
+    confirm(&pool, alice, "kd7abc").await.unwrap();
+    let second: OffsetDateTime = sqlx::query_scalar(start).fetch_one(&pool).await.unwrap();
+    assert_eq!(first, second);
+    holder_depart(&pool, alice, "kd7abc").await.unwrap();
+    let ended: i64 = sqlx::query_scalar("SELECT count(*) FROM account_station_past_grants")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ended, 2);
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn an_older_relay_report_does_not_undo_a_newer_one(pool: PgPool) {
+    let w = wharf(&pool).await;
+    let report = |state: &str, at: &str| {
+        let entry = json!([{"item_id": ITEM, "state": state, "at": at}]);
+        with(empty(Value::Null), "relay", entry)
+    };
+    let (gone, held) = ("deleted_unconfirmed", "held");
+    for (state, at, outcome) in [
+        (held, "2026-12-01T10:00:00Z", "applied"),
+        (gone, "2026-12-01T12:00:00Z", "applied"),
+        (held, "2026-12-01T10:00:00Z", "duplicate"),
+        // The same state again moves its time on.
+        (gone, "2026-12-01T14:00:00Z", "duplicate"),
+        (held, "2026-12-01T13:00:00Z", "duplicate"),
+        (held, "2026-12-01T14:00:00Z", "duplicate"),
+        (held, "2026-12-01T15:00:00Z", "applied"),
+        // A clock far ahead does not shut out what follows.
+        (gone, "2099-01-01T00:00:00Z", "applied"),
+        (held, "2099-01-01T00:00:00Z", "applied"),
+    ] {
+        let answer = ok(&w, &report(state, at)).await;
+        assert_eq!(outcomes(&answer), [outcome], "{state} {at}");
+    }
+}
+
+/// An exchange that finds the Station's row taken waits before it locks a
+/// grant: whoever holds the row (`station_event`) wants the grant next.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn an_exchange_and_a_station_event_do_not_deadlock(pool: PgPool) {
+    let w = wharf(&pool).await;
+    let alice = account(&pool, "alice").await;
+    join(&pool, "kd7abc", alice, "alice").await;
+    // The rows of an earlier exchange exist: nothing of the log is new.
+    ok(&w, &empty(Value::Null)).await;
+
+    let mut event = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM stations FOR UPDATE")
+        .execute(&mut *event)
+        .await
+        .unwrap();
+    let entry = json!([{"delete_id": Uuid::new_v4(), "account": alice, "msg_id": "m", "at": AT}]);
+    let request = with(empty(Value::Null), "deletes", entry);
+    let grant = async {
+        // Until the exchange waits for a lock.
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock')";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query("SELECT 1 FROM account_station_grants FOR UPDATE NOWAIT")
+            .execute(&mut *event)
+            .await
+            .expect("the exchange holds no grant while it waits");
+        event.commit().await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(ok(&w, &request), grant);
+    assert_eq!(outcomes(&answer), ["applied"]);
 }
 
 /// Writers and exchanges at once: a cursor never passes an entry that the

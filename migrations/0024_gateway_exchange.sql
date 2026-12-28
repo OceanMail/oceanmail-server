@@ -98,3 +98,19 @@ CREATE TABLE gateway_relays (
     received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (station_id, item_id)
 );
+
+-- When an account's mail went to a Station, for each grant that has ended.
+-- `account_station_grants` has one row for each pair, which joining again
+-- starts over, but usage from before is still taken for a while.
+CREATE TABLE account_station_past_grants (
+    account_id   UUID NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    station_id   UUID NOT NULL REFERENCES stations (id) ON DELETE CASCADE,
+    confirmed_at TIMESTAMPTZ NOT NULL,
+    departed_at  TIMESTAMPTZ NOT NULL,
+    CHECK (confirmed_at <= departed_at),
+    PRIMARY KEY (station_id, account_id, confirmed_at)
+);
+INSERT INTO account_station_past_grants (account_id, station_id, confirmed_at, departed_at)
+SELECT account_id, station_id, confirmed_at, GREATEST(confirmed_at, departed_at)
+FROM account_station_grants
+WHERE status = 'departed' AND confirmed_at IS NOT NULL AND departed_at IS NOT NULL;
