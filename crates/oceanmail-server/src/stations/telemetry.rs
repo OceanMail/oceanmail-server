@@ -9,7 +9,6 @@
 //! credentials; the Server cannot check that, so the Station contract must.
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -19,6 +18,7 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::answer::{Body, limit_body, refused, unavailable};
 use super::api::{AuthenticatedStation, StationState};
 
 pub const MAX_EVENTS: usize = 500;
@@ -156,26 +156,23 @@ pub async fn ingest(db: &PgPool, station_id: Uuid, batch: &Batch) -> Result<Ack,
 }
 
 pub fn router() -> Router<StationState> {
-    Router::new()
-        .route("/v0/station/telemetry", post(post_batch))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    limit_body(
+        Router::new().route("/v0/station/telemetry", post(post_batch)),
+        MAX_BODY_BYTES,
+    )
 }
 
 async fn post_batch(
     State(s): State<StationState>,
     AuthenticatedStation(station): AuthenticatedStation,
-    Json(batch): Json<Batch>,
+    Body(batch): Body<Batch>,
 ) -> Response {
     match ingest(&s.db, station.station_id, &batch).await {
         Ok(ack) => Json(ack).into_response(),
-        Err(TelemetryError::Invalid(m)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({ "error": m })),
-        )
-            .into_response(),
+        Err(TelemetryError::Invalid(m)) => refused("bad_event", m),
         Err(TelemetryError::Db(e)) => {
             tracing::error!(error = %e, "telemetry ingest failed");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            unavailable()
         }
     }
 }

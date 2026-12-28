@@ -251,6 +251,22 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/station/telemetry` | Station certificate | structured telemetry batch (provisional) |
 | `POST /v0/station/grant-events` | Station certificate | a crew join or departure notice (ADR-015) |
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
+| `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
+
+Every error answer on this listener has a body `{"error": "<text>", "code": "<code>"}`
+(gateway API 0.1, PROPOSED). Stations act on the status and the code, never on the text.
+
+| Status | Codes |
+|---|---|
+| `400` | `malformed`, `version_unsupported` (with `supported`) |
+| `401` | `no_certificate`, `no_poll_token` |
+| `403` | `station_refused` |
+| `404`, `405` | `not_found`, `method_not_allowed` |
+| `409` | `conflict`, `not_due` (with `renewable_from`) |
+| `413` | `too_large` (with `limit_bytes`) |
+| `422` | `refused`, with a `reason`: `bad_call_sign`, `bad_csr`, `key_reused`, `bad_event`, `future_event`, `bad_key` |
+| `429` | `rate_limited`, with a `Retry-After` header: the longest the Station may have to wait |
+| `503` | `unavailable` |
 
 Not implemented: Station key records (ADR-016, waits on
 oceanmail-project #36), and the channel that carries mail items over this listener. That
@@ -283,7 +299,7 @@ login (provisional rule, option A of #11).
 | Path | Auth | Purpose |
 |---|---|---|
 | `POST /v0/station/grant-events` | Station certificate | join or departure notice |
-| `GET /v0/station/grants` | Station certificate | grants confirmed by their holders on this Station |
+| `GET /v0/station/grants` | Station certificate | grants confirmed by their holders on this Station, each with the `account_id` the gateway API names accounts by |
 | `GET /v0/me/stations` | account session | the holder's grants |
 | `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
 | `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |

@@ -33,6 +33,8 @@ pub const RENEWAL_WINDOW_DAYS: i64 = 90;
 /// refusals too keeps a Station that repeats a bad CSR from writing an
 /// audit row on every request.
 pub const MAX_RENEWALS_PER_DAY: i64 = 5;
+/// The window those attempts are counted in, as the query below has it.
+pub const LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenewError {

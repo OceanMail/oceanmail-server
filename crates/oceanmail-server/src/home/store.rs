@@ -537,6 +537,8 @@ pub async fn holder_depart(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Grant {
+    /// Names the account in the gateway API: the name can change, this cannot.
+    pub account_id: Uuid,
     pub account: String,
     pub call_sign: String,
     pub status: String,
@@ -549,6 +551,7 @@ pub struct Grant {
 }
 
 type GrantRow = (
+    Uuid,
     String,
     String,
     String,
@@ -557,8 +560,11 @@ type GrantRow = (
     Option<OffsetDateTime>,
 );
 
-fn grant((account, call_sign, status, claimed_at, confirmed_at, departed_at): GrantRow) -> Grant {
+fn grant(
+    (account_id, account, call_sign, status, claimed_at, confirmed_at, departed_at): GrantRow,
+) -> Grant {
     Grant {
+        account_id,
         account,
         call_sign,
         status,
@@ -572,7 +578,7 @@ fn grant((account, call_sign, status, claimed_at, confirmed_at, departed_at): Gr
 /// (`$2` is the cutoff) are left out.
 macro_rules! grant_select {
     () => {
-        "SELECT a.name, s.call_sign, g.status, g.claimed_at, g.confirmed_at, \
+        "SELECT a.id, a.name, s.call_sign, g.status, g.claimed_at, g.confirmed_at, \
      g.departed_at FROM account_station_grants g \
      JOIN accounts a ON a.id = g.account_id JOIN stations s ON s.id = g.station_id \
      WHERE NOT (g.status = 'pending' AND g.claimed_at <= $2)"
