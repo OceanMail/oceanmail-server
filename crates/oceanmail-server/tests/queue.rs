@@ -828,3 +828,72 @@ async fn the_purge_event_records_the_station_deliveries(pool: PgPool) {
     assert_eq!(queue(&pool, b).await.len(), 1);
     assert_eq!(queue(&pool, a).await[0].0, ids[1]);
 }
+
+/// Server #106: a confirmation and a Station notice for the same grant take
+/// their locks in one order (Station, then grant). With the grant first, the
+/// confirmation's fill request waited for the Station the notice held, and
+/// the notice for the grant the confirmation held: PostgreSQL aborted one.
+/// No mail is needed for that; the account here has none.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_confirmation_and_a_notice_for_the_same_grant_do_not_deadlock(pool: PgPool) {
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let notice = |kind| {
+        let pool = pool.clone();
+        let at = OffsetDateTime::now_utc();
+        async move { home::station_event(&pool, a, Uuid::new_v4(), "bob", kind, at).await }
+    };
+    notice(EventKind::Joined).await.unwrap();
+
+    // Hold the grant until both wait: the confirmation first, then the
+    // notice, so that the confirmation gets the grant before it.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM account_station_grants WHERE account_id = $1 FOR UPDATE")
+        .bind(bob)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let confirm = tokio::spawn({
+        let pool = pool.clone();
+        async move { home::confirm(&pool, bob, "kd7aaa").await }
+    });
+    wait_for_lock_waiters(&pool, 1).await;
+    let depart = tokio::spawn(notice(EventKind::Departed));
+    wait_for_lock_waiters(&pool, 2).await;
+    hold.commit().await.unwrap();
+
+    confirm.await.unwrap().expect("the confirmation commits");
+    assert_eq!(depart.await.unwrap().unwrap(), home::EventResult::Departed);
+    let (status, confirmed): (String, bool) = sqlx::query_as(
+        "SELECT status, confirmed_at IS NOT NULL FROM account_station_grants \
+         WHERE account_id = $1 AND station_id = $2",
+    )
+    .bind(bob)
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), confirmed), ("departed", true));
+}
+
+/// Until `n` sessions of this test's database wait on a lock.
+async fn wait_for_lock_waiters(pool: &PgPool, n: i64) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{n} sessions never waited on a lock");
+}
