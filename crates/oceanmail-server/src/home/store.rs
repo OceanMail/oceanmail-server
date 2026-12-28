@@ -450,6 +450,15 @@ async fn station_id(
 /// section 4); confirming an active grant again changes nothing.
 pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
+    // The Station row first, `FOR KEY SHARE`: the lock the foreign keys of
+    // the rows `fill` inserts below take anyway. Notices, revocation and
+    // disabling lock it `FOR UPDATE` before they touch the grant; taking it
+    // after the grant would deadlock against them (server #106).
+    let station_id = station_id(&mut tx, call_sign).await?;
+    sqlx::query("SELECT 1 FROM stations WHERE id = $1 FOR KEY SHARE")
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
     // Wait for inbound deliveries to this account that are in flight, and
     // hold new ones until this commits (Forgejo server #33): otherwise a
     // delivery that still saw the grant as pending, and that `fill` below
@@ -460,7 +469,6 @@ pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
-    let station_id = station_id(&mut tx, call_sign).await?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM account_station_grants \
          WHERE account_id = $1 AND station_id = $2 \
