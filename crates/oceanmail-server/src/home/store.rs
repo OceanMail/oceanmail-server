@@ -410,6 +410,21 @@ async fn depart(
     station_id: Uuid,
     at: OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
+    // A Station may still report usage from this time (gateway API 0.1), also
+    // after the account joined again and the grant row started over.
+    sqlx::query(
+        "INSERT INTO account_station_past_grants \
+             (account_id, station_id, confirmed_at, departed_at) \
+         SELECT account_id, station_id, confirmed_at, GREATEST(confirmed_at, $3) \
+         FROM account_station_grants \
+         WHERE account_id = $1 AND station_id = $2 AND status = 'active' \
+         FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(station_id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "UPDATE account_station_grants SET status = 'departed', departed_at = $3, \
            last_event_at = GREATEST(last_event_at, $3), updated_at = now() \
@@ -487,7 +502,7 @@ pub async fn confirm(db: &PgPool, account_id: Uuid, call_sign: &str) -> Result<(
     sqlx::query(
         "UPDATE account_station_grants SET status = 'active', confirmed_at = now(), \
            updated_at = now() \
-         WHERE account_id = $1 AND station_id = $2",
+         WHERE account_id = $1 AND station_id = $2 AND status = 'pending'",
     )
     .bind(account_id)
     .bind(station_id)
@@ -519,6 +534,12 @@ pub async fn holder_depart(
 ) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
     let station_id = station_id(&mut tx, call_sign).await?;
+    // Before the grant, as `station_event` does: `depart` adds a row that
+    // refers to the Station.
+    sqlx::query("SELECT 1 FROM stations WHERE id = $1 FOR KEY SHARE")
+        .bind(station_id)
+        .execute(&mut *tx)
+        .await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM account_station_grants \
          WHERE account_id = $1 AND station_id = $2 AND status <> 'departed')",
