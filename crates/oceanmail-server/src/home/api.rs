@@ -9,6 +9,8 @@
 //! - `POST /v0/me/stations/{call_sign}/confirm`
 //! - `POST /v0/me/stations/{call_sign}/depart`
 
+use std::time::Duration;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,12 +23,16 @@ use uuid::Uuid;
 use super::store::{self, EventKind, HomeError};
 use crate::accounts::api::Authenticated;
 use crate::http::AppState;
+use crate::stations::answer::{Body, Code, error, rate_limited, refused, unavailable};
 use crate::stations::api::{AuthenticatedStation, StationState};
 
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
 }
+
+/// When a Station may send a join again that met the cap on open ones.
+const PENDING_RETRY: Duration = Duration::from_secs(3600);
 
 fn error_response(e: HomeError) -> Response {
     let status = match e {
@@ -46,6 +52,22 @@ fn error_response(e: HomeError) -> Response {
         }),
     )
         .into_response()
+}
+
+/// The same for a Station, in the Station listener's error shape.
+fn station_error(e: HomeError) -> Response {
+    let text = e.to_string();
+    match e {
+        HomeError::NoStation | HomeError::NoGrant => error(Code::NotFound, text),
+        // Holders confirming their joins end this too, usually sooner.
+        HomeError::TooManyPending => rate_limited(text, PENDING_RETRY),
+        HomeError::FutureEvent => refused("future_event", text),
+        HomeError::EventIdReused => error(Code::Conflict, text),
+        HomeError::Db(err) => {
+            tracing::error!(error = %err, "grant store failed");
+            unavailable()
+        }
+    }
 }
 
 pub fn station_router() -> Router<StationState> {
@@ -79,7 +101,7 @@ struct StationEventResponse {
 async fn station_event(
     State(s): State<StationState>,
     AuthenticatedStation(station): AuthenticatedStation,
-    Json(ev): Json<StationEvent>,
+    Body(ev): Body<StationEvent>,
 ) -> Response {
     match store::station_event(
         &s.db,
@@ -96,7 +118,7 @@ async fn station_event(
             result,
         })
         .into_response(),
-        Err(e) => error_response(e),
+        Err(e) => station_error(e),
     }
 }
 
@@ -106,7 +128,7 @@ async fn station_grants(
 ) -> Response {
     match store::grants_for_station(&s.db, station.station_id).await {
         Ok(g) => Json(g).into_response(),
-        Err(e) => error_response(e.into()),
+        Err(e) => station_error(e.into()),
     }
 }
 

@@ -1,8 +1,8 @@
 name: Rust
 
 # Zero-tolerance gate, same rule as the Station (oceanmail-project DECISIONS.md,
-# 2026-10-27): any rustfmt diff, clippy warning, failing test or Cargo.lock
-# advisory fails. Exceptions must be explicit, reviewed entries with a reason.
+# 2026-10-27): any rustfmt diff, clippy warning, failing test, Cargo.lock
+# advisory or dependency outside ADR-028 (deny.toml) fails. Exceptions must be explicit, reviewed entries with a reason.
 
 on:
   push:
@@ -61,6 +61,8 @@ jobs:
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: rustfmt
         run: cargo fmt --all --check
+      - name: Exact versions for direct dependencies (ADR-028 rule 2, server #144)
+        run: python3 scripts/check-exact-deps.py
       - name: Clippy, all targets, warnings denied
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests (unit and PostgreSQL integration)
@@ -68,6 +70,18 @@ jobs:
       - name: No OCP dependency (ADR-025, server #27)
         # Already covered by the step above. Named so that a failure says what broke.
         run: cargo test --locked -p oceanmail-server --test no_ocp
+      - name: Install pinned cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$CARGO_HOME/bin" --strip-components=1 "$name/cargo-deny"
+      - name: Licences, advisories, bans and sources (ADR-028, deny.toml)
+        run: cargo deny --locked check
       - name: Install pinned cargo-audit
         run: cargo install --locked cargo-audit --version 0.22.2
       - name: Audit Cargo.lock, warnings denied
