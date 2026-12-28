@@ -67,6 +67,8 @@
       ],
       "results": [
         {
+          "account": "<uuid>",
+          "msg_id": "<msg id>",
           "content_id": "3f7a0c9e1b2d4c5f8a6e7d9c0b1a2f3e",
           "status": "destination_station_stored",
           "result": "applied"

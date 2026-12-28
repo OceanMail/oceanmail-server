@@ -215,7 +215,7 @@ Entry shapes:
 | `more` | `true`: there are more entries after this answer's limit (`exchange_max_entries`, default 500). Exchange again at once. |
 | `available` | Manifest entries: mail waiting for the Station's accounts, both versions with sizes, plus removals. |
 | `statuses` | Status notices for mail the Station's accounts sent: `wharf_stored` receipts, Left Outbox, Received, and amendments. |
-| `results` | One per request entry, by its id: `applied`, `duplicate`, or a refusal reason from 2.4. |
+| `results` | One per request entry, by its key (8.1: `delete_id`, `flag_id`, `(account, msg_id, content_id, status)` for a confirmation, `(account, period, seq)` for usage, `item_id` for a relay report): `applied`, `duplicate`, or a refusal reason from 2.4. |
 | `limits` | Each account's current limits as the Wharf last received them from Harbormaster (section 6). |
 | `directory` | A signed delta from the Station's `directory_version`, or `{"full": true}` (section 7). |
 | `account_names` | Current usernames for the Station's account IDs, sent when one changed: `[{"account": "<account id>", "username": "<name>"}]`. |
@@ -294,9 +294,10 @@ after the grant ends, so radio traffic the Wharf could not see reaches the tally
 Harbormaster. It allows nothing else: no pulls or other account entries, and no pushes of the
 account's own mail from this Station. This section is about entries that name an account; a
 relayed push acts for no account on the relay and follows section 5.2. Answer entries only ever
-name accounts with an active grant on this Station when the answer is built. When a grant ends,
-the Wharf sends `remove` with `reason: no_grant` for every `available` entry of that account
-(the queue rules of server #70 apply).
+name accounts with an active grant on this Station when the answer is built, with one
+exception: when a grant ends, the Wharf sends `remove` with `reason: no_grant` for every
+`available` entry of that account (the queue rules of server #70 apply). Those `remove` entries
+are sent although the grant is no longer active; no other answer entry names that account.
 
 ## 5. Items
 
