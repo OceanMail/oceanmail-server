@@ -138,7 +138,7 @@ impl Refusal {
     }
 }
 
-fn is_item_id(s: &str) -> bool {
+pub(crate) fn is_item_id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -279,6 +279,8 @@ impl ReplayGuard {
         }
     }
 }
+
+pub mod issue;
 
 #[cfg(test)]
 mod fixtures;
