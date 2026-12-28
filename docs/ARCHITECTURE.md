@@ -40,7 +40,7 @@ into its own crate and process without a rewrite.
 | Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
-| Shared: config, database, HTTP, audit | `config`, `db`, `http`, `audit` | bootstrap |
+| Shared: config, database, HTTP, audit, `check` | `config`, `db`, `http`, `audit`, `check` | bootstrap |
 
 ## Configuration
 
@@ -84,7 +84,31 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_API_KEY_FILE` | none, required with the URL | owner-only file holding the mailcow API key, sent only as `X-API-Key` (Server key, lab only under Q25) |
 | `OCEANMAIL_MAILCOW_API_TIMEOUT_SECS` | `30` | limit on each API call, 1 to 600 |
 
-The binary applies pending migrations on start.
+The binary applies pending migrations on start, except `check`.
+
+### Checking a Wharf before it serves (#146)
+
+`oceanmail-server check [--imap-mailbox ADDRESS]` (module `check`) reads the same
+configuration as `serve` and prints one line per check: `ok`, `warn`, `fail`, or `off` for a
+part that is not configured, with what to do. The exit code is 0 unless a line is `fail`. It
+checks:
+
+- **database:** it answers, and the migrations: pending ones are a `warn` and are **not run**
+  (`serve` runs them). A migration that failed part-way, one this build does not know, or one
+  whose checksum differs is a `fail`;
+- **mail key:** set, loads and owner-only (`serve` refuses to start without it, so unset is a
+  `fail`);
+- **Station CA** and **Station listener:** they load, and the remaining life: `warn` under
+  `CA_WARN_DAYS` (90) for the CA, and under `LISTENER_WARN_DAYS` (14) for the listener
+  certificate `serve` would issue now. That certificate is never valid past the CA's end;
+- **key directory key:** loads and is owner-only, when set;
+- **mailcow IMAP, SMTP and API**, each when configured, with a login that changes nothing.
+  SMTP logs in and quits without sending. The API is asked for mailcow's version. IMAP connects
+  and logs out. Dovecot's master login always acts for a mailbox, so the login itself is tried
+  only with `--imap-mailbox` (any existing mailbox); without it the line is a `warn`.
+
+The output names no secret, mailbox address or relay login, and leaves out mailcow's reply
+texts: it prints only codes, stages, paths and setting names.
 
 ## HTTP
 
