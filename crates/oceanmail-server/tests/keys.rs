@@ -556,3 +556,86 @@ async fn call_sign(pool: &PgPool, id: Uuid) -> String {
         .await
         .unwrap()
 }
+
+/// Server #149, Codex on PR 155: a restore can leave a revocation, or no
+/// record, as the newest one while Stations hold a key signed after it. With
+/// a floor, `keys revoke` withdraws it anyway; without one it still refuses.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_floor_revokes_a_key_the_restore_forgot(pool: PgPool) {
+    let f = fixture();
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let (_, other) = station(&pool, &f.ca, "kx9zz").await;
+    submit(&app, cert, [1; 32]).await;
+    store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    // Serial 3, a replacement key, was signed after the dump and is lost.
+    assert!(matches!(
+        store::revoke(&pool, &f.signer, "wdx1234", now).await,
+        Err(KeysError::NothingToRevoke)
+    ));
+    let r = store::revoke_at_least(&pool, &f.signer, "wdx1234", now, Some(4))
+        .await
+        .unwrap();
+    assert_eq!((r.kind, r.serial), (RecordKind::Revocation, 4));
+
+    // A Station whose records were all lost.
+    assert!(matches!(
+        store::revoke(&pool, &f.signer, "kx9zz", now).await,
+        Err(KeysError::NothingToRevoke)
+    ));
+    let r = store::revoke_at_least(&pool, &f.signer, "kx9zz", now, Some(2))
+        .await
+        .unwrap();
+    assert_eq!((r.kind, r.serial), (RecordKind::Revocation, 2));
+    let records = read_directory(&app, other, f.signer.public_key()).await;
+    assert!(records.iter().all(|r| r.kind == RecordKind::Revocation));
+    assert_eq!(records.len(), 2);
+}
+
+/// Codex on PR 155: a floor cannot use up the serial range, so a Station's
+/// key can always be replaced or revoked afterwards.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_floor_cannot_use_up_the_serials(pool: PgPool) {
+    let f = fixture();
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let now = OffsetDateTime::now_utc();
+    let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
+    submit(&app, cert, [1; 32]).await;
+    for n in [store::MAX_MIN_SERIAL + 1, i64::MAX] {
+        assert!(matches!(
+            store::sign_at_least(&pool, &f.signer, "wdx1234", now, Some(n)).await,
+            Err(KeysError::MinSerialTooHigh)
+        ));
+    }
+    assert_eq!(store::pending(&pool).await.unwrap().len(), 1);
+
+    // The highest floor still leaves room to renew and revoke.
+    let s = store::sign_at_least(
+        &pool,
+        &f.signer,
+        "wdx1234",
+        now,
+        Some(store::MAX_MIN_SERIAL),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.serial, store::MAX_MIN_SERIAL);
+    let s = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!(s.serial, store::MAX_MIN_SERIAL + 1);
+    let r = store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    assert_eq!(r.serial, store::MAX_MIN_SERIAL + 2);
+    let records = read_directory(&app, cert, f.signer.public_key()).await;
+    assert_eq!(records[0].serial, store::MAX_MIN_SERIAL + 2);
+}

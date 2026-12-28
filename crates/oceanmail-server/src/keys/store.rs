@@ -34,6 +34,10 @@ pub enum KeysError {
     NothingToRevoke,
     #[error("--min-serial must be above the newest stored serial, {stored}")]
     MinSerialTooLow { stored: i64 },
+    #[error("--min-serial is at most {MAX_MIN_SERIAL}")]
+    MinSerialTooHigh,
+    #[error("the station's key serials are used up ({MAX_SERIAL})")]
+    SerialsExhausted,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -161,6 +165,15 @@ pub struct Signed {
     pub rotated: bool,
 }
 
+/// The highest serial the Server signs: 2^53 - 1, the largest integer every
+/// JSON reader holds exactly, IEEE doubles included.
+pub const MAX_SERIAL: i64 = (1 << 53) - 1;
+
+/// The highest `--min-serial`: 2^52. A floor leaves at least 2^52 - 1 serials
+/// above it, so even a mistyped one cannot use up a Station's serials and
+/// leave its key impossible to replace or revoke (server #149).
+pub const MAX_MIN_SERIAL: i64 = 1 << 52;
+
 /// The serial of the next record after `stored` (0 if none). `min_serial` is
 /// the operator's floor after a restore (#149, BACKUP_RESTORE.md section 4): a
 /// record signed after the dump is gone from the database, but Stations may
@@ -168,9 +181,13 @@ pub struct Signed {
 /// `stored`, so a mistyped one is refused, not ignored. Returns the serial and,
 /// when the floor raised it, the serial it would otherwise have had.
 fn next_serial(stored: i64, min_serial: Option<i64>) -> Result<(i64, Option<i64>), KeysError> {
-    let next = stored + 1;
+    let next = stored
+        .checked_add(1)
+        .filter(|n| *n <= MAX_SERIAL)
+        .ok_or(KeysError::SerialsExhausted)?;
     match min_serial {
         None => Ok((next, None)),
+        Some(n) if n > MAX_MIN_SERIAL => Err(KeysError::MinSerialTooHigh),
         Some(n) if n <= stored => Err(KeysError::MinSerialTooLow { stored }),
         Some(n) if n == next => Ok((n, None)),
         Some(n) => Ok((n, Some(next))),
@@ -352,7 +369,8 @@ pub async fn revoke(
 }
 
 /// [`revoke`], with the serial at least `min_serial` (server #149). The floor
-/// must be above the newest stored serial, or nothing is signed.
+/// must be above the newest stored serial, or nothing is signed. With a floor,
+/// the newest stored record may also be a revocation, or missing.
 pub async fn revoke_at_least(
     db: &PgPool,
     signer: &DirectorySigner,
@@ -377,9 +395,13 @@ pub async fn revoke_at_least(
     .bind(station_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (serial, raised_from) = match latest {
-        Some((stored, kind)) if kind == "key" => next_serial(stored, min_serial)?,
-        _ => return Err(KeysError::NothingToRevoke),
+    // Without a floor only a current key can be revoked. With one (after a
+    // restore) the database may have lost the key that Stations hold, above
+    // a restored revocation or with no record at all, so revoke anyway.
+    let (serial, raised_from) = match (latest, min_serial) {
+        (Some((stored, kind)), None) if kind == "key" => next_serial(stored, None)?,
+        (_, None) => return Err(KeysError::NothingToRevoke),
+        (latest, floor) => next_serial(latest.map_or(0, |l| l.0), floor)?,
     };
     sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
         .bind(station_id)
@@ -438,4 +460,40 @@ pub async fn directory(db: &PgPool) -> Result<Vec<SignedRecord>, sqlx::Error> {
         .into_iter()
         .map(|(record, signature, key_id)| SignedRecord::from_parts(&record, &signature, &key_id))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_serial_counts_up_and_honours_the_floor() {
+        assert_eq!(next_serial(0, None).unwrap(), (1, None));
+        assert_eq!(next_serial(4, None).unwrap(), (5, None));
+        assert_eq!(next_serial(4, Some(5)).unwrap(), (5, None));
+        assert_eq!(next_serial(4, Some(9)).unwrap(), (9, Some(5)));
+        assert!(matches!(
+            next_serial(4, Some(4)),
+            Err(KeysError::MinSerialTooLow { stored: 4 })
+        ));
+        assert_eq!(
+            next_serial(4, Some(MAX_MIN_SERIAL)).unwrap(),
+            (MAX_MIN_SERIAL, Some(5))
+        );
+        assert!(matches!(
+            next_serial(4, Some(MAX_MIN_SERIAL + 1)),
+            Err(KeysError::MinSerialTooHigh)
+        ));
+    }
+
+    #[test]
+    fn the_last_serial_is_an_error_not_an_overflow() {
+        assert_eq!(next_serial(MAX_SERIAL - 1, None).unwrap().0, MAX_SERIAL);
+        for stored in [MAX_SERIAL, i64::MAX] {
+            assert!(matches!(
+                next_serial(stored, None),
+                Err(KeysError::SerialsExhausted)
+            ));
+        }
+    }
 }

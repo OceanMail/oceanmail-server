@@ -134,8 +134,10 @@ The signing key is used only by these commands. The serving process never loads 
 | `oceanmail-server keys revoke CALL_SIGN [--min-serial N]` | Sign a revocation (ADR-016 §7) and drop any pending submission. After this only a new submission can be signed. |
 
 `--min-serial N` gives the new record a serial of at least N. It is for the first signing after a database
-restore (see [After a restore](#after-a-restore)). N must be above the newest stored serial, or the command
-refuses it and signs nothing. When N raises the serial, the audit event records the serial the record would
+restore (see [After a restore](#after-a-restore)). N must be above the newest stored serial and at most 2^52
+(4503599627370496), or the command refuses it and signs nothing. The cap leaves room for later records:
+the Server signs serials up to 2^53 - 1. With `--min-serial`, `keys revoke` also signs when the newest stored
+record is a revocation or there is none, because the database may have lost a key that Stations hold. When N raises the serial, the audit event records the serial the record would
 otherwise have had (`serial_raised_from`).
 
 Each step records an audit event (`keys.submitted`, `keys.record_signed`, `keys.record_revoked`)
