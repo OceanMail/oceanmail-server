@@ -252,6 +252,7 @@ Station                                   Server (Station listener, TLS 1.3)
 | `POST /v0/station/grant-events` | Station certificate | a crew join or departure notice (ADR-015) |
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 | `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
+| `POST /v0/station/exchange` | Station certificate, gateway version | the manifest exchange (below) |
 
 Every error answer on this listener has a body `{"error": "<text>", "code": "<code>"}`
 (gateway API 0.1, PROPOSED). Stations act on the status and the code, never on the text.
@@ -264,9 +265,34 @@ Every error answer on this listener has a body `{"error": "<text>", "code": "<co
 | `404`, `405` | `not_found`, `method_not_allowed` |
 | `409` | `conflict`, `not_due` (with `renewable_from`) |
 | `413` | `too_large` (with `limit_bytes`) |
-| `422` | `refused`, with a `reason`: `bad_call_sign`, `bad_csr`, `key_reused`, `bad_event`, `future_event`, `bad_key` |
+| `422` | `refused`, with a `reason`: `bad_call_sign`, `bad_csr`, `key_reused`, `bad_event`, `future_event`, `bad_key`, `cursor_expired` |
 | `429` | `rate_limited`, with a `Retry-After` header: the longest the Station may have to wait |
 | `503` | `unavailable` |
+
+### The manifest exchange (gateway API 0.1, PROPOSED in server PR #136)
+
+`POST /v0/station/exchange` with `OceanMail-Gateway-Version: 0.1` carries what a Station and the
+Wharf have to tell each other. One transaction takes the Station's entries, its acknowledgement
+and builds the answer.
+
+- **From the Station:** confirmations of stored mail, users' deletes and flag changes, radio
+  usage totals, and the relayed items it holds. Each entry gets its own result: `applied`,
+  `duplicate`, or `no_grant` for an account without an active grant on that Station. Usage is
+  still taken for 30 days after a grant ended, for a month the grant was active in, also when the
+  account has joined again since (`account_station_past_grants`). Of the reports on a relayed item
+  the latest by the Station's time holds. `applied` means the Wharf has the entry. Nothing acts on the entries yet, and receipts are not checked.
+- **To the Station:** entries are numbered per Station in `gateway_log` and wait for its
+  acknowledgement (`ack_cursor`), at most 30 days after they were first sent. A cursor from
+  before what is kept gets `422 cursor_expired`, and the Station begins again without one. An
+  answer has at most 500 entries, and `more` when others wait.
+- **Repeats:** the same `exchange_id` gets the same bytes for 24 hours. With another request it
+  is `409 conflict`.
+- **Directory:** its version is the number of key records. A Station with another version is told
+  to read the whole directory.
+
+Not implemented, each waiting for a decision: `available` entries (the format of the sealed
+summary), `limits` (Harbormaster), signed directory deltas, and pushing and pulling items.
+`gateway::log::notify` records a sender's status notice, and nothing calls it yet.
 
 Not implemented: Station key records (ADR-016, waits on
 oceanmail-project #36), and the channel that carries mail items over this listener. That
