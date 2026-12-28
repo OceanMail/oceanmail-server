@@ -7,6 +7,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ## [Unreleased]
 
 ### Added
+- `oceanmail-server home depart ACCOUNT CALL_SIGN` (#161): an operator ends a grant the same way as the holder's own departure (the queue at that Station is cancelled), for example after a restore brings back a grant that ended after the dump. It refuses an unknown account, an unknown Station, or a grant that has already ended. Audit `home` / `grant.departed_by_operator`. BACKUP_RESTORE.md section 4 names it.
 - Route tables checked against the code (#152): `scripts/check-docs.py`, which CI runs, fails when a path given to `.route(...)` in crate sources is missing from the route tables in `docs/ARCHITECTURE.md`, or a path in those tables is not served. ARCHITECTURE.md now lists `PUT /v0/station/keys/sealing` and `GET /v0/station/key-directory`, no longer calls Station key records unimplemented, and says the mailcow Sent copy is decided (ADR-029 decision 16.3) and not built.
 - Gateway API 0.1, the manifest exchange (#148, PROPOSED spec): `POST /v0/station/exchange` takes a Station's confirmations, deletes, flags, usage and relay entries, each with its own result, and hands out what waits for the Station, with acknowledgement by cursor, pages of 500 and replay by `exchange_id` (migration `0024`). `available`, `limits` and directory deltas stay empty until what they need is decided. Nothing acts on the reported entries or records notices yet.
 

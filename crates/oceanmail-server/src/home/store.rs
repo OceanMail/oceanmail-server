@@ -48,6 +48,8 @@ impl EventKind {
 pub enum HomeError {
     #[error("no such station")]
     NoStation,
+    #[error("no such account")]
+    NoAccount,
     #[error("no grant for this account on that station")]
     NoGrant,
     #[error("too many unconfirmed join notices from this station")]
@@ -532,6 +534,33 @@ pub async fn holder_depart(
     account_id: Uuid,
     call_sign: &str,
 ) -> Result<(), HomeError> {
+    depart_now(db, account_id, call_sign, "grant.departed_by_holder").await
+}
+
+/// An operator ends an account's grant on a Station (server #161), for
+/// example after a restore brought back a grant that had ended after the
+/// dump. The same path as [`holder_depart`]: the grant ends at once and the
+/// mail queued for the account at that Station is cancelled. A disabled
+/// account can be departed too.
+pub async fn operator_depart(db: &PgPool, account: &str, call_sign: &str) -> Result<(), HomeError> {
+    let Ok(name) = AccountName::for_lookup(account) else {
+        return Err(HomeError::NoAccount);
+    };
+    let account_id: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE name = $1")
+        .bind(name.as_str())
+        .fetch_optional(db)
+        .await?
+        .ok_or(HomeError::NoAccount)?;
+    depart_now(db, account_id, call_sign, "grant.departed_by_operator").await
+}
+
+/// End a grant that has not ended yet, now, and audit it as `action`.
+async fn depart_now(
+    db: &PgPool,
+    account_id: Uuid,
+    call_sign: &str,
+    action: &str,
+) -> Result<(), HomeError> {
     let mut tx = db.begin().await?;
     let station_id = station_id(&mut tx, call_sign).await?;
     // Before the grant, as `station_event` does: `depart` adds a row that
@@ -555,7 +584,7 @@ pub async fn holder_depart(
     audit::record(
         &mut *tx,
         "home",
-        "grant.departed_by_holder",
+        action,
         Some(&account_id.to_string()),
         serde_json::json!({ "station_id": station_id }),
     )
