@@ -32,6 +32,12 @@ pub enum KeysError {
     NoCertificate,
     #[error("station has no key record to revoke")]
     NothingToRevoke,
+    #[error("--min-serial must be above the newest stored serial, {stored}")]
+    MinSerialTooLow { stored: i64 },
+    #[error("--min-serial is at most {MAX_MIN_SERIAL}")]
+    MinSerialTooHigh,
+    #[error("the station's key serials are used up ({MAX_SERIAL})")]
+    SerialsExhausted,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -159,6 +165,43 @@ pub struct Signed {
     pub rotated: bool,
 }
 
+/// The highest serial the Server signs: 2^53 - 1, the largest integer every
+/// JSON reader holds exactly, IEEE doubles included.
+pub const MAX_SERIAL: i64 = (1 << 53) - 1;
+
+/// The highest `--min-serial`: 2^52. A floor leaves at least 2^52 - 1 serials
+/// above it, so even a mistyped one cannot use up a Station's serials and
+/// leave its key impossible to replace or revoke (server #149).
+pub const MAX_MIN_SERIAL: i64 = 1 << 52;
+
+/// The serial of the next record after `stored` (0 if none). `min_serial` is
+/// the operator's floor after a restore (#149, BACKUP_RESTORE.md section 4): a
+/// record signed after the dump is gone from the database, but Stations may
+/// hold it, so its serial must not be issued again. The floor must be above
+/// `stored`, so a mistyped one is refused, not ignored. Returns the serial and,
+/// when the floor raised it, the serial it would otherwise have had.
+fn next_serial(stored: i64, min_serial: Option<i64>) -> Result<(i64, Option<i64>), KeysError> {
+    let next = stored
+        .checked_add(1)
+        .filter(|n| *n <= MAX_SERIAL)
+        .ok_or(KeysError::SerialsExhausted)?;
+    match min_serial {
+        None => Ok((next, None)),
+        Some(n) if n > MAX_MIN_SERIAL => Err(KeysError::MinSerialTooHigh),
+        Some(n) if n <= stored => Err(KeysError::MinSerialTooLow { stored }),
+        Some(n) if n == next => Ok((n, None)),
+        Some(n) => Ok((n, Some(next))),
+    }
+}
+
+/// The audit details of a signed record, with the floor's effect if it had one.
+fn serial_details(mut details: serde_json::Value, raised_from: Option<i64>) -> serde_json::Value {
+    if let Some(from) = raised_from {
+        details["serial_raised_from"] = from.into();
+    }
+    details
+}
+
 /// Lock the Station row and return its id and the latest record's serial,
 /// kind and sealing key.
 async fn lock_station(
@@ -225,10 +268,23 @@ pub async fn sign(
     call_sign: &str,
     now: OffsetDateTime,
 ) -> Result<Signed, KeysError> {
+    sign_at_least(db, signer, call_sign, now, None).await
+}
+
+/// [`sign`], with the serial at least `min_serial` (server #149). The floor
+/// must be above the newest stored serial, or nothing is signed.
+pub async fn sign_at_least(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+    min_serial: Option<i64>,
+) -> Result<Signed, KeysError> {
     let call_sign = station_name(call_sign)?;
     let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
     let mut tx = db.begin().await?;
     let (station_id, latest) = lock_station(&mut tx, &call_sign).await?;
+    let (serial, raised_from) = next_serial(latest.as_ref().map_or(0, |l| l.0), min_serial)?;
 
     let submitted: Option<(String, Vec<u8>)> = sqlx::query_as(
         "DELETE FROM station_key_submissions WHERE station_id = $1 RETURNING alg, public_key",
@@ -256,7 +312,6 @@ pub async fn sign(
     let not_after = (now + Duration::days(KEY_RECORD_DAYS))
         .min(cert_not_after.replace_nanosecond(0).expect("valid"));
 
-    let serial = latest.as_ref().map_or(0, |l| l.0) + 1;
     let key_id = sealing_key_id(&pk);
     let record = KeyRecord {
         format: RECORD_FORMAT.into(),
@@ -282,9 +337,12 @@ pub async fn sign(
         "keys",
         "keys.record_signed",
         Some(&station_id.to_string()),
-        serde_json::json!({
-            "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
-        }),
+        serial_details(
+            serde_json::json!({
+                "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
+            }),
+            raised_from,
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -307,6 +365,19 @@ pub async fn revoke(
     call_sign: &str,
     now: OffsetDateTime,
 ) -> Result<Signed, KeysError> {
+    revoke_at_least(db, signer, call_sign, now, None).await
+}
+
+/// [`revoke`], with the serial at least `min_serial` (server #149). The floor
+/// must be above the newest stored serial, or nothing is signed. With a floor,
+/// the newest stored record may also be a revocation, or missing.
+pub async fn revoke_at_least(
+    db: &PgPool,
+    signer: &DirectorySigner,
+    call_sign: &str,
+    now: OffsetDateTime,
+    min_serial: Option<i64>,
+) -> Result<Signed, KeysError> {
     let call_sign = station_name(call_sign)?;
     let now = now.replace_nanosecond(0).expect("0 is a valid nanosecond");
     let mut tx = db.begin().await?;
@@ -324,9 +395,13 @@ pub async fn revoke(
     .bind(station_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let serial = match latest {
-        Some((serial, kind)) if kind == "key" => serial + 1,
-        _ => return Err(KeysError::NothingToRevoke),
+    // Without a floor only a current key can be revoked. With one (after a
+    // restore) the database may have lost the key that Stations hold, above
+    // a restored revocation or with no record at all, so revoke anyway.
+    let (serial, raised_from) = match (latest, min_serial) {
+        (Some((stored, kind)), None) if kind == "key" => next_serial(stored, None)?,
+        (_, None) => return Err(KeysError::NothingToRevoke),
+        (latest, floor) => next_serial(latest.map_or(0, |l| l.0), floor)?,
     };
     sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
         .bind(station_id)
@@ -353,7 +428,10 @@ pub async fn revoke(
         "keys",
         "keys.record_revoked",
         Some(&station_id.to_string()),
-        serde_json::json!({ "call_sign": call_sign, "serial": serial }),
+        serial_details(
+            serde_json::json!({ "call_sign": call_sign, "serial": serial }),
+            raised_from,
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -382,4 +460,40 @@ pub async fn directory(db: &PgPool) -> Result<Vec<SignedRecord>, sqlx::Error> {
         .into_iter()
         .map(|(record, signature, key_id)| SignedRecord::from_parts(&record, &signature, &key_id))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_serial_counts_up_and_honours_the_floor() {
+        assert_eq!(next_serial(0, None).unwrap(), (1, None));
+        assert_eq!(next_serial(4, None).unwrap(), (5, None));
+        assert_eq!(next_serial(4, Some(5)).unwrap(), (5, None));
+        assert_eq!(next_serial(4, Some(9)).unwrap(), (9, Some(5)));
+        assert!(matches!(
+            next_serial(4, Some(4)),
+            Err(KeysError::MinSerialTooLow { stored: 4 })
+        ));
+        assert_eq!(
+            next_serial(4, Some(MAX_MIN_SERIAL)).unwrap(),
+            (MAX_MIN_SERIAL, Some(5))
+        );
+        assert!(matches!(
+            next_serial(4, Some(MAX_MIN_SERIAL + 1)),
+            Err(KeysError::MinSerialTooHigh)
+        ));
+    }
+
+    #[test]
+    fn the_last_serial_is_an_error_not_an_overflow() {
+        assert_eq!(next_serial(MAX_SERIAL - 1, None).unwrap().0, MAX_SERIAL);
+        for stored in [MAX_SERIAL, i64::MAX] {
+            assert!(matches!(
+                next_serial(stored, None),
+                Err(KeysError::SerialsExhausted)
+            ));
+        }
+    }
 }

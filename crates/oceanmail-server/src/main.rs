@@ -45,8 +45,8 @@ const USAGE: &str = "usage:
   oceanmail-server key-directory init
   oceanmail-server key-directory show
   oceanmail-server keys pending
-  oceanmail-server keys sign CALL_SIGN
-  oceanmail-server keys revoke CALL_SIGN
+  oceanmail-server keys sign CALL_SIGN [--min-serial N]
+  oceanmail-server keys revoke CALL_SIGN [--min-serial N]
   oceanmail-server outbound held [--show-addresses]
   oceanmail-server outbound release [--unknown] MESSAGE_ID
   oceanmail-server outbound give-up MESSAGE_ID";
@@ -161,17 +161,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        ["keys", "sign", call_sign] => {
+        ["keys", action @ ("sign" | "revoke"), call_sign, rest @ ..] => {
+            let min_serial = match rest {
+                [] => None,
+                ["--min-serial", n] => Some(
+                    n.parse::<i64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--min-serial takes a positive whole number")?,
+                ),
+                _ => return Err(USAGE.into()),
+            };
             let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
             let now = time::OffsetDateTime::now_utc();
-            let s = keys::store::sign(&pool, &signer, call_sign, now).await?;
-            println!("{}", serde_json::to_string(&s)?);
-            Ok(())
-        }
-        ["keys", "revoke", call_sign] => {
-            let signer = DirectorySigner::load(key_directory_dir(&config)?)?;
-            let now = time::OffsetDateTime::now_utc();
-            let s = keys::store::revoke(&pool, &signer, call_sign, now).await?;
+            let s = if *action == "sign" {
+                keys::store::sign_at_least(&pool, &signer, call_sign, now, min_serial).await?
+            } else {
+                keys::store::revoke_at_least(&pool, &signer, call_sign, now, min_serial).await?
+            };
             println!("{}", serde_json::to_string(&s)?);
             Ok(())
         }
