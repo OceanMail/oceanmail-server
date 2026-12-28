@@ -7,8 +7,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::record::{
-    self, KEY_RECORD_DAYS, KeyRecord, RECORD_FORMAT, RECORD_VERSION, RecordKind, SEALING_ALG,
-    SealingKey, SignedRecord, sealing_key_id,
+    self, KEY_RECORD_DAYS, KeyRecord, RECORD_FORMAT, RECORD_VERSION, RECORD_VERSION_2, RecordKind,
+    SEALING_ALG, SIGNING_ALG, SealingKey, SignedRecord, SigningFields, SigningKey, sealing_key_id,
+    signing_key_id,
 };
 use super::signer::DirectorySigner;
 use crate::accounts::names::NameError;
@@ -26,6 +27,8 @@ pub enum KeysError {
     StationDisabled,
     #[error("sealing key is invalid: {0}")]
     BadKey(&'static str),
+    #[error("signing key is invalid: {0}")]
+    BadSigningKey(&'static str),
     #[error("nothing to sign: no submitted sealing key and no current key record")]
     NothingToSign,
     #[error("station has no valid client certificate")]
@@ -52,26 +55,45 @@ pub enum Submitted {
     Current,
 }
 
-/// Store a Station's sealing public key for signing. Replaces any earlier
-/// pending submission of the same Station.
+/// A raw 32-byte public key from base64url, not all zero.
+fn public_key(b64: &str, what: &str) -> Result<Vec<u8>, &'static str> {
+    let pk = record::unb64(b64).ok_or("public_key is not base64url without padding")?;
+    if pk.len() != 32 {
+        return Err(if what == SEALING_ALG {
+            "an x25519 public key is 32 bytes"
+        } else {
+            "an ed25519 public key is 32 bytes"
+        });
+    }
+    if pk.iter().all(|b| *b == 0) {
+        return Err("all-zero public key");
+    }
+    Ok(pk)
+}
+
+/// Store a Station's sealing public key, and with it its Ed25519 signing
+/// key if given (`signing` is the algorithm and the base64url key), for
+/// signing. Replaces any earlier pending submission of the same Station.
 pub async fn submit(
     db: &PgPool,
     station_id: Uuid,
     alg: &str,
     public_key_b64: &str,
+    signing: Option<(&str, &str)>,
 ) -> Result<Submitted, KeysError> {
     if alg != SEALING_ALG {
         return Err(KeysError::BadKey("unsupported algorithm; expected x25519"));
     }
-    let pk = record::unb64(public_key_b64).ok_or(KeysError::BadKey(
-        "public_key is not base64url without padding",
-    ))?;
-    if pk.len() != 32 {
-        return Err(KeysError::BadKey("an x25519 public key is 32 bytes"));
-    }
-    if pk.iter().all(|b| *b == 0) {
-        return Err(KeysError::BadKey("all-zero public key"));
-    }
+    let pk = public_key(public_key_b64, SEALING_ALG).map_err(KeysError::BadKey)?;
+    let sk = match signing {
+        None => None,
+        Some((alg, _)) if alg != SIGNING_ALG => {
+            return Err(KeysError::BadSigningKey(
+                "unsupported algorithm; expected ed25519",
+            ));
+        }
+        Some((_, b64)) => Some(public_key(b64, SIGNING_ALG).map_err(KeysError::BadSigningKey)?),
+    };
 
     let mut tx = db.begin().await?;
     // The same Station row lock as `sign` and `revoke` (Forgejo server #27):
@@ -86,14 +108,20 @@ pub async fn submit(
     if station.is_none() {
         return Err(KeysError::NoStation);
     }
-    let latest: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT kind, sealing_key FROM station_key_records \
+    /// Kind, sealing key and signing key of the newest record.
+    type Published = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+    let latest: Option<Published> = sqlx::query_as(
+        "SELECT kind, sealing_key, signing_key FROM station_key_records \
          WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
     )
     .bind(station_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if matches!(&latest, Some((kind, Some(current))) if kind == "key" && *current == pk) {
+    // Current only if both keys are the ones published: a new signing key, or
+    // none where the record has one, is a new submission.
+    if matches!(&latest, Some((kind, Some(current), signing))
+        if kind == "key" && *current == pk && *signing == sk)
+    {
         sqlx::query("DELETE FROM station_key_submissions WHERE station_id = $1")
             .bind(station_id)
             .execute(&mut *tx)
@@ -102,13 +130,18 @@ pub async fn submit(
         return Ok(Submitted::Current);
     }
     sqlx::query(
-        "INSERT INTO station_key_submissions (station_id, alg, public_key) VALUES ($1, $2, $3) \
+        "INSERT INTO station_key_submissions \
+           (station_id, alg, public_key, signing_alg, signing_key) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (station_id) DO UPDATE \
-         SET alg = EXCLUDED.alg, public_key = EXCLUDED.public_key, submitted_at = now()",
+         SET alg = EXCLUDED.alg, public_key = EXCLUDED.public_key, \
+             signing_alg = EXCLUDED.signing_alg, signing_key = EXCLUDED.signing_key, \
+             submitted_at = now()",
     )
     .bind(station_id)
     .bind(alg)
     .bind(&pk)
+    .bind(sk.as_ref().map(|_| SIGNING_ALG))
+    .bind(sk.as_deref())
     .execute(&mut *tx)
     .await?;
     audit::record(
@@ -116,7 +149,11 @@ pub async fn submit(
         "keys",
         "keys.submitted",
         Some(&station_id.to_string()),
-        serde_json::json!({ "alg": alg, "key_id": sealing_key_id(&pk) }),
+        serde_json::json!({
+            "alg": alg,
+            "key_id": sealing_key_id(&pk),
+            "signing_key_id": sk.as_deref().map(signing_key_id),
+        }),
     )
     .await?;
     tx.commit().await?;
@@ -128,14 +165,18 @@ pub struct PendingKey {
     pub call_sign: String,
     pub alg: String,
     pub key_id: String,
+    /// The submitted signing key's id; with it, `keys sign` signs a v2 record.
+    pub signing_key_id: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub submitted_at: OffsetDateTime,
 }
 
 /// Operator view of submissions waiting to be signed.
 pub async fn pending(db: &PgPool) -> Result<Vec<PendingKey>, sqlx::Error> {
-    let rows: Vec<(String, String, Vec<u8>, OffsetDateTime)> = sqlx::query_as(
-        "SELECT s.call_sign, k.alg, k.public_key, k.submitted_at \
+    /// Call sign, sealing alg and key, signing key, and when.
+    type Row = (String, String, Vec<u8>, Option<Vec<u8>>, OffsetDateTime);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT s.call_sign, k.alg, k.public_key, k.signing_key, k.submitted_at \
          FROM station_key_submissions k JOIN stations s ON s.id = k.station_id \
          ORDER BY k.submitted_at",
     )
@@ -143,10 +184,11 @@ pub async fn pending(db: &PgPool) -> Result<Vec<PendingKey>, sqlx::Error> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(call_sign, alg, pk, submitted_at)| PendingKey {
+        .map(|(call_sign, alg, pk, sk, submitted_at)| PendingKey {
             call_sign,
             alg,
             key_id: sealing_key_id(&pk),
+            signing_key_id: sk.as_deref().map(signing_key_id),
             submitted_at,
         })
         .collect())
@@ -157,7 +199,10 @@ pub struct Signed {
     pub call_sign: String,
     pub serial: i64,
     pub kind: RecordKind,
+    /// Record version: 2 when it carries a signing key, otherwise 1.
+    pub v: u32,
     pub key_id: Option<String>,
+    pub signing_key_id: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub not_after: Option<OffsetDateTime>,
     /// Whether a new submission was signed (rotation) rather than the current
@@ -202,12 +247,15 @@ fn serial_details(mut details: serde_json::Value, raised_from: Option<i64>) -> s
     details
 }
 
-/// Lock the Station row and return its id and the latest record's serial,
-/// kind and sealing key.
+/// The newest stored record of a Station: serial, kind, sealing key and
+/// signing key.
+type Latest = (i64, String, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Lock the Station row and return its id and the latest record.
 async fn lock_station(
     tx: &mut sqlx::PgConnection,
     call_sign: &str,
-) -> Result<(Uuid, Option<(i64, String, Option<Vec<u8>>)>), KeysError> {
+) -> Result<(Uuid, Option<Latest>), KeysError> {
     let row: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, disabled_at IS NOT NULL FROM stations WHERE call_sign = $1 FOR UPDATE",
     )
@@ -219,7 +267,7 @@ async fn lock_station(
         return Err(KeysError::StationDisabled);
     }
     let latest = sqlx::query_as(
-        "SELECT serial, kind, sealing_key FROM station_key_records \
+        "SELECT serial, kind, sealing_key, signing_key FROM station_key_records \
          WHERE station_id = $1 ORDER BY serial DESC LIMIT 1",
     )
     .bind(station_id)
@@ -233,6 +281,7 @@ async fn insert_record(
     station_id: Uuid,
     record: &KeyRecord,
     sealing_key: Option<&[u8]>,
+    signing_key: Option<&[u8]>,
     signer: &DirectorySigner,
 ) -> Result<(), KeysError> {
     let bytes = serde_json::to_vec(record).expect("key record serializes");
@@ -240,8 +289,8 @@ async fn insert_record(
     sqlx::query(
         "INSERT INTO station_key_records \
            (station_id, serial, kind, sealing_alg, sealing_key, key_id, not_after, \
-            record, signature, directory_key_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            record, signature, directory_key_id, v, signing_key, signing_key_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(station_id)
     .bind(record.serial)
@@ -253,14 +302,18 @@ async fn insert_record(
     .bind(&bytes)
     .bind(&signature)
     .bind(&record.directory_key_id)
+    .bind(record.v as i32)
+    .bind(signing_key)
+    .bind(signing_key.map(signing_key_id))
     .execute(&mut *tx)
     .await?;
     Ok(())
 }
 
 /// Sign a key record for `call_sign`: the pending submission if there is one
-/// (rotation), otherwise the current key again with a fresh validity
-/// (renewal). The record names the Station's newest valid client certificate
+/// (rotation), otherwise the current keys again with a fresh validity
+/// (renewal). With a signing key the record is v2, without one v1, so a v1
+/// record stays v1 until the Station submits a signing key. The record names the Station's newest valid client certificate
 /// and never outlives it.
 pub async fn sign(
     db: &PgPool,
@@ -286,16 +339,19 @@ pub async fn sign_at_least(
     let (station_id, latest) = lock_station(&mut tx, &call_sign).await?;
     let (serial, raised_from) = next_serial(latest.as_ref().map_or(0, |l| l.0), min_serial)?;
 
-    let submitted: Option<(String, Vec<u8>)> = sqlx::query_as(
-        "DELETE FROM station_key_submissions WHERE station_id = $1 RETURNING alg, public_key",
+    let submitted: Option<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "DELETE FROM station_key_submissions WHERE station_id = $1 \
+         RETURNING alg, public_key, signing_key",
     )
     .bind(station_id)
     .fetch_optional(&mut *tx)
     .await?;
     let rotated = submitted.is_some();
-    let (alg, pk) = match (submitted, &latest) {
+    let (alg, pk, sk) = match (submitted, &latest) {
         (Some(s), _) => s,
-        (None, Some((_, kind, Some(pk)))) if kind == "key" => (SEALING_ALG.to_owned(), pk.clone()),
+        (None, Some((_, kind, Some(pk), sk))) if kind == "key" => {
+            (SEALING_ALG.to_owned(), pk.clone(), sk.clone())
+        }
         _ => return Err(KeysError::NothingToSign),
     };
 
@@ -313,9 +369,23 @@ pub async fn sign_at_least(
         .min(cert_not_after.replace_nanosecond(0).expect("valid"));
 
     let key_id = sealing_key_id(&pk);
+    let sk_id = sk.as_deref().map(signing_key_id);
+    let (v, signing) = match &sk {
+        None => (RECORD_VERSION, None),
+        Some(sk) => (
+            RECORD_VERSION_2,
+            Some(SigningFields {
+                signing_key_id: sk_id.clone(),
+                signing_key: Some(SigningKey {
+                    alg: SIGNING_ALG.into(),
+                    public_key: record::b64(sk),
+                }),
+            }),
+        ),
+    };
     let record = KeyRecord {
         format: RECORD_FORMAT.into(),
-        v: RECORD_VERSION,
+        v,
         kind: RecordKind::Key,
         call_sign: call_sign.clone(),
         serial,
@@ -324,6 +394,7 @@ pub async fn sign_at_least(
             alg,
             public_key: record::b64(&pk),
         }),
+        signing,
         tls_cert_sha256: Some(hex(&cert_sha256)),
         ocp_link_key: None,
         issued_at: now,
@@ -331,7 +402,15 @@ pub async fn sign_at_least(
         not_after: Some(not_after),
         directory_key_id: signer.key_id(),
     };
-    insert_record(&mut tx, station_id, &record, Some(&pk), signer).await?;
+    insert_record(
+        &mut tx,
+        station_id,
+        &record,
+        Some(&pk),
+        sk.as_deref(),
+        signer,
+    )
+    .await?;
     audit::record(
         &mut *tx,
         "keys",
@@ -339,7 +418,8 @@ pub async fn sign_at_least(
         Some(&station_id.to_string()),
         serial_details(
             serde_json::json!({
-                "call_sign": call_sign, "serial": serial, "key_id": key_id, "rotated": rotated,
+                "call_sign": call_sign, "serial": serial, "v": v, "key_id": key_id,
+                "signing_key_id": sk_id, "rotated": rotated,
             }),
             raised_from,
         ),
@@ -350,7 +430,9 @@ pub async fn sign_at_least(
         call_sign,
         serial,
         kind: RecordKind::Key,
+        v,
         key_id: Some(key_id),
+        signing_key_id: sk_id,
         not_after: Some(not_after),
         rotated,
     })
@@ -358,7 +440,8 @@ pub async fn sign_at_least(
 
 /// Sign a revocation record for `call_sign` (replaced, lost or compromised
 /// Station, ADR-016 §7) and drop any pending submission. A new key record
-/// needs a new submission after this.
+/// needs a new submission after this. A revocation is always v1, whatever the
+/// version of the record it withdraws, so every reader honours it.
 pub async fn revoke(
     db: &PgPool,
     signer: &DirectorySigner,
@@ -415,6 +498,7 @@ pub async fn revoke_at_least(
         serial,
         key_id: None,
         sealing_key: None,
+        signing: None,
         tls_cert_sha256: None,
         ocp_link_key: None,
         issued_at: now,
@@ -422,7 +506,7 @@ pub async fn revoke_at_least(
         not_after: None,
         directory_key_id: signer.key_id(),
     };
-    insert_record(&mut tx, station_id, &record, None, signer).await?;
+    insert_record(&mut tx, station_id, &record, None, None, signer).await?;
     audit::record(
         &mut *tx,
         "keys",
@@ -439,7 +523,9 @@ pub async fn revoke_at_least(
         call_sign,
         serial,
         kind: RecordKind::Revocation,
+        v: RECORD_VERSION,
         key_id: None,
+        signing_key_id: None,
         not_after: None,
         rotated: false,
     })

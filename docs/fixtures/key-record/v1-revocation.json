@@ -1,0 +1,25 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "A v1 revocation withdraws the v1 key below it.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "v1:key",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndrcnAiLCJzZXJpYWwiOjEsImtleV9pZCI6IjAyZDQ0OWEzMWZiYjI2N2M4ZjM1MmU5OTY4YTc5ZTNlIiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkUifSwidGxzX2NlcnRfc2hhMjU2IjoiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYWZ0ZXIiOiIyMDI4LTAxLTE1VDEyOjAwOjAwWiIsImRpcmVjdG9yeV9rZXlfaWQiOiJmZTgxMmMxMmYzYWI0Y2U2YWM1ZGI2OWFjMzUyZjkwNiJ9",
+        "signature": "lQj-v9VvTSWghSLF06nlMkB66Ag3fabddo_GVysKI9hqH5Pap7KNY3u0XmkpI2gzEqcKQcL2Kkb8b3bGs_-1AQ"
+      }
+    },
+    {
+      "expect": "v1:revocation",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6InJldm9jYXRpb24iLCJjYWxsX3NpZ24iOiJ3a3JwIiwic2VyaWFsIjoyLCJrZXlfaWQiOm51bGwsInNlYWxpbmdfa2V5IjpudWxsLCJ0bHNfY2VydF9zaGEyNTYiOm51bGwsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYWZ0ZXIiOm51bGwsImRpcmVjdG9yeV9rZXlfaWQiOiJmZTgxMmMxMmYzYWI0Y2U2YWM1ZGI2OWFjMzUyZjkwNiJ9",
+        "signature": "NsHd8zp942swesmVFeKmXcdPPUJccsZfd-ghcQGffpS3XWqF-RkqeK27fWNt2rgkGTE1_rASekXGfNrMncYMBA"
+      }
+    }
+  ]
+}

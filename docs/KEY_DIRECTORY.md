@@ -1,6 +1,7 @@
-# Station key directory — contract (v1, provisional)
+# Station key directory — contract (v1 and v2, provisional)
 
 Status: **provisional**. Implements [oceanmail-server #21](https://github.com/OceanMail/oceanmail-server/issues/21)
+and, for record v2, #163 ([ADR-022](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-022-sealed-object-cryptography-and-format.md) decision 4)
 on [ADR-016](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-016-station-keys-and-boat-to-boat-delivery.md) §2 and §7.
 It is built on ADR-027 (Server split: mailcow, the Wharf, web server and database), which is
 **PROPOSED** in [oceanmail-project PR #116](https://github.com/OceanMail/oceanmail-project/pull/116):
@@ -40,7 +41,7 @@ The signed bytes are UTF-8 JSON:
 
 | Field | Meaning |
 |---|---|
-| `format`, `v` | Always `oceanmail-station-key-record` and `1`. Readers refuse anything else. |
+| `format`, `v` | Always `oceanmail-station-key-record`, and `1` or `2` ([v2](#record-v2-the-station-signing-key)). Readers refuse anything else. |
 | `kind` | `key` publishes the Station's keys; `revocation` withdraws every lower serial of that Station. |
 | `call_sign` | The Station's Grid name (ADR-011), as registered. |
 | `serial` | Per Station, starts at 1 and only increases. It may skip numbers (after a restore, see below); it never repeats. |
@@ -55,13 +56,48 @@ The signed bytes are UTF-8 JSON:
 The sealing key algorithm is a working choice: ADR-016 selects no library or format. A later
 format is a new `v`.
 
+### Record v2: the Station signing key
+
+ADR-022 decision 4 publishes each Station's Ed25519 signing key in the same signed records as
+its X25519 encryption key. A sender's signature on an object is checked against it (the gateway
+API's push, `GATEWAY_API.md` 5.2). v2 is v1 plus two fields:
+
+```json
+{
+  "format": "oceanmail-station-key-record",
+  "v": 2,
+  "kind": "key",
+  "…": "every v1 field, with the same meaning",
+  "signing_key_id": "9a41…(32 hex)",
+  "signing_key": { "alg": "ed25519", "public_key": "(base64url, 32 bytes)" }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `signing_key_id` | First 16 bytes of SHA-256 of the raw signing public key, hex: the same derivation as `key_id`. `null` on a revocation. |
+| `signing_key` | The Station's Ed25519 public key: `ed25519`, 32 raw bytes, not all zero, base64url without padding. `null` on a revocation. |
+
+- `key_id` stays the id of the sealing key.
+- A v2 record always has both fields, `null` or not. A v1 record has neither: v1 is exactly as
+  before, and no field changes meaning.
+- A v2 `key` record must carry a signing key whose id matches. A v2 `revocation` has both
+  fields `null`, like the other key fields.
+- **The serial decides, not the version.** Per call sign a reader keeps the record with the
+  highest serial, v1 or v2. A v1 record with a higher serial replaces a v2 record, and its
+  Station then has no published signing key.
+- The Server signs a v2 record only when the Station has submitted a signing key, and signs
+  every revocation as v1, so a reader that knows only v1 still honours it. Readers accept a
+  v2 revocation all the same.
+
 ## Signature
 
 - The directory key is **Ed25519**. Its id is the first 16 bytes of SHA-256 of the raw 32-byte
   public key, hex.
 - The signature is Ed25519 over `"OceanMail station key record v1\0"` (32 bytes, the last a zero
   byte) followed by the record bytes exactly as served. The prefix keeps the key from signing
-  anything that could be read as something else.
+  anything that could be read as something else. v1 and v2 records use the same prefix; the
+  version is in the signed bytes.
 - Readers verify the signature over the bytes **before** parsing them, so no JSON
   canonicalization is involved. Never re-serialize a record to check it.
 
@@ -71,10 +107,13 @@ format is a new `v`.
    parse. Refuse the record on any failure, and refuse a `key` record whose `key_id` does not
    match its `sealing_key`. The shape is strict both ways: a `key` record must carry `key_id`,
    `sealing_key`, `tls_cert_sha256` and `not_after`, and a `revocation` must have all four
-   `null`. Refuse either kind otherwise.
+   `null`. Refuse either kind otherwise. For `v: 2`, also refuse a record without both
+   `signing_key_id` and `signing_key`, a `key` record whose signing key is not a valid
+   Ed25519 key (above) or whose `signing_key_id` does not match it, and a `revocation` with
+   either not `null`. For `v: 1`, refuse a record with either field.
 2. Keep, per call sign, the record with the **highest serial**. A lower serial never replaces a
-   higher one, whatever order records arrive in.
-3. That record gives a sealing key only if it is `kind: key` and `not_before <= now < not_after`.
+   higher one, whatever order records arrive in or which version either is.
+3. That record gives a sealing key (and, if v2, a signing key) only if it is `kind: key` and `not_before <= now < not_after`.
    Otherwise (revoked, expired, or no record) there is no valid key: seal to the Server only and
    let the Server deliver (ADR-016 §3). Never fall back to an older serial.
 4. Two verified records for one call sign with the **same serial but different bytes** mean the
@@ -95,17 +134,24 @@ Both are on the Station mutual-TLS listener and need a registered, unrevoked cli
 
 ### `PUT /v0/station/keys/sealing`
 
-Submit this Station's sealing public key for signing.
+Submit this Station's sealing public key for signing, and with it, optionally, its Ed25519
+signing public key (#163). With a signing key the next record is v2; without one it is v1.
 
 ```json
-{ "alg": "x25519", "public_key": "(base64url, 32 bytes)" }
+{
+  "alg": "x25519",
+  "public_key": "(base64url, 32 bytes)",
+  "signing_key": { "alg": "ed25519", "public_key": "(base64url, 32 bytes)" }
+}
 ```
 
 - `202 {"status": "pending"}`: stored for an operator to sign. It replaces an earlier pending
   submission from this Station.
-- `200 {"status": "current"}`: this key is already in the Station's newest record; any pending
-  submission is dropped.
-- `422`: unsupported `alg`, not base64url, wrong length, or all zeros.
+- `200 {"status": "current"}`: these keys are already in the Station's newest record; any pending
+  submission is dropped. Both must match: a submission without a signing key to a record with
+  one, or with another signing key, is a new submission (`202`).
+- `422` with `reason: bad_key`: an unsupported `alg`, a key that is not base64url, of the wrong
+  length, or all zeros, for either key.
 - `401` / `403`: no client certificate, or one that is not registered or is revoked.
 
 ### `GET /v0/station/key-directory`
@@ -129,9 +175,9 @@ The signing key is used only by these commands. The serving process never loads 
 |---|---|
 | `oceanmail-server key-directory init` | Create the Ed25519 signing key (`directory.key`, `0600`, in a `0700` directory). Refuses to overwrite one. Prints the key id and public key to provision on Stations. |
 | `oceanmail-server key-directory show` | Print the key id and public key again. |
-| `oceanmail-server keys pending` | List submitted sealing keys waiting to be signed. |
-| `oceanmail-server keys sign CALL_SIGN [--min-serial N]` | Sign the pending submission (**rotation**), or, if none is pending, re-sign the current key with a new validity (**renewal**). Needs an unrevoked, unexpired client certificate and a Station that is not disabled. |
-| `oceanmail-server keys revoke CALL_SIGN [--min-serial N]` | Sign a revocation (ADR-016 §7) and drop any pending submission. After this only a new submission can be signed. |
+| `oceanmail-server keys pending` | List submitted keys waiting to be signed, with `signing_key_id` when a signing key came with them. |
+| `oceanmail-server keys sign CALL_SIGN [--min-serial N]` | Sign the pending submission (**rotation**), or, if none is pending, re-sign the current keys with a new validity (**renewal**). The record is v2 when it carries a signing key and v1 otherwise, so a renewal of a v1 record stays v1 until the Station submits a signing key. Needs an unrevoked, unexpired client certificate and a Station that is not disabled. |
+| `oceanmail-server keys revoke CALL_SIGN [--min-serial N]` | Sign a revocation (ADR-016 §7), always as v1, and drop any pending submission. After this only a new submission can be signed. |
 
 `--min-serial N` gives the new record a serial of at least N. It is for the first signing after a database
 restore (see [After a restore](#after-a-restore)). N must be above the newest stored serial and at most 2^52
@@ -141,7 +187,8 @@ record is a revocation or there is none, because the database may have lost a ke
 otherwise have had (`serial_raised_from`).
 
 Each step records an audit event (`keys.submitted`, `keys.record_signed`, `keys.record_revoked`)
-with the call sign or Station id, serial and key id, never key material beyond the id.
+with the call sign or Station id, serial, key id and `signing_key_id` (`null` without one),
+and for a signed record its version `v`, never key material beyond the ids.
 
 Rotation and renewal:
 
@@ -164,6 +211,26 @@ So the first `keys sign` or `keys revoke` for each Station after a restore uses
 from a copy of `GET /v0/station/key-directory` saved after the dump, or from a Station's record
 cache. If neither is at hand, pick N well above the stored serial: gaps in serials are allowed,
 and only repeats are not.
+
+## Fixtures
+
+[fixtures/key-record/](fixtures/key-record/) holds 18 files for readers of v1 and v2. Each has
+the `directory_public_key` (base64url), the `call_sign`, a `now`, the `records` to check in
+order, each `{"signed", "expect"}` with `expect` one of `v1:key`, `v1:revocation`, `v2:key`,
+`v2:revocation` or `refused:<code>`, and `current`: the serial of the record that gives keys
+at `now` (rules 2 and 3), or `null`.
+
+| Fixture | Shows |
+|---|---|
+| `v1-key`, `v1-revocation`, `v2-key`, `v2-revocation`, `v1-revokes-v2` | accepted records and revocations |
+| `v1-then-v2`, `v2-then-v1` | the serial decides, not the version |
+| `v2-signing-alg`, `v2-signing-key-short`, `v2-signing-key-zero`, `v2-signing-key-encoding`, `v2-signing-key-id`, `v2-signing-key-null`, `v2-signing-key-id-missing`, `v2-without-signing-fields`, `v2-revocation-with-signing-key` | v2 records with a field wrong, `refused:format` |
+| `v1-with-signing-key`, `v3` | a v1 record with v2 fields, and an unknown version, `refused:format` |
+
+The keys are fixed test keys and Ed25519 signatures are deterministic, so the files are
+reproducible. Two tests in `keys/record/fixtures.rs` keep them honest: one checks the files are
+what the builders make (rewrite with `OCEANMAIL_WRITE_FIXTURES=1 cargo test -p oceanmail-server
+key_record`), and one runs every file from disk as a Station would.
 
 ## Open
 
