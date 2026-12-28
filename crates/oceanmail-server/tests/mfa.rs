@@ -39,7 +39,7 @@ async fn call(
 }
 
 fn secret_from_b32(b32: &str) -> Vec<u8> {
-    base32::decode(base32::Alphabet::Rfc4648 { padding: false }, b32).unwrap()
+    base32::RFC4648_NOPAD.decode(b32).unwrap()
 }
 
 fn code_at(secret: &[u8], step_offset: i64) -> String {

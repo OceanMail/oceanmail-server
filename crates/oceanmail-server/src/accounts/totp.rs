@@ -16,7 +16,7 @@ pub fn generate_secret() -> Result<[u8; 20], getrandom::Error> {
 }
 
 pub fn base32(secret: &[u8]) -> String {
-    base32::encode(base32::Alphabet::Rfc4648 { padding: false }, secret)
+    base32::RFC4648_NOPAD.encode(secret)
 }
 
 /// `otpauth://` URI for QR codes. `issuer` and `account` must be URL-safe
@@ -105,6 +105,25 @@ mod tests {
         assert_eq!(verify(&s, &code, now + 90, 0), None, "too late");
         assert_eq!(verify(&s, "12345", now, 0), None);
         assert_eq!(verify(&s, "abcdef", now, 0), None);
+    }
+
+    /// RFC 4648 section 10 vectors without padding, and the RFC 6238 secret
+    /// as authenticator apps show it: the text of an enrolment never changes
+    /// with the base32 crate (server #160).
+    #[test]
+    fn base32_text_is_pinned() {
+        for (data, text) in [
+            (&b""[..], ""),
+            (b"f", "MY"),
+            (b"fo", "MZXQ"),
+            (b"foo", "MZXW6"),
+            (b"foob", "MZXW6YQ"),
+            (b"fooba", "MZXW6YTB"),
+            (b"foobar", "MZXW6YTBOI"),
+            (b"12345678901234567890", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+        ] {
+            assert_eq!(base32(data), text, "{data:?}");
+        }
     }
 
     #[test]
