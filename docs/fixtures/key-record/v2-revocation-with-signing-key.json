@@ -1,0 +1,17 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "A v2 revocation carries no signing key.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "refused:format",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJjYWxsX3NpZ24iOiJ3a3JwIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2IiwiZm9ybWF0Ijoib2NlYW5tYWlsLXN0YXRpb24ta2V5LXJlY29yZCIsImlzc3VlZF9hdCI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwia2V5X2lkIjpudWxsLCJraW5kIjoicmV2b2NhdGlvbiIsIm5vdF9hZnRlciI6bnVsbCwibm90X2JlZm9yZSI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwib2NwX2xpbmtfa2V5IjpudWxsLCJzZWFsaW5nX2tleSI6bnVsbCwic2VyaWFsIjoxLCJzaWduaW5nX2tleSI6eyJhbGciOiJlZDI1NTE5IiwicHVibGljX2tleSI6IlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlUifSwic2lnbmluZ19rZXlfaWQiOiI4NDEyNmQwZGQ4NTAxOTliZTI5MDIxYWFkYmFlZTY4YyIsInRsc19jZXJ0X3NoYTI1NiI6bnVsbCwidiI6Mn0",
+        "signature": "rhbpfmlg5a4Lu5oboO_cnAagk3xhQ_SluuWW1q5zcBR_KVkAL2DQWH5YI03UQnw9K2yaFKttx0hizMX_OOpxBQ"
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "A v2 signing key must be ed25519.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "refused:format",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJjYWxsX3NpZ24iOiJ3a3JwIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2IiwiZm9ybWF0Ijoib2NlYW5tYWlsLXN0YXRpb24ta2V5LXJlY29yZCIsImlzc3VlZF9hdCI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwia2V5X2lkIjoiMDJkNDQ5YTMxZmJiMjY3YzhmMzUyZTk5NjhhNzllM2UiLCJraW5kIjoia2V5Iiwibm90X2FmdGVyIjoiMjAyOC0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJvY3BfbGlua19rZXkiOm51bGwsInNlYWxpbmdfa2V5Ijp7ImFsZyI6IngyNTUxOSIsInB1YmxpY19rZXkiOiJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFIn0sInNlcmlhbCI6MSwic2lnbmluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IklTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRWhJU0UifSwic2lnbmluZ19rZXlfaWQiOiJkZTEzNDljMTA1ZmZlMjlhYjEwYjY4NDkyOTg2YWE2YyIsInRsc19jZXJ0X3NoYTI1NiI6ImFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJ2IjoyfQ",
+        "signature": "-CjCsMMdT5cUtFm1oIjjX_b9svDwVOZU9UHbRSIvfKS8b1O4aZVhMH9WeYnOaw1Qf0Ym_qjicjGiORRysLU5DQ"
+      }
+    }
+  ]
+}

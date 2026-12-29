@@ -1,7 +1,8 @@
 //! Key directory routes, served only on the mutual-TLS Station listener
 //! (registered client certificate required):
 //!
-//! - `PUT /v0/station/keys/sealing` — submit this Station's sealing public key
+//! - `PUT /v0/station/keys/sealing` — submit this Station's sealing public key,
+//!   and with it its Ed25519 signing key for a v2 record (server #163)
 //! - `GET /v0/station/key-directory` — every Station's newest signed record
 
 use axum::extract::State;
@@ -26,6 +27,15 @@ pub fn station_router() -> Router<StationState> {
 struct SubmitRequest {
     alg: String,
     public_key: String,
+    /// Optional: without it the next record stays v1.
+    #[serde(default)]
+    signing_key: Option<SigningKeyRequest>,
+}
+
+#[derive(Deserialize)]
+struct SigningKeyRequest {
+    alg: String,
+    public_key: String,
 }
 
 #[derive(Serialize)]
@@ -38,14 +48,20 @@ async fn submit(
     AuthenticatedStation(id): AuthenticatedStation,
     Body(req): Body<SubmitRequest>,
 ) -> Response {
-    match store::submit(&s.db, id.station_id, &req.alg, &req.public_key).await {
+    let signing = req
+        .signing_key
+        .as_ref()
+        .map(|k| (k.alg.as_str(), k.public_key.as_str()));
+    match store::submit(&s.db, id.station_id, &req.alg, &req.public_key, signing).await {
         Ok(status @ Submitted::Pending) => {
             (StatusCode::ACCEPTED, Json(SubmitResponse { status })).into_response()
         }
         Ok(status @ Submitted::Current) => {
             (StatusCode::OK, Json(SubmitResponse { status })).into_response()
         }
-        Err(e @ KeysError::BadKey(_)) => refused("bad_key", e.to_string()),
+        Err(e @ (KeysError::BadKey(_) | KeysError::BadSigningKey(_))) => {
+            refused("bad_key", e.to_string())
+        }
         Err(e) => {
             tracing::error!(error = %e, "sealing key submission failed");
             unavailable()
