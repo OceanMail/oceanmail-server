@@ -361,9 +361,10 @@ fingerprint and size.
   it only when:
   1. its sender signature (omail-object §2, ADR-022 decision 3) verifies with the signing key the
      directory has for a Station that is not revoked or disabled: the **origin Station**.
-     Records don't carry that key yet: `KEY_DIRECTORY.md` v1 has only the sealing key and the
-     certificate hash. Until a new record version adds it, the Wharf can't make this check,
-     and it accepts no pushed items. And
+     That key is the `signing_key` of the Station's current key record, which only a v2
+     record carries (`KEY_DIRECTORY.md`, "Record v2", #163). An origin Station whose current
+     record is v1, revoked or expired has no signing key, so the Wharf accepts no item
+     signed by it. And
   2. the sending account named inside has an active grant on the **origin Station**.
 - **Refusals.** When the pushing Station is the origin Station, the answer names the reason
   (`no_grant`, `over_budget`, `blocked`, `account_state`). To any other Station every one of
@@ -554,6 +555,6 @@ The Station side turns the fixtures into vectors for its mock Wharf
    accept it for a while, as `usage_after_grant_keep` does for usage, is open.
 10. **Station-side change**: the Station's v0 contract reads `{"error": text}` and acts on
    status only; 0.1 adds `code`. No backward compatibility is needed before 1.0.
-11. **Station signing key in the key record.** ADR-022 decision 4 asks for it and
-   `KEY_DIRECTORY.md` v1 lacks it. Push (5.2) and the origin Station's `statuses` for refused
-   items wait for it.
+11. **Station signing key in the key record.** Settled: key record v2 (`KEY_DIRECTORY.md`,
+   #163) carries the Station's Ed25519 signing key. Push (5.2) checks sender signatures
+   against it; a Station must submit a signing key before items it signs are accepted.
