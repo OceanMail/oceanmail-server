@@ -46,12 +46,19 @@ METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(get|post|put|delete|patch)\s*\(')
 CHAR_LIT = re.compile(r"'(?:[^'\\\n]|\\.[^']*)'")
 
 
+# The start of a raw string, `r"`, `r#"` or `br##"`; its end is `"` and the same `#`s.
+RAW_STRING_START = re.compile(r'b?r(#*)"')
 # A method-adding call that is not read: `on(...)`, `any(...)`, `get_service(...)`.
 OTHER_METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(on|any|\w+_service)\s*\(')
 
 
 def _literal_end(text: str, i: int) -> int | None:
-    """The index just past the string or char literal starting at `i`, or None."""
+    """The index just past the string, raw string or char literal starting at
+    `i`, or None."""
+    if text[i] in 'br' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == '_')):
+        if raw := RAW_STRING_START.match(text, i):
+            end = text.find('"' + raw.group(1), raw.end())
+            return len(text) if end < 0 else end + 1 + len(raw.group(1))
     if text[i] == '"':
         j = i + 1
         while j < len(text) and text[j] != '"':
