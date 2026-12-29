@@ -4,7 +4,7 @@ Status: **PROPOSED** contract. The reference verifier is implemented, along with
 signing function and the fixtures. Until Harbormaster exists, the operator command
 `oceanmail-server promotion sign` stands in for the request flow (see [Signing a record on
 the Wharf](#signing-a-record-on-the-wharf)). The route that carries records to Stations is
-not implemented (see [Open](#open)). Issues: #3 (Server Q10), #153.
+not implemented (see [Open](#open)). Issues: #3 (Server Q10), #153, #171.
 
 [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md)
 and ADR-009 let only an authenticated, authorized Server designation move eligible public
@@ -185,15 +185,30 @@ oceanmail-server promotion sign --item-id HEX --item-size BYTES --operator NAME 
   scope kind (`grid` or `call_signs`), the number of call signs and `expires_at` (Unix
   seconds). It holds no record bytes. The record is printed only after the event is
   committed.
-- It does not sign withdrawals yet.
+- The record is valid from `issued_at`, in whole seconds. What was signed (but not the record
+  bytes) is kept in `band1_promotions` for `promotion withdraw`.
+
+To cancel a promotion signed there (#171):
+
+```
+oceanmail-server promotion withdraw PROMOTION_ID --operator NAME
+```
+
+- It signs a `withdrawal` with the same `promotion_id`, `item_id`, `item_size`, scope and
+  `expires_at` as the promotion (the Wharf's duty above), with `issued_at` now, but never
+  earlier than the promotion's own. It prints it like `promotion sign`.
+- It refuses an id this Wharf did not sign, a promotion already withdrawn, and one that has
+  expired, since nothing is left to cancel.
+- Audit `keys` / `promotion.withdrawn`, with the Operator's name, `promotion_id`, `item_id` and
+  `expires_at`, and no record bytes.
 
 ## Open
 
 1. **The request flow.** A Harbormaster Operator's request reaches the Wharf through the
    internal API (`HARBORMASTER_API.md`, proposed in #136; not in its 0.1), and the Wharf
    signs it. Until Harbormaster exists, `oceanmail-server promotion sign` stands in for
-   it, and its audit event names the Operator (#153). It signs promotions only, not
-   withdrawals.
+   it, and its audit event names the Operator (#153). `promotion withdraw` signs a
+   withdrawal (#171).
 2. **Carriage to Stations.** Records ride the gateway exchange (`GATEWAY_API.md` (proposed in #136))
    and Band 1 broadcasts. Records are public and signed, so any path is safe. The route and
    the OCP item kind are not specified yet.
