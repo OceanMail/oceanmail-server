@@ -277,7 +277,7 @@ Station                                   Server (Station listener, TLS 1.3)
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 | `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
 | `POST /v0/station/exchange` | Station certificate, gateway version | the manifest exchange (below) |
-| `PUT /v0/station/keys/sealing` | Station certificate | submit the Station's sealing key for a key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
+| `PUT /v0/station/keys/sealing` | Station certificate | submit the Station's sealing key, and optionally its Ed25519 signing key, for a key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 | `GET /v0/station/key-directory` | Station certificate | every Station's newest signed key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 
 Every error answer on this listener has a body `{"error": "<text>", "code": "<code>"}`
@@ -634,7 +634,9 @@ active accounts.
 ## Station key directory (provisional, lab only)
 
 The Server signs Station key records (ADR-016 §2): call sign, sealing public key, the SHA-256
-of the Station's client certificate, a reserved OCP link key slot, validity and serial. Stations
+of the Station's client certificate, a reserved OCP link key slot, validity and serial. Record v2
+(#163, ADR-022 decision 4) adds the Station's Ed25519 signing key when the Station submits one;
+revocations stay v1, and readers keep the highest serial whatever its version. Stations
 submit their sealing key with `PUT /v0/station/keys/sealing` and read every Station's newest
 record with `GET /v0/station/key-directory`, both on the Station listener. An operator signs,
 renews and revokes with `oceanmail-server keys ...`; the Ed25519 signing key is used only by

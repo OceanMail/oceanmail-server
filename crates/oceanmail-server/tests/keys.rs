@@ -9,7 +9,9 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use oceanmail_server::keys::record::{RecordKind, b64, sealing_key_id, select_current};
+use oceanmail_server::keys::record::{
+    RecordKind, b64, sealing_key_id, select_current, signing_key_id,
+};
 use oceanmail_server::keys::store::{self, KeysError};
 use oceanmail_server::keys::{DirectorySigner, KeyRecord, SignedRecord};
 use oceanmail_server::stations::StationCa;
@@ -273,13 +275,21 @@ async fn endpoints_require_a_registered_certificate_and_a_valid_key(pool: PgPool
         );
     }
 
+    let sealing = |signing: Value| json!({"alg": "x25519", "public_key": b64(&[1; 32]), "signing_key": signing});
     for body in [
         json!({"alg": "ed25519", "public_key": b64(&[1; 32])}),
         json!({"alg": "x25519", "public_key": b64(&[1; 31])}),
         json!({"alg": "x25519", "public_key": b64(&[0; 32])}),
         json!({"alg": "x25519", "public_key": "not base64url!"}),
+        // A signing key (server #163) is checked the same way.
+        sealing(json!({"alg": "x25519", "public_key": b64(&[2; 32])})),
+        sealing(json!({"alg": "ed25519", "public_key": b64(&[2; 31])})),
+        sealing(json!({"alg": "ed25519", "public_key": b64(&[2; 33])})),
+        sealing(json!({"alg": "ed25519", "public_key": b64(&[0; 32])})),
+        sealing(json!({"alg": "ed25519", "public_key": "not base64url!"})),
+        sealing(json!({"alg": "ed25519", "public_key": b64(&[1; 32])})),
     ] {
-        let (s, _) = call(
+        let (s, v) = call(
             &app,
             from_station(
                 "PUT",
@@ -290,6 +300,7 @@ async fn endpoints_require_a_registered_certificate_and_a_valid_key(pool: PgPool
         )
         .await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(v["reason"], "bad_key", "{body}: {v}");
     }
     assert!(store::pending(&pool).await.unwrap().is_empty());
 
@@ -378,7 +389,7 @@ async fn submit_waits_for_a_concurrent_revoke(pool: PgPool) {
     let f = fixture();
     let (station_id, _) = station(&pool, &f.ca, "wdx1234").await;
     let now = OffsetDateTime::now_utc();
-    store::submit(&pool, station_id, "x25519", &b64(&[1; 32]))
+    store::submit(&pool, station_id, "x25519", &b64(&[1; 32]), None)
         .await
         .unwrap();
     store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
@@ -405,7 +416,9 @@ async fn submit_waits_for_a_concurrent_revoke(pool: PgPool) {
     // The Station resubmits the key that is current before the revoke.
     let p = pool.clone();
     let submitting =
-        tokio::spawn(async move { store::submit(&p, station_id, "x25519", &b64(&[1; 32])).await });
+        tokio::spawn(
+            async move { store::submit(&p, station_id, "x25519", &b64(&[1; 32]), None).await },
+        );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
         !submitting.is_finished(),
@@ -638,4 +651,118 @@ async fn a_floor_cannot_use_up_the_serials(pool: PgPool) {
     assert_eq!(r.serial, store::MAX_MIN_SERIAL + 2);
     let records = read_directory(&app, cert, f.signer.public_key()).await;
     assert_eq!(records[0].serial, store::MAX_MIN_SERIAL + 2);
+}
+
+async fn submit_v2(
+    app: &Router,
+    cert: [u8; 32],
+    key: [u8; 32],
+    signing: [u8; 32],
+) -> (StatusCode, Value) {
+    call(
+        app,
+        from_station(
+            "PUT",
+            "/v0/station/keys/sealing",
+            Some(cert),
+            Some(json!({
+                "alg": "x25519",
+                "public_key": b64(&key),
+                "signing_key": {"alg": "ed25519", "public_key": b64(&signing)},
+            })),
+        ),
+    )
+    .await
+}
+
+/// Server #163: a Station on a v1 record submits a signing key, and records
+/// carry it from then on (v2); renewals keep it, revocations stay v1.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_signing_key_moves_the_record_to_v2(pool: PgPool) {
+    let f = fixture();
+    let (station_id, cert) = station(&pool, &f.ca, "wdx1234").await;
+    let app = router(StationState {
+        db: pool.clone(),
+        ca: f.ca.clone(),
+    });
+    let pk = f.signer.public_key().to_vec();
+    let now = OffsetDateTime::now_utc();
+
+    // v1 first, and a renewal of it stays v1.
+    submit(&app, cert, [1; 32]).await;
+    let s1 = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((s1.serial, s1.v, s1.signing_key_id), (1, 1, None));
+    let s2 = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((s2.serial, s2.v, s2.rotated), (2, 1, false));
+    let r = &read_directory(&app, cert, &pk).await[0];
+    assert_eq!((r.v, r.signing_public_key()), (1, None));
+
+    // The same sealing key with a signing key is a new submission.
+    let (s, v) = submit_v2(&app, cert, [1; 32], [7; 32]).await;
+    assert_eq!(
+        (s, v["status"].as_str()),
+        (StatusCode::ACCEPTED, Some("pending"))
+    );
+    let pending = store::pending(&pool).await.unwrap();
+    assert_eq!(pending[0].signing_key_id, Some(signing_key_id(&[7; 32])));
+    let s3 = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((s3.serial, s3.v, s3.rotated), (3, 2, true));
+    assert_eq!(s3.signing_key_id, Some(signing_key_id(&[7; 32])));
+    let r = read_directory(&app, cert, &pk).await.remove(0);
+    assert_eq!((r.serial, r.v, r.kind), (3, 2, RecordKind::Key));
+    assert_eq!(r.sealing_public_key().unwrap(), vec![1; 32]);
+    assert_eq!(r.signing_public_key().unwrap(), vec![7; 32]);
+    assert_eq!(
+        r.signing.as_ref().unwrap().signing_key_id,
+        Some(signing_key_id(&[7; 32]))
+    );
+
+    // Both keys published: current. Only the sealing key: a new submission,
+    // which would drop the signing key, so it is not current.
+    let (s, v) = submit_v2(&app, cert, [1; 32], [7; 32]).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("current")));
+    let (s, _) = submit(&app, cert, [1; 32]).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, _) = submit_v2(&app, cert, [1; 32], [7; 32]).await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "current again, and the v1 submission is gone"
+    );
+    assert!(store::pending(&pool).await.unwrap().is_empty());
+
+    // A renewal keeps the signing key.
+    let s4 = store::sign(&pool, &f.signer, "wdx1234", now).await.unwrap();
+    assert_eq!((s4.serial, s4.v, s4.rotated), (4, 2, false));
+    let r = read_directory(&app, cert, &pk).await.remove(0);
+    assert_eq!(r.signing_public_key().unwrap(), vec![7; 32]);
+
+    // A revocation is v1, so a reader that knows only v1 honours it too.
+    let s5 = store::revoke(&pool, &f.signer, "wdx1234", now)
+        .await
+        .unwrap();
+    assert_eq!((s5.serial, s5.v), (5, 1));
+    let records = read_directory(&app, cert, &pk).await;
+    assert_eq!((records[0].v, records[0].kind), (1, RecordKind::Revocation));
+    assert_eq!(select_current(&records, "wdx1234", now), None);
+
+    // The audit trail names the version and the key ids, never key bytes.
+    let details: Vec<Value> = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'keys.record_signed' AND subject = $1 \
+         ORDER BY id",
+    )
+    .bind(station_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(details[2]["v"], 2);
+    assert_eq!(details[2]["signing_key_id"], signing_key_id(&[7; 32]));
+    assert_eq!(details[0]["v"], 1);
+    assert!(details[0]["signing_key_id"].is_null());
+    let all: Vec<String> =
+        sqlx::query_scalar("SELECT detail::text FROM audit_events WHERE domain = 'keys'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(all.iter().all(|d| !d.contains(&b64(&[7; 32]))), "{all:?}");
 }
