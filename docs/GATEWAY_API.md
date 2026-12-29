@@ -298,6 +298,11 @@ name accounts with an active grant on this Station when the answer is built, wit
 exception: when a grant ends, the Wharf sends `remove` with `reason: no_grant` for every
 `available` entry of that account (the queue rules of server #70 apply). Those `remove` entries
 are sent although the grant is no longer active; no other answer entry names that account.
+This rule is about answer entries, not `results`. Every request entry gets its result, keyed
+as in 4.2, even when that names an account whose grant has ended: a `usage` entry
+accepted under the exception above, a refused confirmation, or a `no_grant` refusal. A result
+carries the request entry's own key and an outcome (`applied`, `duplicate` or a reason), so it
+tells the Station nothing new about the account.
 
 ## 5. Items
 
