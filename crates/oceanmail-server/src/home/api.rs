@@ -36,7 +36,7 @@ const PENDING_RETRY: Duration = Duration::from_secs(3600);
 
 fn error_response(e: HomeError) -> Response {
     let status = match e {
-        HomeError::NoStation | HomeError::NoGrant => StatusCode::NOT_FOUND,
+        HomeError::NoStation | HomeError::NoAccount | HomeError::NoGrant => StatusCode::NOT_FOUND,
         HomeError::TooManyPending => StatusCode::TOO_MANY_REQUESTS,
         HomeError::FutureEvent => StatusCode::UNPROCESSABLE_ENTITY,
         HomeError::EventIdReused => StatusCode::CONFLICT,
@@ -58,7 +58,9 @@ fn error_response(e: HomeError) -> Response {
 fn station_error(e: HomeError) -> Response {
     let text = e.to_string();
     match e {
-        HomeError::NoStation | HomeError::NoGrant => error(Code::NotFound, text),
+        HomeError::NoStation | HomeError::NoAccount | HomeError::NoGrant => {
+            error(Code::NotFound, text)
+        }
         // Holders confirming their joins end this too, usually sooner.
         HomeError::TooManyPending => rate_limited(text, PENDING_RETRY),
         HomeError::FutureEvent => refused("future_event", text),

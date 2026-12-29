@@ -43,6 +43,7 @@ const USAGE: &str = "usage:
   oceanmail-server station revoke CALL_SIGN
   oceanmail-server station disable CALL_SIGN
   oceanmail-server station enable CALL_SIGN
+  oceanmail-server home depart ACCOUNT CALL_SIGN
   oceanmail-server key-directory init
   oceanmail-server key-directory show
   oceanmail-server keys pending
@@ -151,6 +152,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("{call_sign} was already {state}");
             }
+            Ok(())
+        }
+        ["home", "depart", account, call_sign] => {
+            oceanmail_server::home::store::operator_depart(&pool, account, call_sign).await?;
+            println!("{account} departed from {call_sign}");
             Ok(())
         }
         ["key-directory", "init"] => {
