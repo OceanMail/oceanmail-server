@@ -1,0 +1,25 @@
+{
+  "call_sign": "wkrp",
+  "current": 2,
+  "description": "A v1 record with a higher serial replaces a v2 record: the version does not decide.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "v2:key",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6Miwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndrcnAiLCJzZXJpYWwiOjEsImtleV9pZCI6IjAyZDQ0OWEzMWZiYjI2N2M4ZjM1MmU5OTY4YTc5ZTNlIiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkUifSwic2lnbmluZ19rZXlfaWQiOiJkZTEzNDljMTA1ZmZlMjlhYjEwYjY4NDkyOTg2YWE2YyIsInNpZ25pbmdfa2V5Ijp7ImFsZyI6ImVkMjU1MTkiLCJwdWJsaWNfa2V5IjoiSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRSJ9LCJ0bHNfY2VydF9zaGEyNTYiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwib2NwX2xpbmtfa2V5IjpudWxsLCJpc3N1ZWRfYXQiOiIyMDI3LTAxLTE1VDEyOjAwOjAwWiIsIm5vdF9iZWZvcmUiOiIyMDI3LTAxLTE1VDEyOjAwOjAwWiIsIm5vdF9hZnRlciI6IjIwMjgtMDEtMTVUMTI6MDA6MDBaIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2In0",
+        "signature": "Fr4OeE6KYkNaWZ6iNZz1dfOjf-5O4Y36LCLhiJfNi0cekiMaZzGv6V9pOKKbDKTcPNrLrJV6FqD3tUU2kuXbCQ"
+      }
+    },
+    {
+      "expect": "v1:key",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndrcnAiLCJzZXJpYWwiOjIsImtleV9pZCI6ImI2YWNjYTgxYTA5MzlhODU2YzM1ZTRjNDE4OGU5NWI5Iiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IkVoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaEkifSwidGxzX2NlcnRfc2hhMjU2IjoiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYWZ0ZXIiOiIyMDI4LTAxLTE1VDEyOjAwOjAwWiIsImRpcmVjdG9yeV9rZXlfaWQiOiJmZTgxMmMxMmYzYWI0Y2U2YWM1ZGI2OWFjMzUyZjkwNiJ9",
+        "signature": "ihI3jcgU5KW-OHSOa8IgaFWpKYZRZWHuVdq769dCmRgR5LDFmBvHLxgmyCEOcZ4vjq5zPMwmUpgdRXaUW8TVAQ"
+      }
+    }
+  ]
+}

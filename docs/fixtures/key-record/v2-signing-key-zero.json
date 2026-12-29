@@ -1,0 +1,17 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "An all-zero v2 signing key is refused.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "refused:format",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJjYWxsX3NpZ24iOiJ3a3JwIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2IiwiZm9ybWF0Ijoib2NlYW5tYWlsLXN0YXRpb24ta2V5LXJlY29yZCIsImlzc3VlZF9hdCI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwia2V5X2lkIjoiMDJkNDQ5YTMxZmJiMjY3YzhmMzUyZTk5NjhhNzllM2UiLCJraW5kIjoia2V5Iiwibm90X2FmdGVyIjoiMjAyOC0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJvY3BfbGlua19rZXkiOm51bGwsInNlYWxpbmdfa2V5Ijp7ImFsZyI6IngyNTUxOSIsInB1YmxpY19rZXkiOiJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFIn0sInNlcmlhbCI6MSwic2lnbmluZ19rZXkiOnsiYWxnIjoiZWQyNTUxOSIsInB1YmxpY19rZXkiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0sInNpZ25pbmdfa2V5X2lkIjoiNjY2ODdhYWRmODYyYmQ3NzZjOGZjMThiOGU5ZjhlMjAiLCJ0bHNfY2VydF9zaGEyNTYiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwidiI6Mn0",
+        "signature": "_MBm35rfrOCj5Djix528JbliaXbEMrhz4_DZ-KdPGVLWZs42AJQ-rqabOIbapcaRYZlHMJedDCPYU43Eheu8CA"
+      }
+    }
+  ]
+}
