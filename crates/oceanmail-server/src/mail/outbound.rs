@@ -101,6 +101,10 @@ pub enum OutboundError {
     NoMessage,
     #[error("a worker is sending this message now; try again when it is done")]
     Busy,
+    #[error("message has no recipient {0}")]
+    NoRecipient(i16),
+    #[error("recipient {idx} is {status}: only a waiting or held recipient can be given up")]
+    RecipientFinal { idx: i16, status: &'static str },
     #[error("invalid {what}: {reason}")]
     Invalid {
         what: &'static str,
@@ -875,7 +879,8 @@ async fn hold_unreadable(
 // Operator commands (Forgejo server #25): see what is held and decide.
 // ---------------------------------------------------------------------------
 
-/// One recipient held for the operator (`unknown` or `setup`). The address
+/// One recipient held for the operator (`unknown` or `setup`), or with
+/// [`held_with`]'s `waiting` also one still waiting to be sent. The address
 /// and the last failure text are filled in only when asked for.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct HeldRecipient {
@@ -923,6 +928,22 @@ type HeldRow = (
 /// row marked `unreadable`, so one corrupt message never hides the others
 /// (server #100). Audited as `outbound.held_listed` with counts only.
 pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipient>, OutboundError> {
+    held_with(db, key, false).await
+}
+
+/// [`held`], and with `waiting` also the recipients still waiting to be
+/// sent (`pending`, `deferred`): after a restore some of them may already be
+/// in mailcow, and the operator gives those up by their `idx` (server #162).
+pub async fn held_with(
+    db: &PgPool,
+    key: Option<&MailKey>,
+    waiting: bool,
+) -> Result<Vec<HeldRecipient>, OutboundError> {
+    let statuses: &[&str] = if waiting {
+        &["unknown", "setup", "pending", "deferred"]
+    } else {
+        &["unknown", "setup"]
+    };
     let mut conn = db.acquire().await?;
     let rows: Vec<HeldRow> = sqlx::query_as(
         "SELECT m.id, m.account_id, a.name, r.idx, r.status, r.attempts, r.reply_code, \
@@ -930,9 +951,10 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
          FROM outbound_recipients r \
          JOIN outbound_messages m ON m.id = r.message_id \
          JOIN accounts a ON a.id = m.account_id \
-         WHERE r.status IN ('unknown', 'setup') \
+         WHERE r.status = ANY($1) \
          ORDER BY r.updated_at, m.id, r.idx",
     )
+    .bind(statuses)
     .fetch_all(&mut *conn)
     .await?;
     // `None`: the account key, or the message, could not be opened.
@@ -1057,6 +1079,7 @@ pub async fn held(db: &PgPool, key: Option<&MailKey>) -> Result<Vec<HeldRecipien
         serde_json::json!({
             "recipients": out.len(),
             "messages": messages,
+            "waiting_included": waiting,
             "unreadable_messages": unreadable,
             "addresses_shown": key.is_some(),
         }),
@@ -1186,6 +1209,185 @@ pub async fn give_up(db: &PgPool, message_id: Uuid) -> Result<u64, OutboundError
     .await?;
     tx.commit().await?;
     Ok(expired)
+}
+
+/// Mark the chosen recipients of `message_id` (by `idx`, as `outbound held`
+/// lists them) as `expired`, which is final, and leave the others as they
+/// are (server #162): after a restore, mailcow may have a message for some
+/// recipients only. Returns how many were marked.
+///
+/// The whole call is refused, with nothing changed, if a chosen recipient
+/// does not exist, is `sending`, or already has a final result, and with
+/// [`OutboundError::Busy`] while a worker holds the message (an unexpired
+/// lease). A recipient that was not chosen being `sending` does not block it.
+/// When no recipient is left waiting or sending, the message counts as
+/// finished from now, so the retention period starts from the decision.
+pub async fn give_up_recipients(
+    db: &PgPool,
+    message_id: Uuid,
+    idxs: &[i16],
+) -> Result<u64, OutboundError> {
+    let mut tx = db.begin().await?;
+    let base = lock_message(&mut tx, message_id).await?;
+    let mut chosen: Vec<i16> = idxs.to_vec();
+    chosen.sort_unstable();
+    chosen.dedup();
+    for &idx in &chosen {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM outbound_recipients WHERE message_id = $1 AND idx = $2",
+        )
+        .bind(message_id)
+        .bind(idx)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let status = status
+            .as_deref()
+            .and_then(RecipientStatus::parse)
+            .ok_or(OutboundError::NoRecipient(idx))?;
+        if !matches!(
+            status,
+            RecipientStatus::Pending
+                | RecipientStatus::Deferred
+                | RecipientStatus::Unknown
+                | RecipientStatus::Setup
+        ) {
+            return Err(OutboundError::RecipientFinal {
+                idx,
+                status: status.as_str(),
+            });
+        }
+    }
+    let expired = sqlx::query(
+        "UPDATE outbound_recipients SET status = 'expired', updated_at = now() \
+         WHERE message_id = $1 AND idx = ANY($2)",
+    )
+    .bind(message_id)
+    .bind(&chosen)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM outbound_recipients \
+                        WHERE message_id = $1 AND status IN ('pending', 'deferred', 'sending'))",
+    )
+    .bind(message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if expired > 0 && !open {
+        sqlx::query(
+            "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL, \
+               finished_at = now() \
+             WHERE id = $1",
+        )
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    base.record(
+        &mut tx,
+        "outbound.given_up",
+        serde_json::json!({ "expired": expired, "chosen": chosen.len() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(expired)
+}
+
+/// Record as `unknown` (held for the operator) every `sending` recipient of
+/// a message no worker holds, without SMTP (server #162). It is the rule a
+/// worker applies when it takes over a message whose lease has passed, so it
+/// is safe next to a running worker: a message with an unexpired lease, or
+/// one another transaction has locked, is left alone. After a restore every
+/// lease from the dump has long passed. mailcow may have the message for
+/// those recipients, so they are never sent again unless the operator
+/// releases them. Returns how many recipients were recorded.
+pub async fn reconcile(db: &PgPool) -> Result<u64, OutboundError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT message_id FROM outbound_recipients WHERE status = 'sending'",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut total = 0;
+    for id in ids {
+        let mut tx = db.begin().await?;
+        let row: Option<(i32, Vec<u8>)> = sqlx::query_as(
+            "SELECT size_bytes, sha256 FROM outbound_messages \
+             WHERE id = $1 AND (lease_until IS NULL OR lease_until <= now()) \
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((size, sha)) = row else {
+            continue;
+        };
+        // Take the lease from a worker whose lease has passed but which may
+        // still be running (a pause, a database outage): its renewal checks
+        // the token, so it stops instead of sending on, as after another
+        // worker's takeover.
+        sqlx::query(
+            "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let n = sqlx::query(
+            "UPDATE outbound_recipients SET status = 'unknown', reply_code = NULL, \
+               detail_sealed = NULL, updated_at = now() \
+             WHERE message_id = $1 AND status = 'sending'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            AuditBase {
+                id,
+                size,
+                sha256: crate::stations::ca::hex(&sha),
+            }
+            .record(
+                &mut tx,
+                "outbound.reconciled",
+                serde_json::json!({ "unknown": n }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Lock `message_id` for an operator change that names recipients: refused
+/// with [`OutboundError::Busy`] only while a worker's lease is unexpired.
+async fn lock_message(tx: &mut PgConnection, message_id: Uuid) -> Result<AuditBase, OutboundError> {
+    let row: Option<(i32, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT size_bytes, sha256, (lease_until IS NOT NULL AND lease_until > now()) \
+         FROM outbound_messages WHERE id = $1 FOR UPDATE",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((size, sha, leased)) = row else {
+        return Err(OutboundError::NoMessage);
+    };
+    if leased {
+        return Err(OutboundError::Busy);
+    }
+    // A worker whose lease has passed may still be running: take its token,
+    // so its next renewal fails and it stops.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL WHERE id = $1",
+    )
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(AuditBase {
+        id: message_id,
+        size,
+        sha256: crate::stations::ca::hex(&sha),
+    })
 }
 
 /// Lock `message_id` for an operator change. A message a worker holds (an
