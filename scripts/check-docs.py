@@ -46,6 +46,22 @@ METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(get|post|put|delete|patch)\s*\(')
 CHAR_LIT = re.compile(r"'(?:[^'\\\n]|\\.[^']*)'")
 
 
+# A method-adding call that is not read: `on(...)`, `any(...)`, `get_service(...)`.
+OTHER_METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(on|any|\w+_service)\s*\(')
+
+
+def _literal_end(text: str, i: int) -> int | None:
+    """The index just past the string or char literal starting at `i`, or None."""
+    if text[i] == '"':
+        j = i + 1
+        while j < len(text) and text[j] != '"':
+            j += 2 if text[j] == '\\' else 1
+        return j + 1
+    if text[i] == "'" and (m := CHAR_LIT.match(text, i)):
+        return m.end()
+    return None
+
+
 def _strip_comments(text: str) -> str:
     """`text` with Rust `//` and `/* */` comments blanked out (newlines kept),
     so a commented-out `.route(...)` is not counted as served. String and
@@ -53,15 +69,9 @@ def _strip_comments(text: str) -> str:
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
-        if c == '"':
-            j = i + 1
-            while j < n and text[j] != '"':
-                j += 2 if text[j] == '\\' else 1
-            out.append(text[i:j + 1])
-            i = j + 1
-        elif c == "'" and (m := CHAR_LIT.match(text, i)):
-            out.append(m.group(0))
-            i = m.end()
+        if (end := _literal_end(text, i)) is not None:
+            out.append(text[i:end])
+            i = end
         elif text.startswith('//', i):
             j = text.find('\n', i)
             j = n if j < 0 else j
@@ -87,11 +97,10 @@ def _call_args(text: str, open_paren: int) -> tuple[list[str], int]:
     args, depth, start, i = [], 0, open_paren + 1, open_paren
     while i < len(text):
         c = text[i]
-        if c == '"':
-            i += 1
-            while i < len(text) and text[i] != '"':
-                i += 2 if text[i] == '\\' else 1
-        elif c in '([{':
+        if (end := _literal_end(text, i)) is not None:
+            i = end
+            continue
+        if c in '([{':
             depth += 1
         elif c in ')]}':
             depth -= 1
@@ -108,16 +117,17 @@ def _call_args(text: str, open_paren: int) -> tuple[list[str], int]:
 
 def _top_level_methods(handler: str) -> list[str]:
     """The methods of a method router such as `post(a).delete(b)`, read only at
-    the top level, so a method name inside a handler's own arguments is not one."""
+    the top level, so a method name inside a handler's own arguments is not one.
+    Empty when the chain also adds methods it does not read (`on`, `any`,
+    `get_service` ...), so the route is reported rather than read in part."""
     flat, depth, i = [], 0, 0
     while i < len(handler):
         c = handler[i]
-        if c == '"':
-            i += 1
-            while i < len(handler) and handler[i] != '"':
-                i += 2 if handler[i] == '\\' else 1
+        if (end := _literal_end(handler, i)) is not None:
             flat.append(' ')
-        elif c in '([{':
+            i = end
+            continue
+        if c in '([{':
             flat.append(c if depth == 0 else ' ')
             depth += 1
         elif c in ')]}':
@@ -126,7 +136,10 @@ def _top_level_methods(handler: str) -> list[str]:
         else:
             flat.append(c if depth == 0 else ' ')
         i += 1
-    return [m.upper() for m in METHOD_CALL.findall(''.join(flat).strip())]
+    top = ''.join(flat).strip()
+    if OTHER_METHOD_CALL.search(top):
+        return []  # some methods are added in a way this script does not read
+    return [m.upper() for m in METHOD_CALL.findall(top)]
 
 
 def served_routes(root: Path, paths: list[str]) -> tuple[dict[tuple[str, str], str], list[str]]:
