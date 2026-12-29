@@ -78,7 +78,7 @@ section 4 are done.
    whenever it runs, and a restored database can hold accounts and sessions that were shut off
    after the dump.
 5. Do the operator steps of section 4 that need no running `serve`: the `account`, `station`,
-   `keys` and `outbound` commands work on the database directly.
+   `home`, `keys` and `outbound` commands work on the database directly.
 6. Start `serve` with the **Station listener off** (leave `OCEANMAIL_STATION_LISTEN` unset) and
    **mailcow SMTP off** (leave `OCEANMAIL_MAILCOW_SMTP_HOST` unset). The migrations are already
    recorded in the restored database, so none run again.
@@ -94,7 +94,7 @@ Everything after the dump time is gone from the restored database. For each kind
 | A Station was **disabled** or enabled | The earlier state is back | Set it again with `station disable` or `station enable` before opening the listener. |
 | An **account was disabled** | It is enabled again, with the sessions it had at the dump | **Before opening client ingress**, run `oceanmail-server account disable NAME` again for every account disabled since the dump time, from the operator's log. It also revokes the restored sessions. |
 | A **password** or second factor was changed, or recovery codes were made again | The old ones work again | Tell the user; for a change made because of a compromise, disable the account until the user resets it. |
-| A **grant ended** (a user left a Station, or the Station sent a departure) | It is `active` again, its cancelled queue rows are `queued` again, and new mail goes to that Station. The Station does not send the departure again | There is no operator command that ends a grant yet (#161). The Wharf cannot undo it on its own. List those grants from the Stations' own records and from the users. If a departure must hold from the first moment, `station disable` that Station until the user has departed again after ingress opens. Otherwise ask the user to depart again right after ingress opens. |
+| A **grant ended** (a user left a Station, or the Station sent a departure) | It is `active` again, its cancelled queue rows are `queued` again, and new mail goes to that Station. The Station does not send the departure again | The Wharf cannot undo it on its own. List those grants from the Stations' own records and from the users. **Before opening the Station listener**, run `oceanmail-server home depart ACCOUNT CALL_SIGN` for each of them. That ends the grant and cancels its queue, the same as the user's own departure. It also works for a disabled account. |
 | A Station **renewed** its certificate | The new certificate is unknown, so that Station is refused. Its old certificate may still be on record, but a Station that switched no longer uses it | The Station registers again and the operator approves it. The test shows the renewed certificate missing from the restored database. |
 | A Station **registered** or was approved | Unknown, or still pending | It registers again. |
 | A message was **delivered to or confirmed by a Station** | Its queue row is `queued` again | Nothing: the Station gets it again, and it must drop an item it already holds. |

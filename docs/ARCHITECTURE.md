@@ -357,6 +357,13 @@ login (provisional rule, option A of #11).
 | `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
 | `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |
 
+The operator command `oceanmail-server home depart ACCOUNT CALL_SIGN` (#161) ends a grant the
+same way as the holder's departure: at once, with the account's queue at that Station
+cancelled. It works for a disabled account too, and it refuses an unknown account, an unknown
+Station, or a grant that has already ended. Audit `home` / `grant.departed_by_operator`
+(`grant.departed_by_holder` for the holder). It is meant for after a restore
+([BACKUP_RESTORE.md](BACKUP_RESTORE.md) section 4).
+
 Not implemented: holder-signed joins (ADR-023 point 7).
 
 ## Sync between mailcow and Stations (design note)
