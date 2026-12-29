@@ -258,6 +258,21 @@ fn all() -> Vec<(String, Value)> {
                 None,
             )
         }),
+        ("v2-revocation-signing-key-empty", {
+            let mut v = value(&revocation(RECORD_VERSION_2, 1));
+            v["signing_key"] = json!({});
+            fixture(
+                "A v2 revocation whose signing_key is not null but does not parse either (an empty object) is refused, not read as null.",
+                vec![(signed_raw(&v), "refused:format")],
+                None,
+            )
+        }),
+        (
+            "v2-signing-key-extra-type",
+            bad_v2("signing_key_id must be text or null.", |v| {
+                v["signing_key_id"] = json!(7);
+            }),
+        ),
         ("v1-with-signing-key", {
             let mut v = value(&v2_key(1));
             v["v"] = RECORD_VERSION.into();

@@ -224,7 +224,7 @@ and only repeats are not.
 
 ## Fixtures
 
-[fixtures/key-record/](fixtures/key-record/) holds 19 files for readers of v1 and v2. Each has
+[fixtures/key-record/](fixtures/key-record/) holds 21 files for readers of v1 and v2. Each has
 the `directory_public_key` (base64url), the `call_sign`, a `now`, the `records` to check in
 order, each `{"signed", "expect"}` with `expect` one of `v1:key`, `v1:revocation`, `v2:key`,
 `v2:revocation` or `refused:<code>` (`format`, or `unsupported_version` for a version the reader
@@ -235,7 +235,7 @@ at `now` (rules 2 and 3), or `null`.
 |---|---|
 | `v1-key`, `v1-revocation`, `v2-key`, `v2-revocation`, `v1-revokes-v2` | accepted records and revocations |
 | `v1-then-v2`, `v2-then-v1` | the serial decides, not the version |
-| `v2-signing-alg`, `v2-signing-key-short`, `v2-signing-key-zero`, `v2-signing-key-encoding`, `v2-signing-key-id`, `v2-signing-key-null`, `v2-signing-key-id-missing`, `v2-without-signing-fields`, `v2-revocation-with-signing-key` | v2 records with a field wrong, `refused:format` |
+| `v2-signing-alg`, `v2-signing-key-short`, `v2-signing-key-zero`, `v2-signing-key-encoding`, `v2-signing-key-id`, `v2-signing-key-null`, `v2-signing-key-id-missing`, `v2-without-signing-fields`, `v2-signing-key-extra-type`, `v2-revocation-with-signing-key`, `v2-revocation-signing-key-empty` | v2 records with a field wrong, `refused:format` |
 | `v1-with-signing-key` | a v1 record with v2 fields, `refused:format` |
 | `v3`, `v3-then-v1` | an unknown version is refused but its serial counts: it replaces a lower serial, and a higher known serial replaces it |
 

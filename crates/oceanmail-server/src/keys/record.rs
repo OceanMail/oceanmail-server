@@ -233,17 +233,24 @@ impl SignedRecord {
             (true, true) => true,
             _ => return Err(VerifyError::Format),
         };
+        // The v2 fields are parsed on their own: `#[serde(flatten)]` on an
+        // `Option` turns a pair that does not parse (`"signing_key": {}`) into
+        // `None` instead of an error, and that must not pass as two `null`s.
+        let signing: Option<SigningFields> = if v2_fields {
+            let pair = serde_json::json!({
+                "signing_key_id": value["signing_key_id"],
+                "signing_key": value["signing_key"],
+            });
+            Some(serde_json::from_value(pair).map_err(|_| VerifyError::Format)?)
+        } else {
+            None
+        };
         let mut record: KeyRecord =
             serde_json::from_value(value).map_err(|_| VerifyError::Format)?;
+        record.signing = signing;
         let version_ok = match record.v {
-            RECORD_VERSION if !v2_fields => {
-                record.signing = None;
-                true
-            }
-            RECORD_VERSION_2 if v2_fields => {
-                record.signing.get_or_insert_with(SigningFields::default);
-                true
-            }
+            RECORD_VERSION => !v2_fields,
+            RECORD_VERSION_2 => v2_fields,
             _ => false,
         };
         let signing = record.signing.clone().unwrap_or_default();
