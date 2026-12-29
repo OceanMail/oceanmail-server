@@ -758,8 +758,9 @@ issue #47, D10).
   checked against them has INTEGRATION evidence against a fake, not against mailcow.
 - DOCS: `python3 scripts/check-docs.py` checks JSON, local links, and that every method and
   path given to `.route(...)` in crate sources (`get(...)`, `post(a).delete(b)`, ...) is in a
-  route table here, and every method and path in those tables is served (test code is left
-  out; `{id}` matches by name; a route whose methods it cannot read is an error).
+  route table here, and every method and path in those tables is served (test code and
+  comments are left out; `{id}` matches by name; a route whose path is not a string literal,
+  or whose methods it cannot read, is an error).
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:

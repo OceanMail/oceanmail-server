@@ -39,8 +39,43 @@ ROUTE_CALL = re.compile(r'\.route\(')
 ROW = re.compile(r'^\|\s*`(?:GET|POST|PUT|DELETE|PATCH)\b[^|]*\|')
 DOC_TOKEN = re.compile(r'`([^`]*)`')
 DOC_ITEM = re.compile(r'^(?:(GET|POST|PUT|DELETE|PATCH)(?: (/\S*))?|(/\S*))$')
-# A method router at the top level of the handler argument: `get(`, or `.post(`.
-METHOD_CALL = re.compile(r'(?:^|\.)\s*(get|post|put|delete|patch)\s*\(')
+# A method router at the top level of the handler argument: `get(`, `.post(`
+# or `axum::routing::get(`.
+METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(get|post|put|delete|patch)\s*\(')
+# A char literal such as `'"'` or `'\''`, so its quote does not open a string.
+CHAR_LIT = re.compile(r"'(?:[^'\\\n]|\\.[^']*)'")
+
+
+def _strip_comments(text: str) -> str:
+    """`text` with Rust `//` and `/* */` comments blanked out (newlines kept),
+    so a commented-out `.route(...)` is not counted as served. String and
+    char literals are kept as they are."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == '\\' else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "'" and (m := CHAR_LIT.match(text, i)):
+            out.append(m.group(0))
+            i = m.end()
+        elif text.startswith('//', i):
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            out.append(' ' * (j - i))
+            i = j
+        elif text.startswith('/*', i):
+            j = text.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r'[^\n]', ' ', text[i:j]))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
 
 
 def _call_args(text: str, open_paren: int) -> tuple[list[str], int]:
@@ -96,20 +131,28 @@ def _top_level_methods(handler: str) -> list[str]:
 
 def served_routes(root: Path, paths: list[str]) -> tuple[dict[tuple[str, str], str], list[str]]:
     """Each (method, path) given to `.route(...)` in crate sources, with a file
-    that serves it, and an error for each route whose methods cannot be read
-    (a method router built elsewhere, or `on`/`any`).
+    that serves it, and an error for each route whose path is not a string
+    literal or whose methods cannot be read (a method router built elsewhere,
+    or `on`/`any`).
 
     Test code is left out: everything from a file's first `#[cfg(test)]` on.
+    So are comments.
     """
     routes, errors = {}, []
     for name in paths:
         if not (name.startswith('crates/') and '/src/' in name and name.endswith('.rs')):
             continue
         text = (root / name).read_text(encoding='utf-8').split('#[cfg(test)]', 1)[0]
+        text = _strip_comments(text)
         for call in ROUTE_CALL.finditer(text):
             args, _ = _call_args(text, call.end() - 1)
             path = re.fullmatch(r'\s*"(/[^"]*)"\s*', args[0]) if args else None
             if not path:
+                line = text.count('\n', 0, call.start()) + 1
+                errors.append(
+                    f'{name}:{line}: cannot read the path of a .route(...) call; '
+                    'give the path as a string literal'
+                )
                 continue
             methods = _top_level_methods(args[1]) if len(args) == 2 else []
             if not methods:
