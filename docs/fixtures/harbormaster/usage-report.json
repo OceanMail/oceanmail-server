@@ -26,7 +26,17 @@
       "OceanMail-Internal-Version": "0.1"
     },
     "body": {
-      "result": "applied"
+      "result": "applied",
+      "totals": [
+        {
+          "account_id": "<uuid>",
+          "period": "2026-12",
+          "limits_revision": 17,
+          "used_send_bytes": 1200450,
+          "used_receive_bytes": 3002210,
+          "as_of": "<rfc3339>"
+        }
+      ]
     }
   }
 }

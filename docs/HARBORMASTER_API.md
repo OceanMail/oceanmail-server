@@ -166,8 +166,15 @@ from a restore, and pushes every object whose revision the Wharf lacks.
 ```
 
 - Running totals per account and period, not increments, so a repeated or reordered report
-  never double counts. Harbormaster keeps the newest `as_of`.
-- Idempotent by `report_id`. `200 {"result": "applied" | "duplicate"}`.
+  never double counts. A total within one period never goes down, so Harbormaster keeps the
+  larger of its value and the report's for each of `used_send_bytes` and
+  `used_receive_bytes`, and the newest `as_of`. A Wharf restored from an older dump
+  therefore cannot lower usage Harbormaster has already recorded.
+- Idempotent by `report_id`. `200 {"result": "applied" | "duplicate", "totals": [...]}`.
+  `totals` holds Harbormaster's totals after the report, one entry per reported account and
+  period, in the same shape as a report entry. The Wharf raises each of its tallies to the
+  matching total. After a restore, that brings its tallies, and so its limits, back up to what
+  was used before the dump, with no separate reconciliation step.
 - Sent when a tally crosses `warn_at`, and at least every `usage_interval` (default
   15 minutes) for accounts that changed.
 
@@ -225,6 +232,7 @@ shape as the gateway fixtures (GATEWAY_API.md section 9).
 | [station-revoked.json](fixtures/harbormaster/station-revoked.json) | A stolen Station revoked |
 | [grant-push.json](fixtures/harbormaster/grant-push.json) | A grant ends |
 | [usage-report.json](fixtures/harbormaster/usage-report.json) | Usage totals to Harbormaster |
+| [usage-after-restore.json](fixtures/harbormaster/usage-after-restore.json) | A restored Wharf reports lower totals and is raised to Harbormaster's |
 | [role-refused.json](fixtures/harbormaster/role-refused.json) | The Wharf calling a Harbormaster-only route |
 
 ## 8. Open
