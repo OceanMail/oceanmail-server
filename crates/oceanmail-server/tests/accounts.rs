@@ -8,6 +8,7 @@ use oceanmail_server::accounts::{AccountKind, AccountsError, store};
 use oceanmail_server::http::{AppState, router};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt;
 
 const PW: &str = "correct horse battery staple";
@@ -174,13 +175,28 @@ async fn throttles_after_repeated_failures(pool: PgPool) {
     assert!(store::login(&pool, "bob", PW, None).await.is_ok());
 }
 
+/// #175 (GH #64 review): the burst really overlaps. The test holds the
+/// per-account lock that `record_attempt` takes, starts every attempt, and
+/// lets go only once all of them wait on it. Then they are counted one after
+/// another, each before its password check, so exactly one gets in: the
+/// first, which sees one failure fewer than the limit. Were an attempt not
+/// counted before its check, every one would see that and get in.
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
-async fn concurrent_logins_cannot_exceed_the_throttle(pool: PgPool) {
+async fn concurrent_logins_cannot_exceed_the_throttle(
+    _test_pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    const BURST: usize = 20;
+    // Each waiting attempt holds a connection, and the gate one more: more
+    // than the test harness's pools allow, so a pool of its own.
+    let pool = PgPoolOptions::new()
+        .max_connections(BURST as u32 + 2)
+        .connect_with(connect)
+        .await
+        .unwrap();
     store::create(&pool, "bob", AccountKind::Person, PW)
         .await
         .unwrap();
-    // One failure short of the limit, then a burst with the right password:
-    // only an attempt counted before the others may get through.
     for _ in 0..store::MAX_FAILURES - 1 {
         assert!(
             store::login(&pool, "bob", "wrong password!!", None)
@@ -188,22 +204,66 @@ async fn concurrent_logins_cannot_exceed_the_throttle(pool: PgPool) {
                 .is_err()
         );
     }
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE name = 'bob'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let key = id.to_string();
+    let mut gate = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, hashtext($2))")
+        .bind(store::ATTEMPT_LOCK_CLASS)
+        .bind(&key)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+
     let mut burst = tokio::task::JoinSet::new();
-    for _ in 0..20 {
+    for _ in 0..BURST {
         let pool = pool.clone();
         burst.spawn(async move { store::login(&pool, "bob", PW, None).await.is_ok() });
     }
+    // Wait, without a timer, until every attempt waits on the gate. Locks
+    // are listed for the whole cluster, so only this database's count.
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND classid = $1::oid AND objid = hashtext($2)::oid AND objsubid = 2",
+        )
+        .bind(store::ATTEMPT_LOCK_CLASS)
+        .bind(&key)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        if waiting == BURST as i64 {
+            break;
+        }
+        assert!(
+            burst.try_join_next().is_none(),
+            "an attempt finished without waiting for the throttle"
+        );
+        tokio::task::yield_now().await;
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2))")
+        .bind(store::ATTEMPT_LOCK_CLASS)
+        .bind(&key)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    drop(gate);
+
     let mut accepted = 0;
     while let Some(ok) = burst.join_next().await {
         accepted += usize::from(ok.unwrap());
     }
-    assert!(accepted <= 1, "{accepted} logins got past the throttle");
+    assert_eq!(accepted, 1, "exactly the first attempt gets in");
     // Only wrong passwords count as failures, as before.
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_login_failures")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(rows, store::MAX_FAILURES - 1);
+    pool.close().await;
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
