@@ -742,9 +742,10 @@ issue #47, D10).
   Dovecot master-user login, an SMTP submission sink, an HTTP stub for the provisioning API).
   They are loopback, plaintext and deliberately partial; `tests/fakes.rs` tests them. Code
   checked against them has INTEGRATION evidence against a fake, not against mailcow.
-- DOCS: `python3 scripts/check-docs.py` checks JSON, local links, and that every path given
-  to `.route(...)` in crate sources is in a route table here, and every path in those tables
-  is served (test code is left out; `{id}` matches by name).
+- DOCS: `python3 scripts/check-docs.py` checks JSON, local links, and that every method and
+  path given to `.route(...)` in crate sources (`get(...)`, `post(a).delete(b)`, ...) is in a
+  route table here, and every method and path in those tables is served (test code is left
+  out; `{id}` matches by name; a route whose methods it cannot read is an error).
 - LIVE / PRODUCT: none. Nothing is deployed.
 
 Run locally:
