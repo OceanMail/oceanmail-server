@@ -1,0 +1,17 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "A v2 signing key is base64url without padding.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "refused:format",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJjYWxsX3NpZ24iOiJ3a3JwIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2IiwiZm9ybWF0Ijoib2NlYW5tYWlsLXN0YXRpb24ta2V5LXJlY29yZCIsImlzc3VlZF9hdCI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwia2V5X2lkIjoiMDJkNDQ5YTMxZmJiMjY3YzhmMzUyZTk5NjhhNzllM2UiLCJraW5kIjoia2V5Iiwibm90X2FmdGVyIjoiMjAyOC0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJvY3BfbGlua19rZXkiOm51bGwsInNlYWxpbmdfa2V5Ijp7ImFsZyI6IngyNTUxOSIsInB1YmxpY19rZXkiOiJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFIn0sInNlcmlhbCI6MSwic2lnbmluZ19rZXkiOnsiYWxnIjoiZWQyNTUxOSIsInB1YmxpY19rZXkiOiJub3QgYmFzZTY0dXJsISJ9LCJzaWduaW5nX2tleV9pZCI6ImRlMTM0OWMxMDVmZmUyOWFiMTBiNjg0OTI5ODZhYTZjIiwidGxzX2NlcnRfc2hhMjU2IjoiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsInYiOjJ9",
+        "signature": "ecljUWkxhQcudjKGj6If9dR1XczJzX6vCjldjIMFXljXmEu4i3KHXr1PqsgHnK43uX3xRDb33nNfoY7XaRnhDA"
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "call_sign": "wkrp",
+  "current": 2,
+  "description": "A v2 record with a higher serial replaces a v1 record.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "v2:key",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6Miwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndrcnAiLCJzZXJpYWwiOjIsImtleV9pZCI6ImI2YWNjYTgxYTA5MzlhODU2YzM1ZTRjNDE4OGU5NWI5Iiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IkVoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaElTRWhJU0VoSVNFaEkifSwic2lnbmluZ19rZXlfaWQiOiI5ZjcyZWEwY2Y0OTUzNmUzYzY2Yzc4N2Y3MDUxODZkZiIsInNpZ25pbmdfa2V5Ijp7ImFsZyI6ImVkMjU1MTkiLCJwdWJsaWNfa2V5IjoiSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSSJ9LCJ0bHNfY2VydF9zaGEyNTYiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwib2NwX2xpbmtfa2V5IjpudWxsLCJpc3N1ZWRfYXQiOiIyMDI3LTAxLTE1VDEyOjAwOjAwWiIsIm5vdF9iZWZvcmUiOiIyMDI3LTAxLTE1VDEyOjAwOjAwWiIsIm5vdF9hZnRlciI6IjIwMjgtMDEtMTVUMTI6MDA6MDBaIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2In0",
+        "signature": "bwixvDnULrX_qKhGvg7DfFvu-FB2-DUbIE4ueMEsvyL0ZmwmKHWptQlq0Mljt6DhfaBwqpMDvlbPw85rJKQEBA"
+      }
+    },
+    {
+      "expect": "v1:key",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndrcnAiLCJzZXJpYWwiOjEsImtleV9pZCI6IjAyZDQ0OWEzMWZiYjI2N2M4ZjM1MmU5OTY4YTc5ZTNlIiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkUifSwidGxzX2NlcnRfc2hhMjU2IjoiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYmVmb3JlIjoiMjAyNy0wMS0xNVQxMjowMDowMFoiLCJub3RfYWZ0ZXIiOiIyMDI4LTAxLTE1VDEyOjAwOjAwWiIsImRpcmVjdG9yeV9rZXlfaWQiOiJmZTgxMmMxMmYzYWI0Y2U2YWM1ZGI2OWFjMzUyZjkwNiJ9",
+        "signature": "lQj-v9VvTSWghSLF06nlMkB66Ag3fabddo_GVysKI9hqH5Pap7KNY3u0XmkpI2gzEqcKQcL2Kkb8b3bGs_-1AQ"
+      }
+    }
+  ]
+}

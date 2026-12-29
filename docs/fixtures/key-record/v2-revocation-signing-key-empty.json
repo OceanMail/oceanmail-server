@@ -1,0 +1,17 @@
+{
+  "call_sign": "wkrp",
+  "current": null,
+  "description": "A v2 revocation whose signing_key is not null but does not parse either (an empty object) is refused, not read as null.",
+  "directory_public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "now": "2027-01-16T12:00:00Z",
+  "records": [
+    {
+      "expect": "refused:format",
+      "signed": {
+        "directory_key_id": "fe812c12f3ab4ce6ac5db69ac352f906",
+        "record": "eyJjYWxsX3NpZ24iOiJ3a3JwIiwiZGlyZWN0b3J5X2tleV9pZCI6ImZlODEyYzEyZjNhYjRjZTZhYzVkYjY5YWMzNTJmOTA2IiwiZm9ybWF0Ijoib2NlYW5tYWlsLXN0YXRpb24ta2V5LXJlY29yZCIsImlzc3VlZF9hdCI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwia2V5X2lkIjpudWxsLCJraW5kIjoicmV2b2NhdGlvbiIsIm5vdF9hZnRlciI6bnVsbCwibm90X2JlZm9yZSI6IjIwMjctMDEtMTVUMTI6MDA6MDBaIiwib2NwX2xpbmtfa2V5IjpudWxsLCJzZWFsaW5nX2tleSI6bnVsbCwic2VyaWFsIjoxLCJzaWduaW5nX2tleSI6e30sInNpZ25pbmdfa2V5X2lkIjpudWxsLCJ0bHNfY2VydF9zaGEyNTYiOm51bGwsInYiOjJ9",
+        "signature": "FMltnorAAKBIN34AM_om56RpPEErZwfbmnPsva8Z9o--J3nboTU1fR7LPTQOQCsCB_7bRB1zEoa4d_PKohraAQ"
+      }
+    }
+  ]
+}
