@@ -1211,3 +1211,203 @@ async fn a_worker_stops_sending_once_its_claim_is_gone(pool: PgPool) {
     // Nothing stored: the row is left for whoever holds the message now.
     assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Sending);
 }
+
+/// Set recipient `idx` of `id` to `status`, as a restore can leave it.
+async fn set_status(pool: &PgPool, id: Uuid, idx: i16, status: &str) {
+    sqlx::query("UPDATE outbound_recipients SET status = $3 WHERE message_id = $1 AND idx = $2")
+        .bind(id)
+        .bind(idx)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn finished(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT finished_at IS NOT NULL FROM outbound_messages WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// After a restore (server #162): give up chosen recipients only, and record
+/// rows left `sending` as unknown without SMTP.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn give_up_chosen_recipients_and_reconcile_sending_rows(pool: PgPool) {
+    let a = alice(&pool).await;
+    let id = enqueue(
+        &pool,
+        a,
+        &[
+            "bob@example.org",
+            "carol@example.org",
+            "dave@example.org",
+            "erin@example.org",
+            "frank@example.org",
+        ],
+    )
+    .await;
+    // A restored state: mailcow took the message for Bob before the dump,
+    // Carol's send was in flight, Dave and Frank wait, Erin is held.
+    set_status(&pool, id, 0, "delivered").await;
+    set_status(&pool, id, 1, "sending").await;
+    set_status(&pool, id, 3, "unknown").await;
+
+    // `held` lists Erin only; with waiting recipients it adds Dave and
+    // Frank, so the operator has every idx to choose from. Carol, `sending`,
+    // is in neither list.
+    let idx = |h: Vec<outbound::HeldRecipient>| h.iter().map(|r| r.idx).collect::<Vec<_>>();
+    assert_eq!(idx(outbound::held(&pool, None).await.unwrap()), [3]);
+    let mut all = idx(outbound::held_with(&pool, Some(&key()), true)
+        .await
+        .unwrap());
+    all.sort_unstable();
+    assert_eq!(all, [2, 3, 4]);
+    let listed = audit_details(&pool, "outbound.held_listed").await;
+    assert_eq!(
+        (
+            listed[0]["waiting_included"].clone(),
+            listed[1]["waiting_included"].clone()
+        ),
+        (false.into(), true.into())
+    );
+    assert!(!listed[1].to_string().contains("example.org"));
+
+    // Refusals change nothing and audit nothing.
+    for (idxs, ok) in [
+        (vec![2, 1], "sending"),
+        (vec![0], "delivered"),
+        (vec![2, 9], "no recipient"),
+    ] {
+        let err = outbound::give_up_recipients(&pool, id, &idxs)
+            .await
+            .expect_err(ok);
+        match (ok, err) {
+            ("sending", OutboundError::RecipientFinal { idx: 1, status }) => {
+                assert_eq!(status, "sending")
+            }
+            ("delivered", OutboundError::RecipientFinal { idx: 0, status }) => {
+                assert_eq!(status, "delivered")
+            }
+            ("no recipient", OutboundError::NoRecipient(9)) => {}
+            (what, err) => panic!("{what}: {err:?}"),
+        }
+    }
+    assert!(audit_details(&pool, "outbound.given_up").await.is_empty());
+
+    // Dave only. Carol being `sending` does not block it, and the message is
+    // not finished while Carol and Frank are still open.
+    assert_eq!(
+        outbound::give_up_recipients(&pool, id, &[2]).await.unwrap(),
+        1
+    );
+    let s = states(&pool, id).await;
+    assert_eq!(
+        s.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [
+            RecipientStatus::Delivered,
+            RecipientStatus::Sending,
+            RecipientStatus::Expired,
+            RecipientStatus::Unknown,
+            RecipientStatus::Pending,
+        ]
+    );
+    assert!(!finished(&pool, id).await);
+    // The message-wide command still waits for the `sending` row.
+    assert!(matches!(
+        outbound::give_up(&pool, id).await,
+        Err(OutboundError::Busy)
+    ));
+
+    // Reconcile records Carol as unknown, without SMTP.
+    assert_eq!(outbound::reconcile(&pool).await.unwrap(), 1);
+    assert_eq!(states(&pool, id).await[1].status, RecipientStatus::Unknown);
+    let audit = audit_details(&pool, "outbound.reconciled").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["unknown"], 1);
+    assert!(!audit[0].to_string().contains("example.org"));
+    // Nothing left to reconcile.
+    assert_eq!(outbound::reconcile(&pool).await.unwrap(), 0);
+    assert_eq!(audit_details(&pool, "outbound.reconciled").await.len(), 1);
+
+    // Carol (named twice) and Frank: nothing is left open, so the message
+    // finishes now. Erin stays held for the operator.
+    assert_eq!(
+        outbound::give_up_recipients(&pool, id, &[4, 1, 1])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        states(&pool, id)
+            .await
+            .iter()
+            .map(|r| r.status)
+            .collect::<Vec<_>>(),
+        [
+            RecipientStatus::Delivered,
+            RecipientStatus::Expired,
+            RecipientStatus::Expired,
+            RecipientStatus::Unknown,
+            RecipientStatus::Expired,
+        ]
+    );
+    assert!(finished(&pool, id).await);
+    let audit = audit_details(&pool, "outbound.given_up").await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(
+        (audit[0]["expired"].clone(), audit[0]["chosen"].clone()),
+        (1.into(), 1.into())
+    );
+    assert_eq!(
+        (audit[1]["expired"].clone(), audit[1]["chosen"].clone()),
+        (2.into(), 2.into())
+    );
+    assert!(!audit[1].to_string().contains("example.org"));
+
+    assert!(matches!(
+        outbound::give_up_recipients(&pool, Uuid::new_v4(), &[0]).await,
+        Err(OutboundError::NoMessage)
+    ));
+}
+
+/// A worker holds the message: neither command touches it.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn reconcile_and_chosen_give_up_leave_a_leased_message_alone(pool: PgPool) {
+    let a = alice(&pool).await;
+    let id = enqueue(&pool, a, &["bob@example.org", "carol@example.org"]).await;
+    set_status(&pool, id, 0, "sending").await;
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbound::reconcile(&pool).await.unwrap(), 0);
+    assert!(matches!(
+        outbound::give_up_recipients(&pool, id, &[1]).await,
+        Err(OutboundError::Busy)
+    ));
+    assert_eq!(
+        statuses(&states(&pool, id).await),
+        vec![
+            ("bob@example.org", RecipientStatus::Sending),
+            ("carol@example.org", RecipientStatus::Pending),
+        ]
+    );
+    assert!(audit_details(&pool, "outbound.reconciled").await.is_empty());
+    assert!(audit_details(&pool, "outbound.given_up").await.is_empty());
+
+    // Once the lease has passed, reconcile acts as a worker taking over would.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbound::reconcile(&pool).await.unwrap(), 1);
+    assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Unknown);
+}
