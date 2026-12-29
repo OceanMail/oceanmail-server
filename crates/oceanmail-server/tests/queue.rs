@@ -897,3 +897,109 @@ async fn wait_for_lock_waiters(pool: &PgPool, n: i64) {
     }
     panic!("{n} sessions never waited on a lock");
 }
+
+/// `oceanmail-server home depart` (server #161): the operator ends a grant
+/// the way the holder does, the account's queue at that Station is
+/// cancelled, and the audit event says the operator did it.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn operator_departure_cancels_like_the_holders(pool: PgPool) {
+    use oceanmail_server::home::store::HomeError;
+
+    let ca = ca();
+    let bob = accounts::create(&pool, "bob", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let carol = accounts::create(&pool, "carol", AccountKind::Person, PW)
+        .await
+        .unwrap()
+        .id;
+    let a = approve(&pool, &ca.ca, "kd7aaa").await;
+    let b = approve(&pool, &ca.ca, "kd7bbb").await;
+    grant(&pool, a, "bob", bob, "kd7aaa").await;
+    grant(&pool, b, "bob", bob, "kd7bbb").await;
+    grant(&pool, a, "carol", carol, "kd7aaa").await;
+    let ids = deliver(&pool, bob, 2).await;
+    deliver(&pool, carol, 1).await;
+
+    // Names as an operator types them: case and spaces do not matter.
+    home::operator_depart(&pool, " BOB ", "KD7AAA")
+        .await
+        .unwrap();
+    let qa = queue(&pool, a).await;
+    assert!(
+        qa.iter()
+            .filter(|r| ids.contains(&r.0))
+            .all(|r| r.1 == "cancelled" && r.2.as_deref() == Some("departed"))
+    );
+    assert!(
+        qa.iter()
+            .filter(|r| !ids.contains(&r.0))
+            .all(|r| r.1 == "queued"),
+        "Carol's row stays"
+    );
+    assert_eq!(
+        statuses(&queue(&pool, b).await),
+        [("queued", None), ("queued", None)],
+        "the other Station's grant is untouched"
+    );
+    assert_eq!(
+        home::delivery_stations(&pool, bob).await.unwrap(),
+        ["kd7bbb"]
+    );
+
+    let (subject, detail): (Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT subject, detail FROM audit_events \
+         WHERE domain = 'home' AND action = 'grant.departed_by_operator'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(subject, Some(bob.to_string()));
+    assert_eq!(detail, serde_json::json!({ "station_id": a }));
+
+    // Refusals change nothing.
+    assert!(matches!(
+        home::operator_depart(&pool, "bob", "kd7aaa").await,
+        Err(HomeError::NoGrant)
+    ));
+    assert!(matches!(
+        home::operator_depart(&pool, "nobody", "kd7aaa").await,
+        Err(HomeError::NoAccount)
+    ));
+    assert!(matches!(
+        home::operator_depart(&pool, "not a name!", "kd7aaa").await,
+        Err(HomeError::NoAccount)
+    ));
+    assert!(matches!(
+        home::operator_depart(&pool, "bob", "n0call").await,
+        Err(HomeError::NoStation)
+    ));
+    let operator_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'grant.departed_by_operator'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operator_events, 1);
+
+    // A disabled account keeps its grants, and the operator can still end them.
+    accounts::disable(&pool, "carol").await.unwrap();
+    assert_eq!(
+        home::delivery_stations(&pool, carol).await.unwrap(),
+        ["kd7aaa"]
+    );
+    home::operator_depart(&pool, "carol", "kd7aaa")
+        .await
+        .unwrap();
+    assert!(
+        home::delivery_stations(&pool, carol)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        queue(&pool, a).await.iter().all(|r| r.1 == "cancelled"),
+        "Carol's row is cancelled too"
+    );
+}

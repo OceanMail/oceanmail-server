@@ -360,6 +360,13 @@ login (provisional rule, option A of #11).
 | `POST /v0/me/stations/{call_sign}/confirm` | account session | confirm a pending join |
 | `POST /v0/me/stations/{call_sign}/depart` | account session | leave a Station |
 
+The operator command `oceanmail-server home depart ACCOUNT CALL_SIGN` (#161) ends a grant the
+same way as the holder's departure: at once, with the account's queue at that Station
+cancelled. It works for a disabled account too, and it refuses an unknown account, an unknown
+Station, or a grant that has already ended. Audit `home` / `grant.departed_by_operator`
+(`grant.departed_by_holder` for the holder). It is meant for after a restore
+([BACKUP_RESTORE.md](BACKUP_RESTORE.md) section 4).
+
 Not implemented: holder-signed joins (ADR-023 point 7).
 
 ## Sync between mailcow and Stations (design note)
@@ -637,7 +644,11 @@ is lab only (Q25). Contract: [KEY_DIRECTORY.md](KEY_DIRECTORY.md).
 The same key signs **Band 1 promotion records** for urgent public updates, under a separate
 signing prefix (#3, owner decision 2026-12-21). `keys::promotion` holds the reference
 Station-side checks: signature, shape, expiry, scope and replay. A promotion is only ever
-Band 1. Nothing signs or serves records yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
+Band 1. The operator command `oceanmail-server promotion sign` (#153) stands in for
+Harbormaster: it checks the scope (the Grid, or registered Stations that are not disabled),
+signs a record valid for at most `MAX_PROMOTION_LIFETIME`, records `keys` /
+`promotion.signed` with the Operator's name, and prints the record. Nothing serves records
+to Stations yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
 
 ## Retention and cleanup (provisional)
 
