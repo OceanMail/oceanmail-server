@@ -52,9 +52,10 @@ const USAGE: &str = "usage:
   oceanmail-server promotion sign --item-id HEX --item-size BYTES --operator NAME
                    (--grid | --call-sign CALL_SIGN ...) [--lifetime MINUTES]
   oceanmail-server promotion withdraw PROMOTION_ID --operator NAME
-  oceanmail-server outbound held [--show-addresses]
+  oceanmail-server outbound held [--show-addresses] [--waiting]
   oceanmail-server outbound release [--unknown] MESSAGE_ID
-  oceanmail-server outbound give-up MESSAGE_ID";
+  oceanmail-server outbound give-up MESSAGE_ID [--recipient IDX ...]
+  oceanmail-server outbound reconcile";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -215,21 +216,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         ["outbound", "held", rest @ ..] => {
-            let show = match rest {
-                [] => false,
-                ["--show-addresses"] => true,
-                _ => return Err(USAGE.into()),
-            };
+            let (mut show, mut waiting) = (false, false);
+            for flag in rest {
+                match *flag {
+                    "--show-addresses" if !show => show = true,
+                    "--waiting" if !waiting => waiting = true,
+                    _ => return Err(USAGE.into()),
+                }
+            }
             let key = if show {
                 Some(mail::crypto::MailKey::from_config(&config)?)
             } else {
                 None
             };
-            let held = mail::outbound::held(&pool, key.as_ref()).await?;
+            let held = mail::outbound::held_with(&pool, key.as_ref(), waiting).await?;
             for h in &held {
                 println!("{}", serde_json::to_string(h)?);
             }
-            eprintln!("{} recipient(s) held", held.len());
+            if waiting {
+                eprintln!("{} recipient(s) held or waiting", held.len());
+            } else {
+                eprintln!("{} recipient(s) held", held.len());
+            }
             let unreadable = held.iter().filter(|h| h.unreadable).count();
             if unreadable > 0 {
                 eprintln!(
@@ -268,6 +276,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["outbound", "give-up", id] => {
             let n = mail::outbound::give_up(&pool, id.parse()?).await?;
             println!("{n} recipient(s) marked expired");
+            Ok(())
+        }
+        ["outbound", "give-up", id, rest @ ..] => {
+            let mut idxs = Vec::new();
+            for pair in rest.chunks(2) {
+                match pair {
+                    ["--recipient", idx] => idxs.push(
+                        idx.parse::<i16>()
+                            .map_err(|_| "--recipient takes the idx that `outbound held` shows")?,
+                    ),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            let n = mail::outbound::give_up_recipients(&pool, id.parse()?, &idxs).await?;
+            println!("{n} recipient(s) marked expired");
+            Ok(())
+        }
+        ["outbound", "reconcile"] => {
+            let n = mail::outbound::reconcile(&pool).await?;
+            println!("{n} recipient(s) left `sending` recorded as unknown (see `outbound held`)");
             Ok(())
         }
         _ => Err(USAGE.into()),
