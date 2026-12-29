@@ -69,15 +69,18 @@ def _literal_end(text: str, i: int) -> int | None:
     return None
 
 
-def _strip_comments(text: str) -> str:
+def _strip_comments(text: str, blank_literals: bool = False) -> str:
     """`text` with Rust `//` and `/* */` comments blanked out (newlines kept),
-    so a commented-out `.route(...)` is not counted as served. String and
-    char literals are kept as they are."""
+    so a commented-out `.route(...)` is not counted as served. Block comments
+    nest, as in Rust. String and char literals are kept as they are, or with
+    their contents blanked when `blank_literals` is set, so that a string such
+    as `"use .route(path, handler)"` is not taken for a route."""
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
         if (end := _literal_end(text, i)) is not None:
-            out.append(text[i:end])
+            lit = text[i:end]
+            out.append(lit[0] + re.sub(r'[^\n]', ' ', lit[1:]) if blank_literals else lit)
             i = end
         elif text.startswith('//', i):
             j = text.find('\n', i)
@@ -85,8 +88,14 @@ def _strip_comments(text: str) -> str:
             out.append(' ' * (j - i))
             i = j
         elif text.startswith('/*', i):
-            j = text.find('*/', i + 2)
-            j = n if j < 0 else j + 2
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith('/*', j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith('*/', j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
             out.append(re.sub(r'[^\n]', ' ', text[i:j]))
             i = j
         else:
@@ -163,8 +172,11 @@ def served_routes(root: Path, paths: list[str]) -> tuple[dict[tuple[str, str], s
         if not (name.startswith('crates/') and '/src/' in name and name.endswith('.rs')):
             continue
         text = (root / name).read_text(encoding='utf-8').split('#[cfg(test)]', 1)[0]
+        # Route calls are found where strings are blanked, and read where
+        # they are kept; both have the same offsets.
+        code = _strip_comments(text, blank_literals=True)
         text = _strip_comments(text)
-        for call in ROUTE_CALL.finditer(text):
+        for call in ROUTE_CALL.finditer(code):
             args, _ = _call_args(text, call.end() - 1)
             path = re.fullmatch(r'\s*"(/[^"]*)"\s*', args[0]) if args else None
             if not path:
