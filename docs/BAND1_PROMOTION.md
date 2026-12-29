@@ -1,9 +1,10 @@
 # Band 1 promotion records (v1, proposed)
 
 Status: **PROPOSED** contract. The reference verifier is implemented, along with the
-signing function and the fixtures. The request flow, from a Harbormaster Operator to the
-Wharf, is not implemented, and neither is the route that carries records to Stations
-(see [Open](#open)). Issue: #3 (Server Q10).
+signing function and the fixtures. Until Harbormaster exists, the operator command
+`oceanmail-server promotion sign` stands in for the request flow (see [Signing a record on
+the Wharf](#signing-a-record-on-the-wharf)). The route that carries records to Stations is
+not implemented (see [Open](#open)). Issues: #3 (Server Q10), #153.
 
 [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md)
 and ADR-009 let only an authenticated, authorized Server designation move eligible public
@@ -155,12 +156,44 @@ file from disk as a Station would.
 The Station runs these as negative tests of its own verifier (#3, criterion 4: a Station
 issue, filed once this contract lands).
 
+## Signing a record on the Wharf
+
+Until Harbormaster exists (Open 1), an operator on the Wharf signs a promotion record with:
+
+```
+oceanmail-server promotion sign --item-id HEX --item-size BYTES --operator NAME \
+    (--grid | --call-sign CALL_SIGN ...) [--lifetime MINUTES]
+```
+
+- Like `keys sign`, the command loads the directory key from `OCEANMAIL_KEY_DIRECTORY_DIR`
+  itself. The serving process never loads it.
+- `--item-id` is the item's fingerprint, 32 hex digits (written in lowercase). `--item-size`
+  is its size in bytes, more than 0.
+- `--operator` is the name of the Harbormaster Operator who asked: 1 to 64 characters, no
+  control characters.
+- The scope is `--grid`, or one or more `--call-sign`. Each named Station must be registered
+  and not disabled. Call signs are normalized like Station names, and a repeated one is
+  listed once.
+- `--lifetime` is 1 minute to `MAX_PROMOTION_LIFETIME` (1440 minutes), and that maximum is
+  the default. The record has a new random `promotion_id`, `issued_at` now, and
+  `expires_at` `issued_at` plus the lifetime.
+- The command prints the record in its carried form (`record`, `signature`,
+  `directory_key_id`) on one line of standard output. Until carriage exists (Open 2), the
+  operator hands that on.
+- It records the audit event `keys` / `promotion.signed`. The event's subject is the
+  `promotion_id`, and its detail holds the Operator's name, `promotion_id`, `item_id`, the
+  scope kind (`grid` or `call_signs`), the number of call signs and `expires_at` (Unix
+  seconds). It holds no record bytes. The record is printed only after the event is
+  committed.
+- It does not sign withdrawals yet.
+
 ## Open
 
 1. **The request flow.** A Harbormaster Operator's request reaches the Wharf through the
    internal API (`HARBORMASTER_API.md`, proposed in #136; not in its 0.1), and the Wharf
-   signs it. Until Harbormaster exists, an operator command on the Wharf can stand in for
-   it. Its audit event must name the Operator.
+   signs it. Until Harbormaster exists, `oceanmail-server promotion sign` stands in for
+   it, and its audit event names the Operator (#153). It signs promotions only, not
+   withdrawals.
 2. **Carriage to Stations.** Records ride the gateway exchange (`GATEWAY_API.md` (proposed in #136))
    and Band 1 broadcasts. Records are public and signed, so any path is safe. The route and
    the OCP item kind are not specified yet.
