@@ -1321,6 +1321,16 @@ pub async fn reconcile(db: &PgPool) -> Result<u64, OutboundError> {
         let Some((size, sha)) = row else {
             continue;
         };
+        // Take the lease from a worker whose lease has passed but which may
+        // still be running (a pause, a database outage): its renewal checks
+        // the token, so it stops instead of sending on, as after another
+        // worker's takeover.
+        sqlx::query(
+            "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         let n = sqlx::query(
             "UPDATE outbound_recipients SET status = 'unknown', reply_code = NULL, \
                detail_sealed = NULL, updated_at = now() \
@@ -1365,6 +1375,14 @@ async fn lock_message(tx: &mut PgConnection, message_id: Uuid) -> Result<AuditBa
     if leased {
         return Err(OutboundError::Busy);
     }
+    // A worker whose lease has passed may still be running: take its token,
+    // so its next renewal fails and it stops.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = NULL, lease_token = NULL WHERE id = $1",
+    )
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?;
     Ok(AuditBase {
         id: message_id,
         size,

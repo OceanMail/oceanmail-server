@@ -610,7 +610,9 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   - `outbound reconcile` (#162) records as `unknown` every `sending` recipient of a message
     whose lease has passed, without SMTP: the rule a worker applies when it takes such a
     message over. It is safe next to a running worker, and it is meant for after a restore,
-    with mailcow SMTP off.
+    with mailcow SMTP off. Like a takeover, it clears the message's lease token, so a worker
+    that was only paused fails its next renewal and stops. `give-up --recipient` does the same
+    for a message whose lease has passed.
 - Audit events `outbound.queued`, `outbound.attempt`, `outbound.interrupted`,
   `outbound.cancelled`, `outbound.unreadable`, `outbound.held_listed`,
   `outbound.released`, `outbound.given_up` (with `chosen` for named recipients) and

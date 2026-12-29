@@ -1400,9 +1400,12 @@ async fn reconcile_and_chosen_give_up_leave_a_leased_message_alone(pool: PgPool)
     assert!(audit_details(&pool, "outbound.reconciled").await.is_empty());
     assert!(audit_details(&pool, "outbound.given_up").await.is_empty());
 
-    // Once the lease has passed, reconcile acts as a worker taking over would.
+    // Once the lease has passed, reconcile acts as a worker taking over would,
+    // and takes the lease token, so a worker that was only paused fails its
+    // next renewal and stops instead of sending on.
     sqlx::query(
-        "UPDATE outbound_messages SET lease_until = now() - interval '1 second' WHERE id = $1",
+        "UPDATE outbound_messages SET lease_until = now() - interval '1 second', \
+           lease_token = gen_random_uuid() WHERE id = $1",
     )
     .bind(id)
     .execute(&pool)
@@ -1410,4 +1413,32 @@ async fn reconcile_and_chosen_give_up_leave_a_leased_message_alone(pool: PgPool)
     .unwrap();
     assert_eq!(outbound::reconcile(&pool).await.unwrap(), 1);
     assert_eq!(states(&pool, id).await[0].status, RecipientStatus::Unknown);
+    let token: Option<Uuid> =
+        sqlx::query_scalar("SELECT lease_token FROM outbound_messages WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token, None);
+
+    // The same for a chosen give-up after a lease has passed.
+    sqlx::query(
+        "UPDATE outbound_messages SET lease_until = now() - interval '1 second', \
+           lease_token = gen_random_uuid() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        outbound::give_up_recipients(&pool, id, &[1]).await.unwrap(),
+        1
+    );
+    let token: Option<Uuid> =
+        sqlx::query_scalar("SELECT lease_token FROM outbound_messages WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token, None);
 }
