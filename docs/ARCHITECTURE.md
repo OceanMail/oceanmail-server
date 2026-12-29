@@ -603,10 +603,24 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
     `expired` (final).
   - `release` and `give-up` refuse a message a worker holds (unexpired lease, or rows
     still `sending`); try again after the attempt.
+  - `outbound give-up MESSAGE_ID --recipient IDX ...` (#162) marks only the chosen
+    recipients `expired`, by the `idx` that `outbound held` prints (`outbound held --waiting`
+    also lists recipients still `pending` or `deferred`; its audit event says so). It refuses the whole
+    call if a chosen recipient does not exist, is `sending` or already has a final result,
+    and refuses a message with an unexpired lease. Another recipient that is `sending`
+    does not block it. When nothing is left waiting or sending, the message counts as
+    finished from that decision.
+  - `outbound reconcile` (#162) records as `unknown` every `sending` recipient of a message
+    whose lease has passed, without SMTP: the rule a worker applies when it takes such a
+    message over. It is safe next to a running worker, and it is meant for after a restore,
+    with mailcow SMTP off. Like a takeover, it clears the message's lease token, so a worker
+    that was only paused fails its next renewal and stops. `give-up --recipient` does the same
+    for a message whose lease has passed.
 - Audit events `outbound.queued`, `outbound.attempt`, `outbound.interrupted`,
   `outbound.cancelled`, `outbound.unreadable`, `outbound.held_listed`,
-  `outbound.released` and `outbound.given_up` carry the size, SHA-256, attempt number
-  and recipient counts only.
+  `outbound.released`, `outbound.given_up` (with `chosen` for named recipients) and
+  `outbound.reconciled` carry the size, SHA-256, attempt number and recipient counts
+  only.
 - The retention pass (`outbound::purge_finished`, Forgejo server #26) deletes a message
   and its recipient rows `OCEANMAIL_RETENTION_OUTBOUND_DAYS` after it finished. The copy
   that is kept is mailcow's (ADR-027 decision 5): the Wharf keeps state only. A message
@@ -649,7 +663,9 @@ Station-side checks: signature, shape, expiry, scope and replay. A promotion is 
 Band 1. The operator command `oceanmail-server promotion sign` (#153) stands in for
 Harbormaster: it checks the scope (the Grid, or registered Stations that are not disabled),
 signs a record valid for at most `MAX_PROMOTION_LIFETIME`, records `keys` /
-`promotion.signed` with the Operator's name, and prints the record. Nothing serves records
+`promotion.signed` with the Operator's name, and prints the record. `promotion withdraw`
+(#171) signs a withdrawal with the promotion's item, scope and `expires_at`, kept in
+`band1_promotions` (migration `0026`), and records `promotion.withdrawn`. Nothing serves records
 to Stations yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
 
 ## Retention and cleanup (provisional)

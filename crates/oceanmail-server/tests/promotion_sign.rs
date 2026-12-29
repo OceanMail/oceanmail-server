@@ -75,8 +75,9 @@ async fn a_signed_record_verifies_and_is_admitted_by_a_covered_station(pool: PgP
     assert_eq!(p.item_size, 18_432);
     assert!(!p.scope.grid);
     assert_eq!(p.scope.call_signs, ["kd7abc"], "normalized, once");
-    assert_eq!(p.issued_at, now);
-    assert_eq!(p.expires_at, now + MAX_PROMOTION_LIFETIME);
+    let whole = now.replace_nanosecond(0).unwrap();
+    assert_eq!(p.issued_at, whole, "whole seconds");
+    assert_eq!(p.expires_at, whole + MAX_PROMOTION_LIFETIME);
     assert_eq!(p.check("kd7abc", now), Ok(()));
     assert_eq!(p.check("wkrp", now), Err(Refusal::WrongScope));
 
@@ -100,7 +101,7 @@ async fn a_signed_record_verifies_and_is_admitted_by_a_covered_station(pool: PgP
     let g = issue::sign(&pool, &key.signer, &grid, now).await.unwrap();
     let gp = g.verify(key.signer.public_key()).unwrap();
     assert!(gp.scope.grid && gp.scope.call_signs.is_empty());
-    assert_eq!(gp.expires_at, now + Duration::minutes(90));
+    assert_eq!(gp.expires_at, whole + Duration::minutes(90));
     assert_eq!(gp.check("wkrp", now), Ok(()));
     assert_ne!(gp.promotion_id, p.promotion_id);
 
@@ -197,4 +198,122 @@ async fn refusals_sign_nothing_and_audit_nothing(pool: PgPool) {
         assert!(expected(&err), "{name}: {err:?}");
     }
     assert!(audit_rows(&pool).await.is_empty());
+}
+
+/// `promotion withdraw` (server #171): a withdrawal of a promotion this
+/// Wharf signed, with its item, scope and expiry, that Stations act on in
+/// either arrival order.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_withdrawal_cancels_the_promotion_in_either_order(pool: PgPool) {
+    let wharf = support::station::wharf(&pool).await;
+    wharf.station(&pool, "wkrp").await;
+    let key = key();
+    let pk = key.signer.public_key();
+    let t0 = OffsetDateTime::now_utc();
+    let mut req = request(&["kd7abc", "wkrp"]);
+    req.lifetime = Some(Duration::hours(6));
+    let promo = issue::sign(&pool, &key.signer, &req, t0).await.unwrap();
+    let p = promo.verify(pk).unwrap();
+
+    let t1 = t0 + Duration::minutes(10);
+    let w = issue::withdraw(&pool, &key.signer, p.promotion_id, " Ben Operator ", t1)
+        .await
+        .unwrap();
+    let wp = w.verify(pk).unwrap();
+    assert_eq!(wp.kind, PromotionKind::Withdrawal);
+    assert_eq!(wp.promotion_id, p.promotion_id);
+    assert_eq!(wp.item_id, p.item_id);
+    assert_eq!(wp.item_size, p.item_size);
+    assert_eq!(wp.scope, p.scope);
+    assert_eq!(wp.issued_at, t1.replace_nanosecond(0).unwrap());
+    assert_eq!(wp.expires_at, p.expires_at, "the Wharf's duty");
+
+    // Promotion first, then the withdrawal.
+    let mut guard = ReplayGuard::default();
+    assert!(matches!(
+        guard.admit(&promo, pk, "wkrp", t1),
+        Ok(Admitted::Band1 { .. })
+    ));
+    assert_eq!(
+        guard.admit(&w, pk, "wkrp", t1),
+        Ok(Admitted::Withdrawn {
+            promotion_id: p.promotion_id
+        })
+    );
+    assert_eq!(guard.admit(&promo, pk, "wkrp", t1), Err(Refusal::Withdrawn));
+    // The withdrawal first: the late promotion is refused.
+    let mut guard = ReplayGuard::default();
+    assert!(matches!(
+        guard.admit(&w, pk, "kd7abc", t1),
+        Ok(Admitted::Withdrawn { .. })
+    ));
+    assert_eq!(
+        guard.admit(&promo, pk, "kd7abc", t1),
+        Err(Refusal::Withdrawn)
+    );
+
+    // A second withdrawal is refused, and so is an unknown id.
+    assert!(matches!(
+        issue::withdraw(&pool, &key.signer, p.promotion_id, "ben", t1).await,
+        Err(IssueError::AlreadyWithdrawn)
+    ));
+    assert!(matches!(
+        issue::withdraw(&pool, &key.signer, Uuid::new_v4(), "ben", t1).await,
+        Err(IssueError::NoPromotion)
+    ));
+
+    // An expired promotion has nothing left to withdraw.
+    let mut short = request(&[]);
+    short.lifetime = Some(Duration::minutes(30));
+    let old = issue::sign(&pool, &key.signer, &short, t0 - Duration::hours(1))
+        .await
+        .unwrap()
+        .verify(pk)
+        .unwrap();
+    assert!(matches!(
+        issue::withdraw(&pool, &key.signer, old.promotion_id, "ben", t0).await,
+        Err(IssueError::Expired)
+    ));
+    // So is a withdrawal with no Operator, and it changes nothing.
+    let mut live = request(&[]);
+    live.lifetime = Some(Duration::minutes(30));
+    let live = issue::sign(&pool, &key.signer, &live, t0)
+        .await
+        .unwrap()
+        .verify(pk)
+        .unwrap();
+    assert!(matches!(
+        issue::withdraw(&pool, &key.signer, live.promotion_id, " ", t0).await,
+        Err(IssueError::Operator)
+    ));
+
+    // A clock that went back never makes the withdrawal outlive the promotion.
+    let back = issue::withdraw(
+        &pool,
+        &key.signer,
+        live.promotion_id,
+        "ben",
+        t0 - Duration::minutes(5),
+    )
+    .await
+    .unwrap()
+    .verify(pk)
+    .unwrap();
+    assert_eq!(back.issued_at, live.issued_at);
+    assert_eq!(back.expires_at, live.expires_at);
+
+    // One audit row per withdrawal, with the Operator and no record bytes.
+    let rows: Vec<(Option<String>, Value)> = sqlx::query_as(
+        "SELECT subject, detail FROM audit_events \
+         WHERE action = 'promotion.withdrawn' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, Some(p.promotion_id.to_string()));
+    assert_eq!(rows[0].1["operator"], "Ben Operator");
+    assert_eq!(rows[0].1["item_id"], p.item_id);
+    assert_eq!(rows[0].1["expires_at"], p.expires_at.unix_timestamp());
+    assert!(!rows[0].1.to_string().contains(&w.record));
 }
