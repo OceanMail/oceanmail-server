@@ -660,7 +660,9 @@ Station-side checks: signature, shape, expiry, scope and replay. A promotion is 
 Band 1. The operator command `oceanmail-server promotion sign` (#153) stands in for
 Harbormaster: it checks the scope (the Grid, or registered Stations that are not disabled),
 signs a record valid for at most `MAX_PROMOTION_LIFETIME`, records `keys` /
-`promotion.signed` with the Operator's name, and prints the record. Nothing serves records
+`promotion.signed` with the Operator's name, and prints the record. `promotion withdraw`
+(#171) signs a withdrawal with the promotion's item, scope and `expires_at`, kept in
+`band1_promotions` (migration `0026`), and records `promotion.withdrawn`. Nothing serves records
 to Stations yet. Contract: [BAND1_PROMOTION.md](BAND1_PROMOTION.md).
 
 ## Retention and cleanup (provisional)
