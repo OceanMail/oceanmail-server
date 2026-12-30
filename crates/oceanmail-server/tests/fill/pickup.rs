@@ -93,6 +93,7 @@ const BASELINE: PickupReport = PickupReport {
     queued: 0,
     baselined: 1,
     failed: 0,
+    unreachable: false,
 };
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
@@ -338,11 +339,59 @@ async fn a_failed_read_waits_and_loses_nothing(pool: PgPool) {
     join(&lab.pool, a, "carol").await;
     home::confirm(&lab.pool, carol, "kd7aaa").await.unwrap();
     let Lab {
-        pool, fake, imap, ..
+        pool,
+        fake,
+        imap,
+        bob,
+        ..
     } = lab;
     drop(fake);
     let report = pickup::run_once(&pool, &imap, DOMAIN).await.unwrap();
-    assert_eq!(report, failed);
+    assert_eq!(
+        report,
+        PickupReport {
+            unreachable: true,
+            ..failed
+        }
+    );
+    let tried: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mailcow_folder_state WHERE attempts > 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tried, 1, "the second account is left for a later pass");
+
+    // The fills stop at the first sign of it too (Codex on #177): two are
+    // due, one is tried.
+    sqlx::query("UPDATE station_fill_requests SET next_attempt_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO station_fill_requests (account_id, station_id) VALUES ($1, $2), ($3, $2) \
+         ON CONFLICT (account_id, station_id) DO UPDATE SET next_attempt_at = now()",
+    )
+    .bind(bob)
+    .bind(a)
+    .bind(carol)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let filled = fill::run_due(&pool, &imap, DOMAIN, 10).await.unwrap();
+    assert_eq!(
+        filled,
+        FillReport {
+            failed: 1,
+            unreachable: true,
+            ..FillReport::default()
+        }
+    );
+    let tried: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM station_fill_requests WHERE attempts > 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tried, 1);
 }
 
 /// The task that `serve` runs does both the pickup and the fills, and ends

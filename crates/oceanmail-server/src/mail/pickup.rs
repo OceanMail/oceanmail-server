@@ -28,8 +28,9 @@
 //! everything filed in between.
 //!
 //! A failed read is retried with the backoff of [`super::fill`]. If mailcow
-//! doesn't answer at all, the pass ends there, so that a mailcow that is down
-//! does not cost one timeout for every account. Logs carry ids and an error
+//! doesn't answer at all, the pass ends there and does no fills, so that a
+//! mailcow that is down does not cost one timeout for every account or fill
+//! request. The fills stop the same way. Logs carry ids and an error
 //! kind, never the mailbox address.
 
 use std::time::Duration;
@@ -58,6 +59,9 @@ pub struct PickupReport {
     pub baselined: usize,
     /// Accounts whose read failed; they are retried later.
     pub failed: usize,
+    /// mailcow did not answer, so the pass ended there, and
+    /// [`run_periodically`] does no fills after it.
+    pub unreachable: bool,
 }
 
 /// What the last pass saw of an account's folder.
@@ -94,7 +98,12 @@ pub async fn run_periodically(
         }
         let pass = async {
             let picked = run_once(&db, &imap, &mail_domain).await?;
-            let filled = fill::run_due(&db, &imap, &mail_domain, FILLS_PER_PASS).await?;
+            // mailcow is down: the fills would only time out one by one.
+            let filled = if picked.unreachable {
+                fill::FillReport::default()
+            } else {
+                fill::run_due(&db, &imap, &mail_domain, FILLS_PER_PASS).await?
+            };
             Ok::<_, sqlx::Error>((picked, filled))
         };
         // A pass cut off at any point repeats what it had not committed.
@@ -159,10 +168,8 @@ pub async fn run_once(
                     "mail pickup from mailcow failed; will retry"
                 );
                 retry_later(db, &seen).await?;
-                if matches!(
-                    e,
-                    ImapError::Io(_) | ImapError::Tls(_) | ImapError::Timeout(_)
-                ) {
+                if fill::unreachable(&e) {
+                    report.unreachable = true;
                     break;
                 }
             }

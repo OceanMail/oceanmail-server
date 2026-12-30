@@ -430,7 +430,7 @@ more and are cancelled as `renumbered`; the change is logged at `warn` with ids 
 older than the window that was still queued then stays in mailcow and is not queued again. The
 state of an account without such a grant is dropped, so a later grant starts from its fill. A
 failed read is retried as a fill is, and if mailcow doesn't answer at all, the pass ends
-there. It records `mail` / `pickup.queued` and `pickup.renumbered` with ids and counts only.
+there and does no fills; a fill pass stops the same way. It records `mail` / `pickup.queued` and `pickup.renumbered` with ids and counts only.
 The accounts are read one after the other, INBOX only, and changes of flags are not seen.
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)

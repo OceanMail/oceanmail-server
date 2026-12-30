@@ -66,6 +66,9 @@ pub struct FillReport {
     pub skipped: usize,
     /// Requests whose mailbox read failed; they are retried later.
     pub failed: usize,
+    /// mailcow did not answer (connect, TLS or timeout), so the pass ended
+    /// there and left the other due requests for a later pass.
+    pub unreachable: bool,
 }
 
 struct Request {
@@ -130,10 +133,23 @@ pub async fn run_due(
                     "fill from mailcow failed; will retry"
                 );
                 retry_later(db, &req).await?;
+                // A mailcow that is down would cost one timeout per request.
+                if unreachable(&e) {
+                    report.unreachable = true;
+                    break;
+                }
             }
         }
     }
     Ok(report)
+}
+
+/// mailcow did not answer at all, as opposed to refusing this one mailbox.
+pub(super) fn unreachable(e: &ImapError) -> bool {
+    matches!(
+        e,
+        ImapError::Io(_) | ImapError::Tls(_) | ImapError::Timeout(_)
+    )
 }
 
 /// The INBOX's `UIDVALIDITY` and the UIDs filed on or after `since`.
