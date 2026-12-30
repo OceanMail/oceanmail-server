@@ -32,7 +32,7 @@ into its own crate and process without a rewrite.
 
 | Logical domain (project spine) | Module | State |
 |---|---|---|
-| Internet mail conversion and handoff | `mail` | lab: mailbox and Station queue (nothing fills them), outbound queue to mailcow |
+| Internet mail conversion and handoff | `mail` | lab: IMAP pickup from mailcow into the Station queue (nothing collects it yet), outbound queue to mailcow |
 | Accounts, identity, authentication | `accounts`, `home` | provisional: names, passwords, sessions, TOTP; account home Station grants (ADR-015) |
 | Telemetry, reputation, abuse | `stations::telemetry` | provisional: Station telemetry ingest only; reputation and abuse not started |
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
@@ -69,6 +69,8 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_IMAP_MASTER_USER` | none, required with the host | Dovecot master user name |
 | `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE` | none, required with the host | owner-only file holding the master password (Server key, lab only under Q25) |
 | `OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS` | `30` | limit on each connect, login and command, 1 to 600 |
+| `OCEANMAIL_MAILCOW_POLL_SECS` | none (off) | seconds between two looks for new mail in the mailcow mailboxes (#107), 5 to 3600; 60 in the lab. Needs the IMAP settings and the mail domain |
+| `OCEANMAIL_MAIL_DOMAIN` | none, required with the poll | mail domain of the accounts: the mailbox of an account is `name@` this |
 | `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 | `OCEANMAIL_RETENTION_OUTBOUND_DAYS` | `7` | delete a finished outbound message (sealed body and recipient results) this long after it finished, 1 to 3650; mail held for the operator is kept |
@@ -376,13 +378,13 @@ mailbox, Stations hold synced replicas, and this service (the Wharf) is the sync
 reading mailcow over IMAP as a Dovecot master user. New user mail reaches the Wharf only
 over that IMAP connection, after mailcow has filed it (project `DECISIONS.md`, 2026-12-17),
 and under ADR-029 (proposed) the Wharf stores no mail of its own. [SYNC.md](SYNC.md)
-describes that design, what is still open and the follow-up code issues. Only the first read-only slice
+describes that design, what is still open and the follow-up code issues. The read-only side
 is implemented: `mailcow::imap` (#36) logs in as the master user on behalf of one mailbox
 owner (`AUTHENTICATE PLAIN`, owner as authorization identity), opens a mailbox with
 `EXAMINE`, lists its UIDs, searches them by filing date (`UID SEARCH SINCE`) and fetches
-one message with `BODY.PEEK[]`. Activation fills use it (#106, next paragraph); `serve` does
-not run them yet. The section below describes today's lab mailbox, which that design
-replaces: `mailbox_messages` is lab code, not the production path (IMAP pickup is #107).
+one message with `BODY.PEEK[]`. Activation fills (#106) and the pickup of new mail (#107) use it,
+in the next two paragraphs; nothing fetches a message for a Station yet. The section below describes today's lab mailbox, which that design
+replaces: `mailbox_messages` is lab code, not the production path.
 
 **Queue rows reference the mailcow message (#106).** A `station_delivery_queue` row names
 its message as (account, folder, `UIDVALIDITY`, UID) in the account's mailcow mailbox, or,
@@ -412,8 +414,24 @@ line limit however large the mailbox; mail filed after the `EXAMINE` is left to 
 An expunge by another session renumbers the messages after it, but only as the server reports
 it to this session, so each reported `EXPUNGE` moves the next slice down and nothing is skipped.
 A reference row needs the folder and both UIDs: the check refuses a row with any of them
-missing. The poll task in
-`serve`, and the mail domain setting it needs, come with the IMAP pickup (#107).
+missing.
+
+**Pickup of new mail (#107).** With `OCEANMAIL_MAILCOW_POLL_SECS` set, `serve` runs
+`mail::pickup`: every interval it reads the INBOX of each account that has an active grant on
+an enabled Station, queues the messages above the highest UID it saw, one row per such
+Station, and then does the due fills. `mailcow_folder_state` (migration 0027) holds the
+`UIDVALIDITY` and the highest UID per account and folder. The IMAP read runs outside any
+transaction; one transaction then queues the rows and moves the highest UID, so a crash
+repeats the read and never skips mail. It locks the Station rows, then the grants, as a fill
+does. On the first read of an account, and when `UIDVALIDITY` changed, there is nothing to
+compare with: the pass takes the folder as it is and asks for a fill for each Station, so
+only the fill window is queued. Queued rows with the former `UIDVALIDITY` can't be fetched any
+more and are cancelled as `renumbered`; the change is logged at `warn` with ids only. Mail
+older than the window that was still queued then stays in mailcow and is not queued again. The
+state of an account without such a grant is dropped, so a later grant starts from its fill. A
+failed read is retried as a fill is, and if mailcow doesn't answer at all, the pass ends
+there. It records `mail` / `pickup.queued` and `pickup.renumbered` with ids and counts only.
+The accounts are read one after the other, INBOX only, and changes of flags are not seen.
 
 ## The mailcow mailbox at rest (owner decision Q60, #22)
 
@@ -448,7 +466,8 @@ rotation tooling is not part of this repository.
   The loader is `keyfile.rs`, and #101 wipes them in memory after use.
 - **Changing one:** change it in mailcow first, then replace the file and restart `serve`. Each
   file is read once, when its client is built: the SMTP relay password when `serve` starts the
-  outbound worker. `serve` does not build the IMAP or API clients yet. Between the change in
+  outbound worker, and the Dovecot master password when it starts the mail pickup. `serve` does
+  not build the API client yet. Between the change in
   mailcow and the restart, submissions fail at the relay login. The outbound queue holds those
   recipients as `setup` for the operator (see "Outbound Internet mail"), and
   `outbound release` sends them once the restart is done.
@@ -464,7 +483,7 @@ rotation tooling is not part of this repository.
 Internet --SMTP--> mailcow (public MX edge, filtering)
                      `-- mailcow mailbox (Dovecot) = never-deleted Server copy
                                                        |
-                         IMAP pickup after filing (#107, not built yet)
+                         IMAP pickup after filing (#107)
                                                        v
                                                     oceanmail-server
 ```

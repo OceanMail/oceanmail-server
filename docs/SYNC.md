@@ -73,7 +73,8 @@ Internet <--SMTP--> mailcow (filtering, mailbox = never-deleted copy)
   within a per-Station window). Since #106 a row references the mailcow message (account,
   folder, `UIDVALIDITY`, UID), and the activation fill reads the mailcow mailbox over IMAP,
   outside the grant transaction (ARCHITECTURE.md, "Queue rows reference the mailcow
-  message"). This note does not restate those rules. IMAP pickup into the queue is #107.
+  message"). This note does not restate those rules. The IMAP pickup into the queue is
+  `mail::pickup` (#107): a poll, INBOX only.
 - **Transfer to Stations** is not implemented. It will use the encrypted gateway API
   over the ADR-023 mutual-TLS identity (ADR-025); it is never OCP. The proposed spec is
   [GATEWAY_API.md](GATEWAY_API.md) (#2). A Station asks for the

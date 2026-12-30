@@ -1,6 +1,9 @@
 //! Activation fills read the mailcow mailbox, and queue rows reference the
 //! mailcow message (server #106), against the IMAP fake.
 
+/// New mail after the fill (server #107).
+#[path = "fill/pickup.rs"]
+mod pickup;
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -493,6 +496,14 @@ async fn pause_after_audit(pool: &PgPool, action: &'static str) {
         "station.revoked" => {
             "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
              WHEN (NEW.action = 'station.revoked') EXECUTE FUNCTION test_pause()"
+        }
+        "pickup.queued" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'pickup.queued') EXECUTE FUNCTION test_pause()"
+        }
+        "station.disabled" => {
+            "CREATE TRIGGER test_pause AFTER INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.action = 'station.disabled') EXECUTE FUNCTION test_pause()"
         }
         other => panic!("no pause for {other}"),
     };

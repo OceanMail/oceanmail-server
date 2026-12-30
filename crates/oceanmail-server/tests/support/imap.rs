@@ -33,6 +33,8 @@ struct State {
     /// user -> INBOX messages with their internal date; message i has
     /// UID i + 1.
     inboxes: HashMap<String, Vec<(Vec<u8>, time::Date)>>,
+    /// `UIDVALIDITY` where it is not 1.
+    uid_validity: HashMap<String, u32>,
     /// Commands received after login, as sent (tag removed).
     commands: Vec<String>,
     logins: Vec<Login>,
@@ -73,6 +75,12 @@ impl FakeImap {
         let inbox = st.inboxes.entry(user.into()).or_default();
         inbox.push((raw.to_vec(), date));
         inbox.len() as u32
+    }
+
+    /// Renumber `user`'s INBOX: the same messages under another UIDVALIDITY.
+    pub fn set_uid_validity(&self, user: &str, value: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.uid_validity.insert(user.into(), value);
     }
 
     /// Every command sent after a login, in order, without its tag.
@@ -184,11 +192,13 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
             ("SELECT" | "EXAMINE", true) if args.len() == 1 => {
                 if args[0].eq_ignore_ascii_case("INBOX") {
                     let st = state.lock().unwrap();
-                    let n = st.inboxes.get(user.as_deref().unwrap()).map_or(0, Vec::len);
+                    let user = user.as_deref().unwrap();
+                    let n = st.inboxes.get(user).map_or(0, Vec::len);
+                    let validity = st.uid_validity.get(user).copied().unwrap_or(1);
                     out.extend_from_slice(
                         format!(
                             "* {n} EXISTS\r\n* FLAGS (\\Seen)\r\n* OK [PERMANENTFLAGS ()] read-only\r\n\
-                             * OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT {}] next\r\n",
+                             * OK [UIDVALIDITY {validity}] UIDs valid\r\n* OK [UIDNEXT {}] next\r\n",
                             n + 1
                         )
                         .as_bytes(),

@@ -39,6 +39,9 @@ pub struct Config {
     /// mailcow IMAP as the Dovecot master user (server #36, ADR-027
     /// decision 6); off unless `OCEANMAIL_MAILCOW_IMAP_HOST` is set.
     pub mailcow_imap: Option<MailcowImapConfig>,
+    /// Pickup of new mail from the mailcow mailboxes (server #107); off
+    /// unless `OCEANMAIL_MAILCOW_POLL_SECS` is set.
+    pub mailcow_poll: Option<MailcowPollConfig>,
     /// SMTP submission of Internet-bound mail to mailcow (server #39,
     /// ADR-027); off unless `OCEANMAIL_MAILCOW_SMTP_HOST` is set.
     pub mailcow_smtp: Option<MailcowSmtpConfig>,
@@ -107,6 +110,16 @@ pub struct MailcowImapTls {
 }
 
 pub const DEFAULT_MAILCOW_IMAP_TIMEOUT_SECS: u64 = 30;
+
+/// How the Wharf looks for new mail. See `crate::mail::pickup`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailcowPollConfig {
+    /// `OCEANMAIL_MAILCOW_POLL_SECS`, 5 to 3600 (60 in the lab): the time
+    /// between two passes over the mailboxes.
+    pub interval: std::time::Duration,
+    /// `OCEANMAIL_MAIL_DOMAIN`: the mailbox of an account is `name@` this.
+    pub mail_domain: String,
+}
 
 /// How the Wharf submits Internet-bound mail to mailcow. See
 /// `crate::mail::submit`.
@@ -239,11 +252,13 @@ impl Config {
             .map(std::path::PathBuf::from);
 
         let mailcow_imap = mailcow_imap_from(&get)?;
+        let mailcow_poll = mailcow_poll_from(&get, mailcow_imap.is_some())?;
         let mailcow_smtp = mailcow_smtp_from(&get)?;
         let mailcow_api = mailcow_api_from(&get)?;
 
         Ok(Self {
             mailcow_imap,
+            mailcow_poll,
             mailcow_smtp,
             mailcow_api,
             retention,
@@ -358,6 +373,38 @@ fn mailcow_imap_from(
         master_user,
         master_password_file,
         timeout: std::time::Duration::from_secs(timeout),
+    }))
+}
+
+fn mailcow_poll_from(
+    get: &impl Fn(&str) -> Option<String>,
+    imap: bool,
+) -> Result<Option<MailcowPollConfig>, ConfigError> {
+    let Some(secs) = bounded(get, "OCEANMAIL_MAILCOW_POLL_SECS", 5..=3600)? else {
+        return Ok(None);
+    };
+    if !imap {
+        return Err(ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_HOST"));
+    }
+    let mail_domain = get("OCEANMAIL_MAIL_DOMAIN")
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .ok_or(ConfigError::Missing("OCEANMAIL_MAIL_DOMAIN"))?;
+    let label = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !mail_domain.split('.').all(label) {
+        return Err(ConfigError::Invalid {
+            name: "OCEANMAIL_MAIL_DOMAIN",
+            reason: "expected a domain name, without `@`".into(),
+        });
+    }
+    Ok(Some(MailcowPollConfig {
+        interval: std::time::Duration::from_secs(secs.unsigned_abs()),
+        mail_domain,
     }))
 }
 
@@ -924,6 +971,56 @@ mod tests {
             pairs.retain(|(name, _)| *name != k);
             pairs.push((k, bad));
             assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{k}={bad}");
+        }
+    }
+
+    #[test]
+    fn mail_pickup_needs_imap_and_a_domain() {
+        let base = [
+            ("OCEANMAIL_DATABASE_URL", "postgres://x/y"),
+            ("OCEANMAIL_MAILCOW_IMAP_HOST", "127.0.0.1"),
+            ("OCEANMAIL_MAILCOW_IMAP_TLS", "off"),
+            ("OCEANMAIL_MAILCOW_IMAP_MASTER_USER", "wharf"),
+            ("OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE", "/x"),
+        ];
+        let secs = ("OCEANMAIL_MAILCOW_POLL_SECS", "60");
+        let domain = ("OCEANMAIL_MAIL_DOMAIN", "Mail.Example");
+        let read = |more: &[_]| Config::from_lookup(lookup(&[&base, more].concat()));
+        assert_eq!(
+            read(&[domain]).unwrap().mailcow_poll,
+            None,
+            "off by default"
+        );
+        assert_eq!(
+            read(&[secs, domain]).unwrap().mailcow_poll,
+            Some(MailcowPollConfig {
+                interval: std::time::Duration::from_secs(60),
+                mail_domain: "mail.example".into(),
+            })
+        );
+        assert!(matches!(
+            read(&[secs]),
+            Err(ConfigError::Missing("OCEANMAIL_MAIL_DOMAIN"))
+        ));
+        assert!(matches!(
+            Config::from_lookup(lookup(&[base[0], secs, domain])),
+            Err(ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_HOST"))
+        ));
+        for bad in [
+            ("OCEANMAIL_MAILCOW_POLL_SECS", "0"),
+            ("OCEANMAIL_MAILCOW_POLL_SECS", "3601"),
+        ] {
+            assert!(read(&[bad, domain]).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "bob@mail.example",
+            "mail example",
+            "mail*",
+            ".",
+            "-x.example",
+        ] {
+            let bad = ("OCEANMAIL_MAIL_DOMAIN", bad);
+            assert!(read(&[secs, bad]).is_err(), "{bad:?}");
         }
     }
 

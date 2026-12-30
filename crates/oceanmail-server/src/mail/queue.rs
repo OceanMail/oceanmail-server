@@ -101,16 +101,7 @@ pub async fn fill(
     account_id: Uuid,
     station_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO station_fill_requests (account_id, station_id) \
-         SELECT $1, s.id FROM stations s WHERE s.id = $2 AND s.disabled_at IS NULL \
-         ON CONFLICT (account_id, station_id) DO UPDATE \
-           SET requested_at = now(), attempts = 0, next_attempt_at = now()",
-    )
-    .bind(account_id)
-    .bind(station_id)
-    .execute(&mut *conn)
-    .await?;
+    request_fill(&mut *conn, account_id, station_id).await?;
     Ok(sqlx::query(
         "INSERT INTO station_delivery_queue (message_id, account_id, station_id) \
          SELECT m.id, m.account_id, s.id FROM mailbox_messages m \
@@ -127,6 +118,26 @@ pub async fn fill(
     .execute(conn)
     .await?
     .rows_affected())
+}
+
+/// Ask for a fill from the account's mailcow mailbox. A newer request
+/// replaces an older one; a disabled Station gets none.
+pub(super) async fn request_fill(
+    conn: &mut PgConnection,
+    account_id: Uuid,
+    station_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO station_fill_requests (account_id, station_id) \
+         SELECT $1, s.id FROM stations s WHERE s.id = $2 AND s.disabled_at IS NULL \
+         ON CONFLICT (account_id, station_id) DO UPDATE \
+           SET requested_at = now(), attempts = 0, next_attempt_at = now()",
+    )
+    .bind(account_id)
+    .bind(station_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// [`fill`] for every account with an active grant on `station_id`.
