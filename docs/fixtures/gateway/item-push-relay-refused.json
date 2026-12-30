@@ -1,0 +1,24 @@
+{
+  "description": "A relay pushes an item the Wharf does not accept: one answer for every reason, since the sender is sealed from the relay (5.2).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/station/items/<hex32>",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "4096"
+    },
+    "body": "<bytes>"
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "error": "<text>",
+      "code": "refused",
+      "reason": "not_accepted"
+    }
+  }
+}

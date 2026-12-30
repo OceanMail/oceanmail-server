@@ -1,0 +1,25 @@
+{
+  "description": "A grant ends (4.4).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/hm/grants/<uuid>/<text>",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "revision": 3,
+      "state": "ended",
+      "since": "<rfc3339>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "applied",
+      "revision": 3
+    }
+  }
+}

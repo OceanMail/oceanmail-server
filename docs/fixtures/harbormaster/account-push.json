@@ -1,0 +1,37 @@
+{
+  "description": "Harbormaster pushes an account's whole state (4, 4.1).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/hm/accounts/<uuid>",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "revision": 9,
+      "username": "alice.hansen",
+      "addresses": [
+        "alice.hansen@oceanmail.fyi"
+      ],
+      "old_addresses": [
+        {
+          "address": "alice@oceanmail.fyi",
+          "until": "<rfc3339>"
+        }
+      ],
+      "kind": "person",
+      "state": "active",
+      "directory": "listed",
+      "mailbox": "alice.hansen@oceanmail.fyi"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "applied",
+      "revision": 9
+    }
+  }
+}

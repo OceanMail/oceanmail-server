@@ -205,11 +205,11 @@ oceanmail-server promotion withdraw PROMOTION_ID --operator NAME
 ## Open
 
 1. **The request flow.** A Harbormaster Operator's request reaches the Wharf through the
-   internal API (`HARBORMASTER_API.md`, proposed in #136; not in its 0.1), and the Wharf
+   internal API ([HARBORMASTER_API.md](HARBORMASTER_API.md); not in its 0.1), and the Wharf
    signs it. Until Harbormaster exists, `oceanmail-server promotion sign` stands in for
    it, and its audit event names the Operator (#153). `promotion withdraw` signs a
    withdrawal (#171).
-2. **Carriage to Stations.** Records ride the gateway exchange (`GATEWAY_API.md` (proposed in #136))
+2. **Carriage to Stations.** Records ride the gateway exchange ([GATEWAY_API.md](GATEWAY_API.md))
    and Band 1 broadcasts. Records are public and signed, so any path is safe. The route and
    the OCP item kind are not specified yet.
 3. **Limits.** These are lab placeholders until the owner sets them:

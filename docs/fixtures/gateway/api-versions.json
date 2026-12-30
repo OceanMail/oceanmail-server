@@ -1,0 +1,18 @@
+{
+  "description": "Version discovery (GATEWAY_API.md 2.3). Needs the client certificate, not the version header.",
+  "request": {
+    "method": "GET",
+    "path": "/v0/station/api-versions",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "body": {
+      "gateway": [
+        "0.1"
+      ]
+    }
+  }
+}
