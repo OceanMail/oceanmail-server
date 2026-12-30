@@ -1,0 +1,32 @@
+{
+  "description": "Revision 8 arrives after 9: nothing changes (4).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/hm/accounts/<uuid>",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "revision": 8,
+      "username": "alice",
+      "addresses": [
+        "alice@oceanmail.fyi"
+      ],
+      "old_addresses": [],
+      "kind": "person",
+      "state": "active",
+      "directory": "listed",
+      "mailbox": "alice.hansen@oceanmail.fyi"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "stale",
+      "revision": 9
+    }
+  }
+}

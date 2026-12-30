@@ -323,8 +323,11 @@ summary), `limits` (Harbormaster), signed directory deltas, and pushing and pull
 Station key records are served on this listener (section "Station key directory").
 
 Not implemented: the channel that carries mail items over this listener. That channel is a
-standard Internet protocol over the ADR-023 mutual-TLS identity, to be chosen (ADR-025
-point 4); it is not OCP.
+standard Internet protocol over the ADR-023 mutual-TLS identity (ADR-025 point 4), never OCP.
+[GATEWAY_API.md](GATEWAY_API.md) proposes HTTPS on this listener (gateway API 0.1.0, #2):
+manifest exchange, item pull by account and content ID, push by item ID (relays too), Wharf
+receipts, budgets and directory deltas. [HARBORMASTER_API.md](HARBORMASTER_API.md) proposes
+the internal API between Harbormaster and the Wharf. Both are PROPOSED.
 
 ## Account-home grant set (provisional)
 

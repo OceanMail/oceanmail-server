@@ -1,0 +1,25 @@
+{
+  "description": "Push an item; the answer is the Wharf receipt (5.2).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/station/items/5d2c8e0a4b6f1e3d7c9a2b4e6f8d0c1a",
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "2210"
+    },
+    "body": "<bytes whose SHA-256 starts with the item ID>"
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "OceanMail-Gateway-Version": "0.1"
+    },
+    "body": {
+      "item_id": "5d2c8e0a4b6f1e3d7c9a2b4e6f8d0c1a",
+      "status": "wharf_stored",
+      "at": "<rfc3339 as at>",
+      "receipt": "<base64url as r>"
+    }
+  }
+}

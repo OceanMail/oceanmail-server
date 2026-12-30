@@ -1,0 +1,28 @@
+{
+  "description": "A stolen Station is revoked (4.3).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/hm/stations/<text>",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "revision": 4,
+      "call_sign": "wkrp",
+      "state": "revoked",
+      "hardware": "ours",
+      "identity_key": "<base64url>",
+      "attestation": "<base64url>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "applied",
+      "revision": 4
+    }
+  }
+}

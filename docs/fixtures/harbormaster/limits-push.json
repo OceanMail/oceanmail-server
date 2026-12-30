@@ -1,0 +1,31 @@
+{
+  "description": "New limits for an account (4.2).",
+  "request": {
+    "method": "PUT",
+    "path": "/v0/hm/accounts/<uuid>/limits",
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "revision": 17,
+      "period": "2026-12",
+      "send_bytes": 5000000,
+      "receive_bytes": 20000000,
+      "sponsor": null,
+      "warn_at": [
+        80,
+        95
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "OceanMail-Internal-Version": "0.1"
+    },
+    "body": {
+      "result": "applied",
+      "revision": 17
+    }
+  }
+}
