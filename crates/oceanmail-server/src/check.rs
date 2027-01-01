@@ -428,6 +428,7 @@ fn imap_error(e: &ImapError) -> String {
              OCEANMAIL_MAILCOW_IMAP_MASTER_USER, the password file and that the mailbox exists"
             .into(),
         ImapError::Refused { command, .. } => format!("mailcow refused {command}"),
+        ImapError::Bye(_) => "mailcow closed the session (shutdown or maintenance)".into(),
         ImapError::Protocol(_) => "mailcow's answer was not IMAP as expected".into(),
         ImapError::Invalid { what, reason } => format!("invalid {what}: {reason}"),
         other => other.to_string(),

@@ -55,7 +55,9 @@ const USAGE: &str = "usage:
   oceanmail-server outbound held [--show-addresses] [--waiting]
   oceanmail-server outbound release [--unknown] MESSAGE_ID
   oceanmail-server outbound give-up MESSAGE_ID [--recipient IDX ...]
-  oceanmail-server outbound reconcile";
+  oceanmail-server outbound reconcile
+  oceanmail-server fill held
+  oceanmail-server fill retry (--all | ACCOUNT CALL_SIGN)";
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -296,6 +298,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["outbound", "reconcile"] => {
             let n = mail::outbound::reconcile(&pool).await?;
             println!("{n} recipient(s) left `sending` recorded as unknown (see `outbound held`)");
+            Ok(())
+        }
+        ["fill", "held"] => {
+            let held = mail::fill::held(&pool).await?;
+            for h in &held {
+                println!("{}", serde_json::to_string(h)?);
+            }
+            eprintln!("{} fill request(s) held", held.len());
+            Ok(())
+        }
+        ["fill", "retry", which @ ..] => {
+            let only = match which {
+                ["--all"] => None,
+                [account, call_sign] => Some((*account, *call_sign)),
+                _ => return Err(USAGE.into()),
+            };
+            let n = mail::fill::retry(&pool, only).await?;
+            if n == 0 && only.is_some() {
+                return Err("no held fill request for that account and Station".into());
+            }
+            println!("{n} fill request(s) will be tried again");
             Ok(())
         }
         _ => Err(USAGE.into()),

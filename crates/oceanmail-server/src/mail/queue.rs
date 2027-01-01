@@ -131,7 +131,8 @@ pub(super) async fn request_fill(
         "INSERT INTO station_fill_requests (account_id, station_id) \
          SELECT $1, s.id FROM stations s WHERE s.id = $2 AND s.disabled_at IS NULL \
          ON CONFLICT (account_id, station_id) DO UPDATE \
-           SET requested_at = now(), attempts = 0, next_attempt_at = now()",
+           SET requested_at = now(), attempts = 0, next_attempt_at = now(), \
+               refusals = 0, last_error = NULL, held_at = NULL",
     )
     .bind(account_id)
     .bind(station_id)
