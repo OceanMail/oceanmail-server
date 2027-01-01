@@ -15,7 +15,9 @@
 //!   `flagged_mail_after` ago (ADR-015, server #25). Unflagged mail is never
 //!   deleted;
 //! - outbound messages that finished more than `outbound_after` ago (server
-//!   #26), except those with a recipient still held for the operator.
+//!   #26), except those with a recipient still held for the operator;
+//! - the rows of items that Stations pushed more than [`ITEMS_DAYS`] ago
+//!   (server #178), which hold receipts and message IDs, not mail.
 //!
 //! The periods are policy, so they are settings (see `docs/ARCHITECTURE.md`).
 //! Audit events are never deleted here.
@@ -29,6 +31,10 @@ use crate::audit;
 
 /// Rows deleted per statement, so one run never holds long locks.
 pub const BATCH: i64 = 5000;
+
+/// How long an item that a Station pushed is remembered: the owner's period
+/// for logs, one year. After it the same item would be new again.
+pub const ITEMS_DAYS: i64 = 365;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionConfig {
@@ -74,6 +80,7 @@ pub struct RetentionReport {
     pub telemetry: u64,
     pub flagged_mail: u64,
     pub outbound: u64,
+    pub items: u64,
 }
 
 impl RetentionReport {
@@ -84,6 +91,7 @@ impl RetentionReport {
             + self.telemetry
             + self.flagged_mail
             + self.outbound
+            + self.items
     }
 }
 
@@ -179,6 +187,23 @@ pub async fn run_once(
         crate::mail::store::purge_flagged(db, cfg.flagged_mail_after, now, BATCH).await?;
     report.outbound =
         crate::mail::outbound::purge_finished(db, cfg.outbound_after, now, BATCH).await?;
+
+    let cutoff = now - Duration::days(ITEMS_DAYS);
+    loop {
+        let n = sqlx::query(
+            "DELETE FROM gateway_items WHERE item_id IN ( \
+               SELECT item_id FROM gateway_items WHERE stored_at < $1 LIMIT $2)",
+        )
+        .bind(cutoff)
+        .bind(BATCH)
+        .execute(db)
+        .await?
+        .rows_affected();
+        report.items += n;
+        if n < BATCH as u64 {
+            break;
+        }
+    }
 
     if report.total() > 0 {
         audit::record(

@@ -35,7 +35,11 @@ async fn start(pool: PgPool, ca: Arc<StationCa>) -> SocketAddr {
         .await
         .unwrap();
     let addr = axum::serve::Listener::local_addr(&listener).unwrap().addr;
-    let app = router(StationState { db: pool, ca });
+    let app = router(StationState {
+        db: pool,
+        ca,
+        items: None,
+    });
     tokio::spawn(async move {
         axum::serve(
             listener,

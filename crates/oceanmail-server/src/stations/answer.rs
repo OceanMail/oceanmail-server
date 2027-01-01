@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -128,6 +129,33 @@ pub fn limit_body<S: Clone + Send + Sync + 'static>(router: Router<S>, bytes: us
         .layer(Extension(BodyLimit(bytes)))
 }
 
+fn too_large(limit: Option<BodyLimit>) -> Response {
+    match limit {
+        Some(BodyLimit(bytes)) => error_with(
+            Code::TooLarge,
+            format!("the body is over {bytes} bytes"),
+            [("limit_bytes", bytes.into())],
+        ),
+        None => error(Code::TooLarge, "the body is too large"),
+    }
+}
+
+/// A request body of plain bytes, with the same answers as [`Body`].
+pub struct RawBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let limit = req.extensions().get::<BodyLimit>().copied();
+        match Bytes::from_request(req, state).await {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(too_large(limit)),
+            Err(_) => Err(error(Code::Malformed, "the body did not arrive whole")),
+        }
+    }
+}
+
 /// A JSON request body. A bad one is answered in the shape above.
 pub struct Body<T>(pub T);
 
@@ -138,14 +166,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
         let limit = req.extensions().get::<BodyLimit>().copied();
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(match limit {
-                Some(BodyLimit(bytes)) => error_with(
-                    Code::TooLarge,
-                    format!("the body is over {bytes} bytes"),
-                    [("limit_bytes", bytes.into())],
-                ),
-                None => error(Code::TooLarge, "the body is too large"),
-            }),
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(too_large(limit)),
             // Says what is wrong with the JSON, never what the JSON held.
             Err(JsonRejection::JsonDataError(_)) => Err(error(
                 Code::Malformed,

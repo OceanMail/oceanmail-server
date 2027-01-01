@@ -20,7 +20,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::Config;
 use crate::db;
-use crate::keys::DirectorySigner;
+use crate::keys::{self, DirectorySigner, WharfKeys};
 use crate::mail::crypto::MailKey;
 use crate::mail::submit::{SubmitError, Submitter};
 use crate::mailcow::api::{MailcowApi, MailcowApiError};
@@ -34,6 +34,10 @@ pub const CA_WARN_DAYS: i64 = 90;
 /// issues it at start and renews it in memory, but no certificate the CA
 /// signs is accepted past the CA's own end, so that end counts too.
 pub const LISTENER_WARN_DAYS: i64 = 14;
+
+/// Warn when the Wharf key record has fewer days left than this. Stations
+/// stop sealing to it when it ends.
+pub const WHARF_KEYS_WARN_DAYS: i64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -121,6 +125,7 @@ pub async fn run(config: &Config, opts: &Options, now: OffsetDateTime) -> Report
     lines.push(mail_key(config));
     lines.extend(station(config, now));
     lines.push(key_directory(config));
+    lines.push(wharf_keys(config, now));
     lines.push(mailcow_imap(config, opts).await);
     lines.push(mailcow_smtp(config).await);
     lines.push(mailcow_api(config).await);
@@ -386,6 +391,42 @@ fn key_directory(config: &Config) -> Line {
         Ok(s) => line(NAME, Status::Ok, format!("loads, key id {}", s.key_id())),
         Err(e) => line(NAME, Status::Fail, e.to_string()),
     }
+}
+
+fn wharf_keys(config: &Config, now: OffsetDateTime) -> Line {
+    const NAME: &str = "Wharf keys";
+    let Some(w) = &config.wharf else {
+        return line(
+            NAME,
+            Status::Off,
+            "not configured (OCEANMAIL_WHARF_KEYS_DIR unset): Stations cannot send mail here",
+        );
+    };
+    let keys = match WharfKeys::load(&w.keys_dir) {
+        Ok(k) => k,
+        Err(e) => return line(NAME, Status::Fail, e.to_string()),
+    };
+    // Only where the directory key is at hand, which it need not be.
+    if let Some(Ok(directory)) = config
+        .key_directory_dir
+        .as_deref()
+        .map(DirectorySigner::load)
+        && let Err(e) = keys::wharf::verify(&keys.signed, directory.public_key())
+    {
+        return line(NAME, Status::Fail, format!("their record: {e}"));
+    }
+    let left = (keys.record.not_after - now).whole_days();
+    let (status, advice) = match keys.record.not_after > now {
+        false => (Status::Fail, "expired: run `wharf-keys sign` and restart"),
+        true if left < WHARF_KEYS_WARN_DAYS => (Status::Warn, "run `wharf-keys sign` and restart"),
+        true => (Status::Ok, "no action"),
+    };
+    let name = keys.name();
+    line(
+        NAME,
+        status,
+        format!("{name}, record valid {left} more days; {advice}"),
+    )
 }
 
 async fn mailcow_imap(config: &Config, opts: &Options) -> Line {

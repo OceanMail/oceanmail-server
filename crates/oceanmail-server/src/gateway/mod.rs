@@ -5,10 +5,14 @@
 //! - [`log`]: what the Wharf has to tell a Station, until it is acknowledged.
 //! - [`exchange`]: one exchange, and `POST /v0/station/exchange`.
 //!
-//! Not here yet, because something they need is undecided: `available`
-//! entries (the sealed summary), account limits (Harbormaster), signed
-//! directory deltas, and pushing and pulling items.
+//! - [`items`]: mail that Stations push, and the receipts for it.
+//! - [`headers`]: what changes in that mail before it goes to the Internet.
+//!
+//! Not here yet: `available` entries and pulling items, account limits
+//! (Harbormaster) and signed directory deltas.
 
 pub mod exchange;
+pub mod headers;
+pub mod items;
 pub mod log;
 pub mod request;

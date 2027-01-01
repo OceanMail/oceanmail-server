@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
+use oceanmail_server::gateway::items::Items;
 use oceanmail_server::stations::StationCa;
 use oceanmail_server::stations::api::{StationState, router};
 use oceanmail_server::stations::store;
@@ -44,6 +45,11 @@ pub fn csr() -> String {
 
 /// A Wharf with one approved Station, `kd7abc`.
 pub async fn wharf(pool: &PgPool) -> Wharf {
+    wharf_with(pool, None).await
+}
+
+/// [`wharf`], which takes mail from Stations with `items`.
+pub async fn wharf_with(pool: &PgPool, items: Option<Arc<Items>>) -> Wharf {
     let dir = std::env::temp_dir().join(format!("om-err-ca-{}", Uuid::new_v4()));
     let ca = Arc::new(StationCa::init(&dir).unwrap());
     let cert = register(pool, &ca, "kd7abc").await;
@@ -51,6 +57,7 @@ pub async fn wharf(pool: &PgPool) -> Wharf {
         app: router(StationState {
             db: pool.clone(),
             ca: ca.clone(),
+            items,
         }),
         ca,
         cert,
@@ -86,6 +93,9 @@ impl Wharf {
         let res = self.app.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        if bytes.is_empty() {
+            return (status, headers, Value::Null);
+        }
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| panic!("not JSON: {:?}", String::from_utf8_lossy(&bytes)));
         (status, headers, body)

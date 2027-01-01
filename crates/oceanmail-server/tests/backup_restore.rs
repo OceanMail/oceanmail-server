@@ -90,6 +90,7 @@ async fn listener(pool: PgPool, dir: &Path) -> (SocketAddr, Arc<StationCa>) {
     let app = router(StationState {
         db: pool,
         ca: ca.clone(),
+        items: None,
     });
     tokio::spawn(async move {
         axum::serve(

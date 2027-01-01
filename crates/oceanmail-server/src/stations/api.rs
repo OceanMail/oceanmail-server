@@ -29,11 +29,14 @@ use super::limit::{self, SourceLimiter};
 use super::renew::{self, RenewError};
 use super::store::{self, StationIdentity, StationsError};
 use super::tls::StationPeer;
+use crate::gateway::items::Items;
 
 #[derive(Clone)]
 pub struct StationState {
     pub db: PgPool,
     pub ca: Arc<StationCa>,
+    /// Takes mail from Stations; `None` without Wharf keys.
+    pub items: Option<Arc<Items>>,
 }
 
 /// Largest body of the control routes.
@@ -52,11 +55,13 @@ pub fn router(state: StationState) -> Router {
         .route("/v0/station/certificate/renew", post(renew_certificate))
         .merge(crate::home::api::station_router())
         .merge(crate::keys::api::station_router())
+        .merge(crate::gateway::items::keys_router())
         .merge(super::version::router());
     answer::limit_body(control, MAX_BODY_BYTES)
-        // Telemetry batches and exchanges carry their own, larger limits.
+        // Telemetry batches, exchanges and items carry their own, larger limits.
         .merge(super::telemetry::router())
         .merge(crate::gateway::exchange::router())
+        .merge(crate::gateway::items::router())
         .fallback(answer::no_route)
         .method_not_allowed_fallback(answer::no_method)
         .with_state(state)
