@@ -19,7 +19,7 @@ use oceanmail_server::stations::StationCa;
 use oceanmail_server::stations::store as stations;
 use rcgen::{CertificateParams, KeyPair};
 use sqlx::PgPool;
-use support::imap::FakeImap;
+use support::imap::{FakeImap, Outage};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -496,6 +496,40 @@ async fn an_outage_of_mailcow_never_holds_a_request(pool: PgPool) {
     assert_eq!(requests(&pool).await, [(bob, a, tries)]);
     assert!(fill::held(&pool).await.unwrap().is_empty());
     assert!(hold_events(&pool).await.is_empty());
+}
+
+/// Codex on #180: nor does a mailcow that answers but serves nobody now.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_mailcow_out_of_service_never_holds_a_request(pool: PgPool) {
+    let dir = tmpdir();
+    let fake = bobs_mailbox().await;
+    let client = imap_client(&fake, &dir.0, MASTER_PW);
+    let (_, a) = confirmed(&pool, &dir).await;
+    for (outage, kind) in [
+        (Outage::ByeGreeting, "bye"),
+        (Outage::ByeAtLogin, "bye"),
+        (Outage::LoginUnavailable, "login_refused"),
+    ] {
+        fake.set_outage(Some(outage));
+        for _ in 0..=fill::MAX_REFUSALS {
+            make_due(&pool).await;
+            let report = fill::run_due(&pool, &client, DOMAIN, 10).await.unwrap();
+            assert_eq!((report.failed, report.held), (1, 0), "{outage:?}");
+        }
+        let (error, refusals): (Option<String>, i32) =
+            sqlx::query_as("SELECT last_error, refusals FROM station_fill_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((error.as_deref(), refusals), (Some(kind), 0), "{outage:?}");
+    }
+    assert!(hold_events(&pool).await.is_empty());
+    // Back in service: the same request is filled.
+    fake.set_outage(None);
+    make_due(&pool).await;
+    let report = fill::run_due(&pool, &client, DOMAIN, 10).await.unwrap();
+    assert_eq!(report.queued, 2);
+    assert_eq!(rows(&pool, a).await, queued(&[2, 3]));
 }
 
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]

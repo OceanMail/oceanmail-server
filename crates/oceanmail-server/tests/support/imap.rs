@@ -39,6 +39,18 @@ struct State {
     commands: Vec<String>,
     logins: Vec<Login>,
     failed_logins: usize,
+    outage: Option<Outage>,
+}
+
+/// A mailcow that answers but cannot serve anyone now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outage {
+    /// `* BYE` in place of the greeting.
+    ByeGreeting,
+    /// `* BYE` in answer to a login.
+    ByeAtLogin,
+    /// A tagged `NO [UNAVAILABLE]` to every login.
+    LoginUnavailable,
 }
 
 pub struct FakeImap {
@@ -83,6 +95,11 @@ impl FakeImap {
         st.uid_validity.insert(user.into(), value);
     }
 
+    /// Be out of service this way from the next connection on.
+    pub fn set_outage(&self, outage: Option<Outage>) {
+        self.state.lock().unwrap().outage = outage;
+    }
+
     /// Every command sent after a login, in order, without its tag.
     pub fn commands(&self) -> Vec<String> {
         self.state.lock().unwrap().commands.clone()
@@ -102,6 +119,11 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
     let mut r = BufReader::new(r);
     let mut user: Option<String> = None;
     let mut selected = false;
+    let outage = state.lock().unwrap().outage;
+    if outage == Some(Outage::ByeGreeting) {
+        let _ = w.write_all(b"* BYE down for maintenance\r\n").await;
+        return;
+    }
     if w.write_all(b"* OK [CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN] fake imap ready\r\n")
         .await
         .is_err()
@@ -136,6 +158,16 @@ async fn session(stream: TcpStream, state: Arc<Mutex<State>>) {
         }
         let mut out = Vec::new();
         let mut done = false;
+        if let (Some(outage), "LOGIN" | "AUTHENTICATE") = (outage, cmd.as_str()) {
+            let answer = match outage {
+                Outage::LoginUnavailable => {
+                    format!("{tag} NO [UNAVAILABLE] Temporary authentication failure.\r\n")
+                }
+                _ => "* BYE shutting down\r\n".to_owned(),
+            };
+            let _ = w.write_all(answer.as_bytes()).await;
+            return;
+        }
         if user.is_some() {
             state.lock().unwrap().commands.push(rest.join(" "));
         }

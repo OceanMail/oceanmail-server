@@ -329,15 +329,20 @@ async fn retry_later(db: &PgPool, req: &Request, e: &ImapError) -> Result<bool, 
 }
 
 /// mailcow was there and said no, or gave an answer that makes no sense.
-/// Everything else says nothing about this request.
+/// Everything else says nothing about this request: no connection, `* BYE`,
+/// and a `NO` that says it is for now (RFC 5530 `UNAVAILABLE`, as Dovecot
+/// gives when its login backend is down, and `INUSE`).
 fn refused(e: &ImapError) -> bool {
-    matches!(
-        e,
-        ImapError::LoginRefused { .. }
-            | ImapError::Refused { .. }
-            | ImapError::Protocol(_)
-            | ImapError::Invalid { .. }
-    )
+    match e {
+        ImapError::LoginRefused { text, .. } | ImapError::Refused { text, .. } => {
+            let text = text.to_ascii_uppercase();
+            !["[UNAVAILABLE]", "[INUSE]"]
+                .iter()
+                .any(|code| text.contains(code))
+        }
+        ImapError::Protocol(_) | ImapError::Invalid { .. } => true,
+        _ => false,
+    }
 }
 
 /// The held requests, oldest first.
@@ -421,6 +426,7 @@ pub(super) fn error_kind(e: &ImapError) -> &'static str {
         ImapError::Tls(_) => "tls",
         ImapError::Timeout(_) => "timeout",
         ImapError::Closed => "closed",
+        ImapError::Bye(_) => "bye",
         ImapError::Protocol(_) => "protocol",
         ImapError::LoginRefused { .. } => "login_refused",
         ImapError::Refused { .. } => "refused",

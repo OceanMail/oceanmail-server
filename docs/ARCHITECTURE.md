@@ -410,7 +410,7 @@ an error kind, never the mailbox address. When mailcow itself refused a request'
 it is not retried, `mail` / `fill.held` is recorded with ids and the error kind, and the operator
 sees it with `oceanmail-server fill held`. `fill retry ACCOUNT CALL_SIGN`, or `fill retry --all`,
 starts it again after the cause is fixed; so does a new activation. A mailcow that is down or
-unreachable refuses nothing, so an outage never holds a request. INBOX only for now. IMAP `SINCE` compares dates
+unreachable, closes the session (`* BYE`) or answers `NO [UNAVAILABLE]` refuses nothing, so an outage never holds a request. INBOX only for now. IMAP `SINCE` compares dates
 only, in mailcow's own time zone, so the search starts one day before the UTC date of the
 window's start: the window can hold up to two days more than `fill_window_days`, never less,
 whatever mailcow's time zone. The search runs in slices of 4,096 messages (by sequence number,

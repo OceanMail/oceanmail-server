@@ -68,6 +68,10 @@ pub enum ImapError {
     Timeout(Duration),
     #[error("mailcow IMAP: connection closed")]
     Closed,
+    /// `* BYE`, also as the greeting: mailcow is shutting down, full or in
+    /// maintenance. It says nothing about the mailbox or the command.
+    #[error("mailcow IMAP: server closed the session: {0}")]
+    Bye(String),
     #[error("mailcow IMAP: protocol error: {0}")]
     Protocol(String),
     #[error("mailcow IMAP: master-user login for {user:?} refused: {text}")]
@@ -459,6 +463,7 @@ impl ImapSession {
 
     async fn greeting(&mut self) -> Result<(), ImapError> {
         let r = within(self.timeout, self.conn.response()).await??;
+        check_untagged(&r)?;
         if r.text.starts_with("* OK") {
             Ok(())
         } else {
@@ -795,10 +800,7 @@ impl ImapSession {
 /// An untagged `* BYE` ends the session: report it rather than wait.
 fn check_untagged(r: &Response) -> Result<(), ImapError> {
     if r.text.starts_with("* BYE") {
-        Err(ImapError::Protocol(format!(
-            "server closed the session: {}",
-            clip(&r.text)
-        )))
+        Err(ImapError::Bye(clip(&r.text)))
     } else {
         Ok(())
     }
