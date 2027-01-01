@@ -8,14 +8,14 @@
 //! the client message API (server #120, ADR-029, proposed). `store` still
 //! holds the account-home mailbox and the Station delivery queue (ADR-015),
 //! and the queue follows later grant changes (`queue`, `fill`). Nothing in the
-//! service writes that mailbox now; queue rows name the message in mailcow. Transfer to Stations is not
-//! implemented; it will use a standard Internet protocol over the ADR-023
-//! mutual-TLS identity, to be chosen (ADR-025 point 4), never OCP.
+//! service writes that mailbox now; queue rows name the message in mailcow.
+//! Transfer to Stations is not implemented; the gateway API
+//! (`crate::gateway`) will carry it, never OCP (ADR-025).
 //! Outbound mail goes to mailcow by authenticated SMTP submission (`submit`,
 //! #39, ADR-027); mailcow signs and relays it. The outbound queue
 //! (`outbound`, Forgejo server #19) stores each message sealed and submits
-//! it with per-recipient results; nothing enqueues to it yet (the
-//! Station-facing transport is a later step). Conversion for HF (#47 D12) is
+//! it with per-recipient results. Mail that Stations push comes to it through
+//! `crate::gateway::items` (#178). Conversion for HF (#47 D12) is
 //! not implemented.
 
 pub mod address;

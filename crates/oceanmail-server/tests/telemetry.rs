@@ -66,6 +66,7 @@ async fn idempotent_ingest_with_contiguous_ack(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: ca.clone(),
+        items: None,
     });
 
     let (s, ack) = post(&app, a, &json!({"events": [ev(1), ev(2), ev(4)]})).await;
@@ -110,6 +111,7 @@ async fn rejects_bad_batches_atomically(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: ca.clone(),
+        items: None,
     });
 
     let mut bad_kind = ev(2);

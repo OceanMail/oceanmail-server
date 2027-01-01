@@ -7,7 +7,7 @@ use oceanmail_server::keys::{self, DirectorySigner};
 use oceanmail_server::stations::{
     self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
 };
-use oceanmail_server::{Config, db, http, mail, mailcow};
+use oceanmail_server::{Config, db, gateway, http, mail, mailcow};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -46,6 +46,9 @@ const USAGE: &str = "usage:
   oceanmail-server home depart ACCOUNT CALL_SIGN
   oceanmail-server key-directory init
   oceanmail-server key-directory show
+  oceanmail-server wharf-keys init NAME
+  oceanmail-server wharf-keys sign
+  oceanmail-server wharf-keys show
   oceanmail-server keys pending
   oceanmail-server keys sign CALL_SIGN [--min-serial N]
   oceanmail-server keys revoke CALL_SIGN [--min-serial N]
@@ -168,6 +171,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["key-directory", "show"] => {
             print_directory_key(&DirectorySigner::load(key_directory_dir(&config)?)?);
+            Ok(())
+        }
+        ["wharf-keys", "init", name] => {
+            let directory = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let dir = wharf_keys_dir(&config)?;
+            print_wharf_keys(&keys::WharfKeys::init(dir, name, &directory, now)?);
+            Ok(())
+        }
+        ["wharf-keys", "sign"] => {
+            let directory = DirectorySigner::load(key_directory_dir(&config)?)?;
+            let now = time::OffsetDateTime::now_utc();
+            let dir = wharf_keys_dir(&config)?;
+            print_wharf_keys(&keys::WharfKeys::sign(dir, &directory, now)?);
+            println!("restart the Wharf to serve it");
+            Ok(())
+        }
+        ["wharf-keys", "show"] => {
+            print_wharf_keys(&keys::WharfKeys::load(wharf_keys_dir(&config)?)?);
             Ok(())
         }
         ["keys", "pending"] => {
@@ -342,6 +364,26 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         let _ = rx.wait_for(|v| *v).await;
     };
 
+    // Fail closed: with a key directory named, no keys means no start.
+    let items = match &config.wharf {
+        None => None,
+        Some(w) => {
+            let keys = keys::WharfKeys::load(&w.keys_dir)?;
+            if config.mailcow_smtp.is_none() {
+                tracing::warn!(
+                    "mail from Stations is taken and kept, but not sent: mailcow SMTP is not \
+                     configured"
+                );
+            }
+            tracing::info!(name = keys.name(), not_after = %keys.record.not_after, "Wharf keys loaded");
+            Some(Arc::new(gateway::items::Items::new(
+                keys,
+                mail_key.clone(),
+                w.mail_domain.clone(),
+            )))
+        }
+    };
+
     let mut station_certs = None;
     let station_task = match &config.station {
         None => None,
@@ -367,6 +409,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
             let app = stations::api::router(StationState {
                 db: pool.clone(),
                 ca,
+                items,
             });
             let rx = stop_rx.clone();
             Some(tokio::spawn(async move {
@@ -499,6 +542,23 @@ fn key_directory_dir(config: &Config) -> Result<&std::path::Path, &'static str> 
         .key_directory_dir
         .as_deref()
         .ok_or("OCEANMAIL_KEY_DIRECTORY_DIR is not set")
+}
+
+fn wharf_keys_dir(config: &Config) -> Result<&std::path::Path, &'static str> {
+    config
+        .wharf
+        .as_ref()
+        .map(|w| w.keys_dir.as_path())
+        .ok_or("OCEANMAIL_WHARF_KEYS_DIR is not set")
+}
+
+fn print_wharf_keys(keys: &keys::WharfKeys) {
+    let r = &keys.record;
+    println!(
+        "Wharf keys (lab only, Q25). name: {}, serial: {}, sealing_key_id: {}, \
+         signing_key_id: {}, not_after: {}",
+        r.name, r.serial, r.sealing_key_id, r.signing_key_id, r.not_after
+    );
 }
 
 /// Print what Stations are provisioned with to verify key records.

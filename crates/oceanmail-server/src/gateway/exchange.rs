@@ -50,7 +50,7 @@ struct Answer {
     directory: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     account_names: Vec<Value>,
-    /// Empty: items cannot be pushed yet, so the Wharf holds none.
+    /// Of the items in `relay`, those the Wharf has stored.
     wharf_holds: Vec<Fingerprint>,
 }
 
@@ -170,7 +170,7 @@ pub async fn exchange(
             None => names(&mut tx, &granted).await?,
             Some(_) => Vec::new(),
         },
-        wharf_holds: Vec::new(),
+        wharf_holds: super::items::held(&mut tx, &request.relay).await?,
     };
     let answer = serde_json::to_vec(&answer).expect("an answer is plain JSON");
     sqlx::query(

@@ -211,6 +211,49 @@ Rotation and renewal:
   using its key, until an operator runs `keys revoke`. For a lost, replaced or compromised
   Station, run `keys revoke` as well as `station revoke` or `station disable`.
 
+## The Wharf's own keys
+
+Stations seal mail to the Wharf and check its receipts (gateway API 0.1, #178). Both need the
+Wharf's public keys, which `GET /v0/station/wharf-keys` serves as one signed record:
+`{ "record", "signature", "directory_key_id" }`, as above. Without Wharf keys it is `404`.
+
+The signature is by the **directory key**, over the prefix `OceanMail wharf key record v1` and a
+zero byte, then the record bytes. So a Wharf record never verifies as a Station record, or the
+other way round. The record bytes are this JSON:
+
+```json
+{
+  "format": "oceanmail-wharf-key-record",
+  "v": 1,
+  "name": "wharf.grid.example",
+  "serial": 1,
+  "sealing_key_id": "(32 hex)",
+  "sealing_key": { "alg": "x25519", "public_key": "(base64url, 32 bytes)" },
+  "signing_key_id": "(32 hex)",
+  "signing_key": { "alg": "ed25519", "public_key": "(base64url, 32 bytes)" },
+  "issued_at": "(RFC 3339)", "not_before": "(RFC 3339)", "not_after": "(RFC 3339)",
+  "directory_key_id": "(32 hex)"
+}
+```
+
+- `name` is the Wharf's Grid name, which mail for the Internet is addressed to. What follows its
+  first dot is the domain of the grid: a Station is `<call sign>.<that domain>`.
+- The key ids are derived as in the Station records. The ids inside OMail objects are others
+  (ADR-022).
+- A reader checks the signature, the form and the ids, then takes the highest serial it holds if
+  it is valid now. There is no revocation in v1.
+- The keys are lab only (Q25). Which key signs receipts was open (omail-object OPEN-10); this is
+  the proposal.
+
+`OCEANMAIL_WHARF_KEYS_DIR` names an owner-only directory for the keys and the record. The
+commands also need `OCEANMAIL_KEY_DIRECTORY_DIR`; the serving process does not.
+
+| Command | Does |
+|---|---|
+| `oceanmail-server wharf-keys init NAME` | Create both keys and sign their first record, valid 365 days. Refuses to overwrite any. |
+| `oceanmail-server wharf-keys sign` | Sign a new record for the same keys with the next serial. Restart the Wharf to serve it. |
+| `oceanmail-server wharf-keys show` | Print the name, serial, key ids and end of the record. |
+
 ## After a restore
 
 A restored database has no record that was signed after the dump, but Stations and senders may

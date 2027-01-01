@@ -36,6 +36,9 @@ pub struct Config {
     /// Wharf mail key file (`OCEANMAIL_MAIL_KEY_FILE`): owner-only, 64 hex
     /// digits. Required to serve; see `crate::mail::crypto`.
     pub mail_key_file: Option<std::path::PathBuf>,
+    /// Mail from and to Stations (`crate::gateway::items`); off unless
+    /// `OCEANMAIL_WHARF_KEYS_DIR` is set.
+    pub wharf: Option<WharfConfig>,
     /// mailcow IMAP as the Dovecot master user (server #36, ADR-027
     /// decision 6); off unless `OCEANMAIL_MAILCOW_IMAP_HOST` is set.
     pub mailcow_imap: Option<MailcowImapConfig>,
@@ -48,6 +51,16 @@ pub struct Config {
     /// mailcow provisioning API (server #40, ADR-027); off unless
     /// `OCEANMAIL_MAILCOW_API_URL` is set.
     pub mailcow_api: Option<MailcowApiConfig>,
+}
+
+/// What the Wharf needs to carry mail between Stations and mailcow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WharfConfig {
+    /// `OCEANMAIL_WHARF_KEYS_DIR`: owner-only directory with the Wharf's
+    /// sealing and signing keys and their record (lab only, Q25).
+    pub keys_dir: std::path::PathBuf,
+    /// `OCEANMAIL_MAIL_DOMAIN`: an account's public address is `name@` this.
+    pub mail_domain: String,
 }
 
 /// How the Wharf reaches the mailcow REST API, for provisioning only. See
@@ -251,12 +264,14 @@ impl Config {
             .filter(|v| !v.trim().is_empty())
             .map(std::path::PathBuf::from);
 
+        let wharf = wharf_from(&get)?;
         let mailcow_imap = mailcow_imap_from(&get)?;
         let mailcow_poll = mailcow_poll_from(&get, mailcow_imap.is_some())?;
         let mailcow_smtp = mailcow_smtp_from(&get)?;
         let mailcow_api = mailcow_api_from(&get)?;
 
         Ok(Self {
+            wharf,
             mailcow_imap,
             mailcow_poll,
             mailcow_smtp,
@@ -376,6 +391,16 @@ fn mailcow_imap_from(
     }))
 }
 
+fn wharf_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<WharfConfig>, ConfigError> {
+    let Some(keys_dir) = get("OCEANMAIL_WHARF_KEYS_DIR").filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(WharfConfig {
+        keys_dir: keys_dir.into(),
+        mail_domain: mail_domain_from(get)?,
+    }))
+}
+
 fn mailcow_poll_from(
     get: &impl Fn(&str) -> Option<String>,
     imap: bool,
@@ -386,6 +411,14 @@ fn mailcow_poll_from(
     if !imap {
         return Err(ConfigError::Missing("OCEANMAIL_MAILCOW_IMAP_HOST"));
     }
+    Ok(Some(MailcowPollConfig {
+        interval: std::time::Duration::from_secs(secs.unsigned_abs()),
+        mail_domain: mail_domain_from(get)?,
+    }))
+}
+
+/// The domain of the accounts' public addresses, in lower case.
+fn mail_domain_from(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
     let mail_domain = get("OCEANMAIL_MAIL_DOMAIN")
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty())
@@ -402,10 +435,7 @@ fn mailcow_poll_from(
             reason: "expected a domain name, without `@`".into(),
         });
     }
-    Ok(Some(MailcowPollConfig {
-        interval: std::time::Duration::from_secs(secs.unsigned_abs()),
-        mail_domain,
-    }))
+    Ok(mail_domain)
 }
 
 /// True only for a literal loopback IP address. A name such as `localhost`
@@ -971,6 +1001,35 @@ mod tests {
             pairs.retain(|(name, _)| *name != k);
             pairs.push((k, bad));
             assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{k}={bad}");
+        }
+    }
+
+    #[test]
+    fn mail_from_stations_needs_a_domain() {
+        let base = ("OCEANMAIL_DATABASE_URL", "postgres://x/y");
+        let dir = ("OCEANMAIL_WHARF_KEYS_DIR", "/keys");
+        let domain = |d| ("OCEANMAIL_MAIL_DOMAIN", d);
+        let read = |more: &[_]| Config::from_lookup(lookup(&[&[base], more].concat()));
+        assert_eq!(read(&[domain("mail.example")]).unwrap().wharf, None);
+        assert_eq!(
+            read(&[dir, domain("Mail.Example")]).unwrap().wharf,
+            Some(WharfConfig {
+                keys_dir: "/keys".into(),
+                mail_domain: "mail.example".into(),
+            })
+        );
+        assert!(matches!(
+            read(&[dir]),
+            Err(ConfigError::Missing("OCEANMAIL_MAIL_DOMAIN"))
+        ));
+        for bad in [
+            "bob@mail.example",
+            "mail example",
+            ".",
+            "mail..example",
+            "-x.example",
+        ] {
+            assert!(read(&[dir, domain(bad)]).is_err(), "{bad:?}");
         }
     }
 

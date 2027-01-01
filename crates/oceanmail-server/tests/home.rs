@@ -120,6 +120,7 @@ async fn join_confirm_deliver_depart(pool: PgPool) {
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let cl = client_router(AppState {
         db: pool.clone(),
@@ -302,6 +303,7 @@ async fn station_routes_require_a_registered_certificate(pool: PgPool) {
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let ev = json!({"event_id": Uuid::new_v4(), "account": "bob", "kind": "joined",
                     "occurred_at": "2026-12-07T05:00:00Z"});
@@ -448,6 +450,7 @@ async fn join_notices_answer_alike_for_unknown_disabled_and_real_accounts(pool: 
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let send = |account: &str, kind: &str| {
         from_station(
@@ -524,6 +527,7 @@ async fn unconfirmed_join_notices_per_station_are_capped(pool: PgPool) {
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let ev = json!({"event_id": Uuid::new_v4(), "account": over, "kind": "joined",
                     "occurred_at": "2026-12-07T05:00:00Z"});
@@ -661,6 +665,7 @@ async fn station_grant_list_shows_only_confirmed_grants(pool: PgPool) {
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
 
     // Joins for a real, an unknown, a disabled and an invalid name: none is
@@ -735,6 +740,7 @@ async fn a_replayed_event_id_answers_alike_for_unknown_and_real_accounts(pool: P
     let st = station_router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let send = |id: Uuid, account: &str, kind: &str| {
         from_station(

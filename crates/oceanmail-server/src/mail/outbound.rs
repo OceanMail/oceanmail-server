@@ -6,8 +6,9 @@
 //! account's own address (`name@<mail domain>` or a `name+tag@` sub-address,
 //! ADR-011 section 4) and the account must not be disabled. The body, the
 //! sender and every recipient are sealed with the account's content key
-//! (`super::crypto`), as stored inbound mail is. The Station-facing transport
-//! that calls [`enqueue`] is a separate step and does not exist yet.
+//! (`super::crypto`), as stored inbound mail is. Mail from Stations comes
+//! through `crate::gateway::items`, which queues it with its receipt in one
+//! transaction ([`enqueue_in`]).
 //!
 //! A [`Worker`] takes one due message at a time and makes **one** submission
 //! attempt for the recipients still waiting, then stores each recipient's
@@ -194,6 +195,21 @@ pub async fn enqueue(
     account_id: Uuid,
     msg: Message<'_>,
 ) -> Result<Uuid, OutboundError> {
+    let mut tx = db.begin().await?;
+    let id = enqueue_in(&mut tx, key, mail_domain, max_bytes, account_id, msg).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// [`enqueue`] inside the caller's transaction.
+pub async fn enqueue_in(
+    tx: &mut PgConnection,
+    key: &MailKey,
+    mail_domain: &str,
+    max_bytes: usize,
+    account_id: Uuid,
+    msg: Message<'_>,
+) -> Result<Uuid, OutboundError> {
     let Message { from, to, raw } = msg;
     let invalid = |what, reason| OutboundError::Invalid { what, reason };
     check_address(from, "sender").map_err(|_| invalid("sender", "not an address"))?;
@@ -213,7 +229,6 @@ pub async fn enqueue(
     let size = i32::try_from(raw.len()).map_err(|_| invalid("message", "too large"))?;
     let sender = recipient_account(from, mail_domain).ok_or(OutboundError::NotOwnAddress)?;
 
-    let mut tx = db.begin().await?;
     // FOR SHARE: a concurrent disable waits for this message, or this
     // enqueue sees the account disabled.
     let account: Option<(String, bool)> = sqlx::query_as(
@@ -234,7 +249,7 @@ pub async fn enqueue(
 
     let id = Uuid::new_v4();
     let sha: [u8; 32] = Sha256::digest(raw).into();
-    let ck = content_key(&mut tx, key, account_id).await?;
+    let ck = content_key(tx, key, account_id).await?;
     let from_sealed = ck.seal(Field::OutboundFrom, account_id, id, from.as_bytes())?;
     let raw_sealed = ck.seal(Field::OutboundRaw, account_id, id, raw)?;
     sqlx::query(
@@ -275,7 +290,6 @@ pub async fn enqueue(
         }),
     )
     .await?;
-    tx.commit().await?;
     Ok(id)
 }
 
@@ -632,6 +646,11 @@ impl Worker {
             if stored == 0 {
                 report.superseded += 1;
                 continue;
+            }
+            // The sender hears of it only here: mailcow took nothing, so it
+            // sends no bounce.
+            if matches!(status, RecipientStatus::Rejected | RecipientStatus::Expired) {
+                crate::gateway::items::failed(&mut tx, id, &r.addr, status.as_str(), code).await?;
             }
             match status {
                 RecipientStatus::Delivered => report.delivered += 1,

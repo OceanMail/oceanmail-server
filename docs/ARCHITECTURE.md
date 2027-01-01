@@ -38,6 +38,7 @@ into its own crate and process without a rewrite.
 | Station registry and Station ↔ Server mutual TLS | `stations` | provisional |
 | Grid coordination and publishing | `grid` | not started |
 | Station key directory (ADR-016 §2; ADR-027 PROPOSED) | `keys` | provisional, lab only |
+| Mail between Stations and the Wharf (gateway API, PROPOSED) | `gateway`, `omail` | lab only: Stations push mail for the Internet; they cannot fetch any yet |
 | Software, config and dataset distribution | `distribution` | not started |
 | Internal admin plane | `admin` | not started |
 | Shared: config, database, HTTP, audit, `check` | `config`, `db`, `http`, `audit`, `check` | bootstrap |
@@ -70,8 +71,9 @@ Environment variables only. Nothing security-relevant has a default.
 | `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE` | none, required with the host | owner-only file holding the master password (Server key, lab only under Q25) |
 | `OCEANMAIL_MAILCOW_IMAP_TIMEOUT_SECS` | `30` | limit on each connect, login and command, 1 to 600 |
 | `OCEANMAIL_MAILCOW_POLL_SECS` | none (off) | seconds between two looks for new mail in the mailcow mailboxes (#107), 5 to 3600; 60 in the lab. Needs the IMAP settings and the mail domain |
-| `OCEANMAIL_MAIL_DOMAIN` | none, required with the poll | mail domain of the accounts: the mailbox of an account is `name@` this |
-| `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` commands only, lab only |
+| `OCEANMAIL_MAIL_DOMAIN` | none, required with the poll and with the Wharf keys | mail domain of the accounts: the mailbox and the public address of an account are `name@` this |
+| `OCEANMAIL_KEY_DIRECTORY_DIR` | none | owner-only directory holding the key directory signing key (`directory.key`); operator `keys` and `wharf-keys` commands only, lab only |
+| `OCEANMAIL_WHARF_KEYS_DIR` | none (off) | owner-only directory holding the Wharf's own sealing and signing keys and their record (`wharf-keys init`), lab only; with it, Stations can push mail (#178) |
 | `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` | `30` | purge a message this long after its user flagged it for deletion, 1 to 3650 |
 | `OCEANMAIL_RETENTION_OUTBOUND_DAYS` | `7` | delete a finished outbound message (sealed body and recipient results) this long after it finished, 1 to 3650; mail held for the operator is kept |
 | `OCEANMAIL_MAILCOW_SMTP_HOST` | none (off) | mailcow host the Wharf submits Internet-bound mail to (#39); host name or IP (no port: a colon only in an IPv6 address), also the TLS name |
@@ -104,6 +106,9 @@ checks:
   `CA_WARN_DAYS` (90) for the CA, and under `LISTENER_WARN_DAYS` (14) for the listener
   certificate `serve` would issue now. That certificate is never valid past the CA's end;
 - **key directory key:** loads and is owner-only, when set;
+- **Wharf keys**, when set: they load, are owner-only and fit their record, and the record's
+  remaining life: `warn` under `WHARF_KEYS_WARN_DAYS` (30). Where the key directory key is set
+  too, it must have signed the record;
 - **mailcow IMAP, SMTP and API**, each when configured, with a login that changes nothing.
   SMTP logs in and quits without sending. The API is asked for mailcow's version. IMAP connects
   and logs out. Dovecot's master login always acts for a mailbox, so the login itself is tried
@@ -279,6 +284,8 @@ Station                                   Server (Station listener, TLS 1.3)
 | `GET /v0/station/grants` | Station certificate | this Station's grants, for reconciliation |
 | `GET /v0/station/api-versions` | Station certificate | the gateway API versions spoken here |
 | `POST /v0/station/exchange` | Station certificate, gateway version | the manifest exchange (below) |
+| `PUT`, `HEAD /v0/station/items/{item_id}` | Station certificate, gateway version | push a mail item, and ask whether the Wharf has it (below) |
+| `GET /v0/station/wharf-keys` | Station certificate | the signed record of the Wharf's own keys ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 | `PUT /v0/station/keys/sealing` | Station certificate | submit the Station's sealing key, and optionally its Ed25519 signing key, for a key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 | `GET /v0/station/key-directory` | Station certificate | every Station's newest signed key record ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)) |
 
@@ -293,7 +300,7 @@ Every error answer on this listener has a body `{"error": "<text>", "code": "<co
 | `404`, `405` | `not_found`, `method_not_allowed` |
 | `409` | `conflict`, `not_due` (with `renewable_from`) |
 | `413` | `too_large` (with `limit_bytes`) |
-| `422` | `refused`, with a `reason`: `bad_call_sign`, `bad_csr`, `key_reused`, `bad_event`, `future_event`, `bad_key`, `cursor_expired` |
+| `422` | `refused`, with a `reason`: `bad_call_sign`, `bad_csr`, `key_reused`, `bad_event`, `future_event`, `bad_key`, `cursor_expired`, and those of an item push (below) |
 | `429` | `rate_limited`, with a `Retry-After` header: the longest the Station may have to wait |
 | `503` | `unavailable` |
 
@@ -319,12 +326,49 @@ and builds the answer.
   to read the whole directory.
 
 Not implemented, each waiting for a decision: `available` entries (the format of the sealed
-summary), `limits` (Harbormaster), signed directory deltas, and pushing and pulling items.
-`gateway::log::notify` records a sender's status notice, and nothing calls it yet.
+summary), `limits` (Harbormaster), signed directory deltas, and pulling items.
+
+### Mail that Stations push (gateway API 0.1, PROPOSED, #178)
+
+`PUT /v0/station/items/{item_id}` takes one sealed OMail object, at most 25 MiB, when
+`OCEANMAIL_WHARF_KEYS_DIR` is set (`503` otherwise). `gateway::items` does this:
+
+1. The item ID must be the first 16 bytes of the SHA-256 of the body.
+2. The signature must be from a Station whose current key record has that signing key, that is
+   not disabled and that has a live certificate: the **origin Station**. The Station that pushes
+   can be another one.
+3. The Wharf opens the object with its own key (`omail`, lab format 0.1). The object must be
+   addressed to this Wharf, and its sender must be `name@<origin call sign>.<grid>` with an active
+   grant there. `<grid>` is what follows the first dot of the Wharf's own name.
+4. A recipient on the grid, `name@<call sign>.<grid>`, must have an active grant on that Station.
+   The mail goes to their mailcow mailbox. Any other recipient is an Internet address.
+5. `gateway::headers` makes the sender's and the recipients' grid addresses public
+   (`name@<mail domain>`) in `From`, `To`, `Cc`, `Reply-To` and the receipt requests, and takes out
+   `Received`, `Return-Path`, `Delivered-To`, `X-Original-To`, `Sender` and `Bcc`. `From` must be
+   one address, the sender's own. The body is not touched.
+6. One transaction queues the message (`mail::outbound`) and records the item with its receipt
+   (`gateway_items`, migration `0028`). The answer is `201` with the receipt, sealed to the origin
+   Station and signed with the Wharf's signing key.
+
+- **Once only.** The same item again gets `200` and the same receipt. The same message in a new
+  seal (same message ID, recipients and content) gets a receipt of its own but is not queued
+  again. Items are remembered for a year.
+- **Refusals** are `422` with a `reason`. The origin Station gets `no_grant`, `account_state`,
+  `bad_sender`, `unknown_recipient`, `not_for_wharf` or `bad_message`. Every other Station gets
+  `not_accepted` for the same item, and so does everyone when the signature does not count. A
+  Station without a signing key in the directory then gets `no_signing_key`: an operator has to
+  sign its key, and the item is good as it is. A body with another fingerprint is
+  `fingerprint_mismatch`.
+- **Evidence.** `wharf_stored` says that the Wharf holds the message. It says nothing of
+  delivery. When mailcow refuses a recipient for good, or the attempts run out, the sender's
+  Stations get an `amended` status in their next exchange (`reason` `rejected` or `expired`).
+  What an operator gives up by hand is not reported.
+- **Not here:** budgets and blocks (Harbormaster), the copy in the Sent folder, Bcc, and full
+  copies of ship-to-ship mail.
 
 Station key records are served on this listener (section "Station key directory").
 
-Not implemented: the channel that carries mail items over this listener. That channel is a
+Not implemented: mail toward Stations over this listener. Like the push it will use a
 standard Internet protocol over the ADR-023 mutual-TLS identity (ADR-025 point 4), never OCP.
 [GATEWAY_API.md](GATEWAY_API.md) proposes HTTPS on this listener (gateway API 0.1.0, #2):
 manifest exchange, item pull by account and content ID, push by item ID (relays too), Wharf
@@ -576,8 +620,8 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   and the account must not be disabled. Recipients are deduplicated, 1 to 1000; the
   message is at most the size limit the caller passes (`OCEANMAIL_MAX_MESSAGE_BYTES`). The body,
   the sender and each recipient are sealed with the account's content key, like stored
-  inbound mail; the size, SHA-256 and SMTP reply codes stay in clear. Nothing calls
-  `enqueue` yet: the Station-facing transport is a later step.
+  inbound mail; the size, SHA-256 and SMTP reply codes stay in clear. Mail
+  that Stations push is queued this way (`gateway::items`).
 - `outbound::Worker` (started by `serve` when `OCEANMAIL_MAILCOW_SMTP_HOST` is set)
   takes one due message at a time and makes **one** submission attempt for the
   recipients still waiting. Each recipient's result is stored before the next attempt, so
@@ -647,7 +691,7 @@ account. `mail::outbound` (Forgejo server #19) is the queue in front of it:
   command that changes a held recipient must lock its message row first (`release` and
   `give-up` do). `give-up` restarts the retention period from the operator's decision.
 
-Not implemented: the Station-facing transport that enqueues mail, and bounces to the sender.
+Not implemented: bounces to the sender as mail. A sender on a Station gets a status instead.
 Decided and not built: the Wharf files a copy in the user's mailcow Sent folder (ADR-029
 decision 16.3, `docs/SYNC.md` open question 6).
 
@@ -695,7 +739,8 @@ old failed-login rows, Station registration requests still pending after
 telemetry the Server has already acknowledged (`seq <= acked_through`), so a gap is never
 lost, mail its user flagged for deletion more than `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS`
 ago, and outbound mail that finished more than `OCEANMAIL_RETENTION_OUTBOUND_DAYS` ago and
-has no recipient held for the operator. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
+has no recipient held for the operator, and the rows of items that Stations pushed more than a
+year ago. `serve` runs it every `OCEANMAIL_RETENTION_INTERVAL_SECS`; `oceanmail-server
 retention run` runs one pass and prints the counts. A pass that deletes anything records
 one `retention.run` audit event with the counts. The periods are policy (oceanmail-project
 #47); the defaults are placeholders. Audit events and unflagged mail are never deleted here.
@@ -758,7 +803,7 @@ What this code does today:
 |---|---|
 | 1, no deletion by delivery, retention or Station changes | Enforced, apart from the one-time lab-data drop in migration 0015 (owner decision; it must never run against real mail). Delivery, Station departures, certificate revocation and telemetry cleanup never delete `mailbox_messages`. The retention pass deletes only messages the user flagged (next row). `mailbox_messages.account_id` is `ON DELETE RESTRICT` (migration 0014), so an account with mail cannot be deleted. |
 | 1, user-flagged deletion | Implemented for the Wharf's own copy (ADR-015, #25): `POST /v0/me/messages/{id}/delete-flag` flags, `DELETE` on the same path unflags, and the retention pass purges a message flagged at least `OCEANMAIL_RETENTION_FLAGGED_MAIL_DAYS` ago (see "Keeping the Server copy"). Under ADR-027 the delete also has to reach the mailcow mailbox over Dovecot master-user IMAP (#36); that part is not implemented. |
-| 2, unsend and Sent/Outbox deletes | Not applicable yet: the outbound queue (Forgejo #19) has no Station-facing transport, so no mail reaches it from a Station. |
+| 2, unsend and Sent/Outbox deletes | Mail a Station has pushed is on its way: there is no route to take it back. An unsend has to happen before the push, on the Station. |
 | 3, flag and receipt | Server side only: the flag answer (`200` with `delete_flagged_at`) is the Wharf's receipt for a flag it holds. The client and Station steps (drop the local copy after the receipt, tell the Station at the next sync) are not implemented. |
 | 4 to 6, tombstones | Not implemented. Tombstones travel over OCP between Stations; the Wharf never speaks OCP (ADR-025). The Wharf's part is recording the agreement and handing the tombstone to the Station. |
 | 7 to 9, Trash, delete notices, conflicts | Not implemented. They need the Station-facing transport and the IMAP write path to mailcow (#103). |

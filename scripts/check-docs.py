@@ -33,15 +33,15 @@ def check(root: Path, paths: list[str]) -> list[str]:
 
 
 ARCHITECTURE = 'docs/ARCHITECTURE.md'
-METHODS = ('GET', 'POST', 'PUT', 'DELETE', 'PATCH')
+METHODS = ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD')
 ROUTE_CALL = re.compile(r'\.route\(')
 # A route table row starts with a cell such as `GET /v0/me` or `POST`, `DELETE /v0/x`.
-ROW = re.compile(r'^\|\s*`(?:GET|POST|PUT|DELETE|PATCH)\b[^|]*\|')
+ROW = re.compile(r'^\|\s*`(?:GET|POST|PUT|DELETE|PATCH|HEAD)\b[^|]*\|')
 DOC_TOKEN = re.compile(r'`([^`]*)`')
-DOC_ITEM = re.compile(r'^(?:(GET|POST|PUT|DELETE|PATCH)(?: (/\S*))?|(/\S*))$')
+DOC_ITEM = re.compile(r'^(?:(GET|POST|PUT|DELETE|PATCH|HEAD)(?: (/\S*))?|(/\S*))$')
 # A method router at the top level of the handler argument: `get(`, `.post(`
 # or `axum::routing::get(`.
-METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(get|post|put|delete|patch)\s*\(')
+METHOD_CALL = re.compile(r'(?:^|\.|::)\s*(get|post|put|delete|patch|head)\s*\(')
 # A char literal such as `'"'` or `'\''`, so its quote does not open a string.
 CHAR_LIT = re.compile(r"'(?:[^'\\\n]|\\.[^']*)'")
 

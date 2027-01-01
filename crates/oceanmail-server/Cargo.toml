@@ -13,6 +13,9 @@ base32 = "=1.0.0"
 base64 = "=0.23.1"
 getrandom = "=0.4.4"
 hmac = "=0.13.0"
+# The body of an OMail object is one xz stream (omail::Mail::message). The
+# same pin as the Station, with its bundled liblzma.
+liblzma = { version = "=0.4.9", default-features = false, features = ["static"] }
 pem = "=4.0.1"
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 x509-parser = "=0.18.1"

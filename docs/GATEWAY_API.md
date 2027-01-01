@@ -1,7 +1,8 @@
 # Gateway API: Station ↔ Wharf (spec 0.1.0, proposed)
 
-Status: **PROPOSED**, for review by the Station ship. Nothing here is implemented beyond the
-control routes the Wharf already serves (section 3). Issue: #2 (Server Q9, retargeted by the
+Status: **PROPOSED**, for review by the Station ship. Implemented, lab only: the control routes
+(section 3), the exchange without `available`, `limits` and deltas (section 4, #148), and the
+push (section 5.2, #178). [ARCHITECTURE.md](ARCHITECTURE.md) has the details. Issue: #2 (Server Q9, retargeted by the
 owner 2026-12-21).
 
 This is the API that gateway Stations, the Internet Station and boat Stations in gateway mode
@@ -108,7 +109,8 @@ status and the code, never on the text.
 | `429` | `rate_limited` | Rate limit; `Retry-After` header in seconds | Retry after it |
 | `503` | `unavailable` | The Wharf or mailcow cannot answer now; may have no body | Retry with backoff (8.2) |
 
-`422` reasons in 0.1: `fingerprint_mismatch`, `no_grant` (an account without an active grant on
+`422` reasons in 0.1: `no_signing_key`, `bad_sender`, `unknown_recipient`, `not_for_wharf` and
+`bad_message` (all section 5.2), `fingerprint_mismatch`, `no_grant` (an account without an active grant on
 this Station), `not_accepted` (a relayed item, section 5.2), `over_budget`, `blocked`,
 `account_state` (the account is receive-only, suspended or closed, HARBORMASTER_API.md 4.1) and
 `cursor_expired` (section 8.3). An account the Wharf does not know and an account with no grant
@@ -371,12 +373,23 @@ fingerprint and size.
      record is v1, revoked or expired has no signing key, so the Wharf accepts no item
      signed by it. And
   2. the sending account named inside has an active grant on the **origin Station**.
-- **Refusals.** When the pushing Station is the origin Station, the answer names the reason
-  (`no_grant`, `over_budget`, `blocked`, `account_state`). To any other Station every one of
+- **Refusals.** When the pushing Station is the origin Station, the answer names the reason:
+  `no_grant`, `over_budget`, `blocked`, `account_state`, `bad_sender` (the message is not from
+  the sender the item names), `unknown_recipient` (a grid address nobody has), `not_for_wharf`
+  (addressed or sealed to another) or `bad_message` (it cannot be read). To any other Station every one of
   these is `422 not_accepted`: the sender is sealed from a relay, and the answer must not tell
   it. The relay does not push that item again. The origin Station gets the reason in
   `statuses` (4.2) when the signature verified; an item whose signature does not verify is
   recorded at the Wharf and tells nobody.
+- **No signing key yet.** When the signature does not count and the pushing Station has no signing
+  key in the directory, the answer is `422 no_signing_key` in place of `not_accepted`. It speaks
+  only of the pushing Station. The item can be good: the Station keeps it, and pushes it again
+  when the directory has its v2 record.
+- **The Wharf's keys.** A Station seals to the Wharf and checks receipts with the keys in the
+  record from `GET /v0/station/wharf-keys` ([KEY_DIRECTORY.md](KEY_DIRECTORY.md)). The receipt is
+  an OMail `receipt` object sealed to the **origin** Station: a relay goes by `status`.
+- **The same message in a new seal** (same message ID, recipients and content) is a new item with
+  its own receipt, and is not sent again.
 - **Budget and blocks** (ADR-029 decision 13, 14): refused pushes are
   `422 over_budget` or `422 blocked`. Mail to safety and emergency addresses is never refused
   for budget (decision 16.5). The sending account is inside the sealed object, so the Wharf
@@ -526,7 +539,7 @@ decision 16.16):
 | Step | Wharf version | Needs |
 |---|---|---|
 | `api-versions`, the version header and error codes on every Station route | 0.1 | nothing |
-| Item push with the Wharf receipt, into the outbound queue to mailcow | 0.1 | receipt key (Open 2) |
+| Item push with the Wharf receipt, into the outbound queue to mailcow | 0.1 | done (#178), without budgets |
 | Exchange with `available` and `statuses`, cursors and replay | 0.1 | IMAP pickup (#107), queue rows by mailcow reference (#106) |
 | Item pull by content ID, Original and OMail versions | 0.1 | trimming rules (ADR-029 Open) |
 | Directory deltas in the exchange | 0.2 | delta format (Open 3) |
@@ -539,7 +552,8 @@ The Station side turns the fixtures into vectors for its mock Wharf
 ## 10. Open
 
 1. **The transport choice** (2.1) is proposed, not decided, until the owner accepts this spec.
-2. **Receipt signing key** (omail-object OPEN-10): which Wharf key signs `wharf_stored`.
+2. **Receipt signing key** (omail-object OPEN-10): proposed in #178. The Wharf has one Ed25519
+   key for receipts, published in the Wharf key record that the directory key signs.
 3. **Directory delta record format** (section 7), with address entries and hidden users.
 4. **First contact by claim** (ADR-029 decision 15), the Internet Station's login check
    through the Wharf (decision 13), and the **first sign-in from a boat Station** through the
