@@ -11,9 +11,9 @@ use oceanmail_server::Config;
 use oceanmail_server::check::{self, Line, Options, Report, Status};
 use oceanmail_server::config::{
     MailcowApiConfig, MailcowApiScheme, MailcowImapConfig, MailcowSmtpConfig, MailcowSmtpTls,
-    StationListenerConfig,
+    StationListenerConfig, WharfConfig,
 };
-use oceanmail_server::keys::DirectorySigner;
+use oceanmail_server::keys::{DirectorySigner, WharfKeys};
 use oceanmail_server::mail::crypto::MailKey;
 use oceanmail_server::stations::StationCa;
 use sqlx::PgPool;
@@ -96,8 +96,15 @@ async fn full(pool: &PgPool, dir: &Path) -> Wharf {
     });
     config.station_ca_dir = Some(ca_dir);
     let key_dir = dir.join("keys");
-    DirectorySigner::init(&key_dir).unwrap();
+    let directory = DirectorySigner::init(&key_dir).unwrap();
     config.key_directory_dir = Some(key_dir);
+    let wharf_dir = dir.join("wharf-keys");
+    let now = OffsetDateTime::now_utc();
+    WharfKeys::init(&wharf_dir, "wharf.grid.test", &directory, now).unwrap();
+    config.wharf = Some(WharfConfig {
+        keys_dir: wharf_dir,
+        mail_domain: "oceanmail.test".into(),
+    });
 
     let imap = FakeImap::start(MASTER, MASTER_PW).await;
     imap.add_message(MAILBOX, b"Subject: hi\r\n\r\nbody\r\n");
@@ -212,6 +219,7 @@ async fn parts_that_are_not_configured_are_off_not_ok(pool: PgPool) {
         "Station CA",
         "Station listener",
         "key directory key",
+        "Wharf keys",
         "mailcow IMAP",
         "mailcow SMTP",
         "mailcow API",
@@ -228,6 +236,23 @@ async fn parts_that_are_not_configured_are_off_not_ok(pool: PgPool) {
             .to_string()
             .contains("off   mailcow SMTP: not configured")
     );
+}
+
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_wharf_key_record_ends_or_is_from_another_directory(pool: PgPool) {
+    let dir = tmpdir();
+    let mut w = full(&pool, &dir.0).await;
+    let now = OffsetDateTime::now_utc();
+    for (days, want) in [(330, Status::Ok), (340, Status::Warn), (366, Status::Fail)] {
+        let then = now + time::Duration::days(days);
+        let report = check::run(&w.config, &Options::default(), then).await;
+        assert_eq!(status(&report, "Wharf keys"), want, "{days}");
+    }
+    let other = dir.0.join("other-directory");
+    DirectorySigner::init(&other).unwrap();
+    w.config.key_directory_dir = Some(other);
+    let report = run(&w.config, &Options::default()).await;
+    assert_eq!(status(&report, "Wharf keys"), Status::Fail);
 }
 
 #[sqlx::test(migrations = false)]
@@ -319,7 +344,9 @@ async fn key_files_must_exist_and_be_owner_only(pool: PgPool) {
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn certificate_life_warns_then_fails(pool: PgPool) {
     let dir = tmpdir();
-    let w = full(&pool, &dir.0).await;
+    let mut w = full(&pool, &dir.0).await;
+    // Their record ends long before the CA does.
+    w.config.wharf = None;
     // The Station CA is valid for 3650 days from `init`.
     let soon = OffsetDateTime::now_utc() + time::Duration::days(3650 - 30);
     let report = check::run(&w.config, &with_mailbox(), soon).await;

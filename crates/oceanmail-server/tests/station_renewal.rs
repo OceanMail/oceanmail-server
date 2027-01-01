@@ -59,6 +59,7 @@ async fn lab(pool: PgPool) -> Lab {
     let app = router(StationState {
         db: pool.clone(),
         ca: ca.clone(),
+        items: None,
     });
     tokio::spawn(async move {
         axum::serve(

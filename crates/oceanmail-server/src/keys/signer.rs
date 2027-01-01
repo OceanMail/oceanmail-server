@@ -26,6 +26,9 @@ pub const SIGNING_CONTEXT: &[u8] = b"OceanMail station key record v1\0";
 /// from [`SIGNING_CONTEXT`] at its eleventh byte (index 10), so a signature over one can
 /// never verify as the other.
 pub const PROMOTION_CONTEXT: &[u8] = b"OceanMail band 1 promotion v1\0";
+/// Prefix of the Wharf key record ([`super::wharf`]). It differs from both
+/// at its eleventh byte too.
+pub const WHARF_CONTEXT: &[u8] = b"OceanMail wharf key record v1\0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignerError {

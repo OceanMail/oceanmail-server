@@ -19,6 +19,8 @@ pub mod promotion;
 pub mod record;
 pub mod signer;
 pub mod store;
+pub mod wharf;
 
 pub use record::{KeyRecord, RecordKind, SignedRecord};
 pub use signer::DirectorySigner;
+pub use wharf::WharfKeys;

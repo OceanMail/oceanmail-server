@@ -16,6 +16,7 @@ still works. It runs in CI, in the job that has PostgreSQL.
 | Mail key | `OCEANMAIL_MAIL_KEY_FILE` | the key that wraps every account's content key (`account_mail_keys.mail_key_id` names it) |
 | Station CA directory | `OCEANMAIL_STATION_CA_DIR` (`ca.key`, `ca.pem`) | the CA that issued every Station certificate and that signs the Station listener's Server certificate |
 | Key-directory key directory | `OCEANMAIL_KEY_DIRECTORY_DIR` | the Ed25519 key that signs the key directory and Band 1 promotion records |
+| Wharf key directory | `OCEANMAIL_WHARF_KEYS_DIR` (`sealing.key`, `signing.key`, `record.json`) | the keys that Stations seal mail to and that sign the Wharf's receipts |
 | mailcow credential files | `OCEANMAIL_MAILCOW_SMTP_PASSWORD_FILE`, `OCEANMAIL_MAILCOW_IMAP_MASTER_PASSWORD_FILE`, `OCEANMAIL_MAILCOW_API_KEY_FILE`, and their `*_CA_FILE` | the Wharf's mailcow logins (see ARCHITECTURE.md, "mailcow credentials") |
 | Environment | the service unit or env file | every `OCEANMAIL_*` setting |
 
@@ -35,10 +36,13 @@ certificate is not backed up: `serve` issues a new one from the CA at start.
 - **Key-directory key without the database:** the key still signs, but the records it signed
   are gone. Without the key, the records cannot be extended and Stations that pinned it refuse a
   new one.
+- **Wharf keys:** if they are lost, mail that Stations have sealed but not yet pushed cannot be
+  opened. New keys need `wharf-keys init`, and their first record has serial 1, which Stations
+  that hold a higher serial do not take. Keep the backup.
 - **Credential files:** can be issued again in mailcow (ARCHITECTURE.md, "Changing one"). They
   are not needed to read the backup.
 
-The mail key, the CA key and the key-directory key are Server keys (Q25). Back them up
+The mail key, the CA key, the key-directory key and the Wharf keys are Server keys (Q25). Back them up
 encrypted and separately from the database dump, and keep the backup keys offline (decision
 16.15).
 

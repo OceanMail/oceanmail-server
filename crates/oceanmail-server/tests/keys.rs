@@ -136,6 +136,7 @@ async fn submit_sign_rotate_renew_revoke(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let pk = f.signer.public_key().to_vec();
     let now = OffsetDateTime::now_utc();
@@ -258,6 +259,7 @@ async fn endpoints_require_a_registered_certificate_and_a_valid_key(pool: PgPool
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
 
     for (method, uri) in [
@@ -317,6 +319,7 @@ async fn signing_needs_a_live_station_and_certificate(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let now = OffsetDateTime::now_utc();
 
@@ -361,6 +364,7 @@ async fn records_from_another_directory_key_are_refused(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     submit(&app, cert, [1; 32]).await;
     store::sign(&pool, &f.signer, "wdx1234", OffsetDateTime::now_utc())
@@ -443,6 +447,7 @@ async fn a_serial_floor_skips_records_lost_in_a_restore(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let now = OffsetDateTime::now_utc();
     let (a, cert_a) = station(&pool, &f.ca, "wdx1234").await;
@@ -579,6 +584,7 @@ async fn a_floor_revokes_a_key_the_restore_forgot(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let now = OffsetDateTime::now_utc();
     let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
@@ -620,6 +626,7 @@ async fn a_floor_cannot_use_up_the_serials(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let now = OffsetDateTime::now_utc();
     let (_, cert) = station(&pool, &f.ca, "wdx1234").await;
@@ -684,6 +691,7 @@ async fn a_signing_key_moves_the_record_to_v2(pool: PgPool) {
     let app = router(StationState {
         db: pool.clone(),
         ca: f.ca.clone(),
+        items: None,
     });
     let pk = f.signer.public_key().to_vec();
     let now = OffsetDateTime::now_utc();

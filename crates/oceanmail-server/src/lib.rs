@@ -17,6 +17,7 @@ pub mod keyfile;
 pub mod keys;
 pub mod mail;
 pub mod mailcow;
+pub mod omail;
 pub mod retention;
 pub mod stations;
 

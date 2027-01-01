@@ -11,6 +11,7 @@
 
 pub mod http;
 pub mod imap;
+pub mod omail;
 pub mod smtp;
 pub mod station;
 
