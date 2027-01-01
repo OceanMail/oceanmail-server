@@ -40,6 +40,13 @@
 //! it with backoff: 1 minute, doubling, at most 1 hour. Logs carry ids and an
 //! error kind, never the mailbox address.
 //!
+//! A read that mailcow itself refuses (no such mailbox, login refused) will
+//! usually be refused again. After [`MAX_REFUSALS`] of them the request is
+//! held (server #142): no more retries, an audit event `mail` / `fill.held`,
+//! and a line in [`held`] until the operator calls [`retry`] or a new
+//! activation replaces the request. A mailcow that is down or unreachable
+//! refuses nothing, so an outage never holds a request, however long it lasts.
+//!
 //! [`super::pickup::run_periodically`] calls [`run_due`] after each of its
 //! passes.
 
@@ -54,6 +61,8 @@ use crate::mailcow::imap::{ImapError, MailcowImap};
 pub const FOLDER: &str = "INBOX";
 /// Longest wait between retries of a failed read.
 pub const MAX_BACKOFF_SECS: i64 = 3600;
+/// Refused reads before a request is held: about 7 hours with this backoff.
+pub const MAX_REFUSALS: i32 = 12;
 
 /// What one [`run_due`] pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +75,24 @@ pub struct FillReport {
     pub skipped: usize,
     /// Requests whose mailbox read failed; they are retried later.
     pub failed: usize,
+    /// Of those, requests held for the operator from now on.
+    pub held: usize,
     /// mailcow did not answer (connect, TLS or timeout), so the pass ended
     /// there and left the other due requests for a later pass.
     pub unreachable: bool,
+}
+
+/// A request that is no longer retried, for the operator.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HeldFill {
+    pub account: String,
+    pub call_sign: String,
+    pub error: Option<String>,
+    pub attempts: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub held_at: OffsetDateTime,
 }
 
 struct Request {
@@ -93,7 +117,7 @@ pub async fn run_due(
          FROM station_fill_requests r \
          JOIN accounts a ON a.id = r.account_id \
          JOIN stations s ON s.id = r.station_id \
-         WHERE r.next_attempt_at <= now() \
+         WHERE r.held_at IS NULL AND r.next_attempt_at <= now() \
          ORDER BY r.next_attempt_at, r.requested_at LIMIT $1",
     )
     .bind(limit)
@@ -125,14 +149,20 @@ pub async fn run_due(
             },
             Err(e) => {
                 report.failed += 1;
+                let held = retry_later(db, &req, &e).await?;
+                report.held += usize::from(held);
                 tracing::warn!(
                     account_id = %req.account_id,
                     station_id = %req.station_id,
                     error = error_kind(&e),
                     attempts = req.attempts + 1,
-                    "fill from mailcow failed; will retry"
+                    "{}",
+                    if held {
+                        "fill from mailcow refused too often; held for the operator (`fill held`)"
+                    } else {
+                        "fill from mailcow failed; will retry"
+                    }
                 );
-                retry_later(db, &req).await?;
                 // A mailcow that is down would cost one timeout per request.
                 if unreachable(&e) {
                     report.unreachable = true;
@@ -257,21 +287,121 @@ async fn queue(
     Ok(Some(queued))
 }
 
-/// Keep a request whose read failed, due again after the backoff. A request
-/// replaced or cancelled meanwhile is left alone.
-async fn retry_later(db: &PgPool, req: &Request) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// Keep a request whose read failed, due again after the backoff, or held
+/// when mailcow refused it for the [`MAX_REFUSALS`]th time. A request replaced
+/// or cancelled meanwhile is left alone. Returns whether it is held now.
+async fn retry_later(db: &PgPool, req: &Request, e: &ImapError) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let held: Option<bool> = sqlx::query_scalar(
         "UPDATE station_fill_requests \
-         SET attempts = attempts + 1, next_attempt_at = now() + make_interval(secs => $4) \
-         WHERE account_id = $1 AND station_id = $2 AND requested_at = $3",
+         SET attempts = attempts + 1, next_attempt_at = now() + make_interval(secs => $4), \
+             refusals = refusals + $5, last_error = $6, \
+             held_at = CASE WHEN refusals + $5 >= $7 THEN now() END \
+         WHERE account_id = $1 AND station_id = $2 AND requested_at = $3 AND held_at IS NULL \
+         RETURNING held_at IS NOT NULL",
     )
     .bind(req.account_id)
     .bind(req.station_id)
     .bind(req.requested_at)
     .bind(backoff_secs(req.attempts))
-    .execute(db)
+    .bind(i32::from(refused(e)))
+    .bind(error_kind(e))
+    .bind(MAX_REFUSALS)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(())
+    let held = held == Some(true);
+    if held {
+        audit::record(
+            &mut *tx,
+            "mail",
+            "fill.held",
+            Some(&req.account_id.to_string()),
+            serde_json::json!({
+                "station_id": req.station_id,
+                "error": error_kind(e),
+                "attempts": req.attempts + 1,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(held)
+}
+
+/// mailcow was there and said no, or gave an answer that makes no sense.
+/// Everything else says nothing about this request.
+fn refused(e: &ImapError) -> bool {
+    matches!(
+        e,
+        ImapError::LoginRefused { .. }
+            | ImapError::Refused { .. }
+            | ImapError::Protocol(_)
+            | ImapError::Invalid { .. }
+    )
+}
+
+/// The held requests, oldest first.
+pub async fn held(db: &PgPool) -> Result<Vec<HeldFill>, sqlx::Error> {
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        i32,
+        OffsetDateTime,
+        OffsetDateTime,
+    )> = sqlx::query_as(
+        "SELECT a.name, s.call_sign, r.last_error, r.attempts, r.requested_at, r.held_at \
+             FROM station_fill_requests r \
+             JOIN accounts a ON a.id = r.account_id \
+             JOIN stations s ON s.id = r.station_id \
+             WHERE r.held_at IS NOT NULL ORDER BY r.held_at, a.name, s.call_sign",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(account, call_sign, error, attempts, requested_at, held_at)| HeldFill {
+                account,
+                call_sign,
+                error,
+                attempts,
+                requested_at,
+                held_at,
+            },
+        )
+        .collect())
+}
+
+/// Try held requests again from the start: the one of `only` (account name,
+/// call sign), or all of them. Returns how many; each is audited.
+pub async fn retry(db: &PgPool, only: Option<(&str, &str)>) -> Result<usize, sqlx::Error> {
+    let (account, call_sign) = only.unzip();
+    let mut tx = db.begin().await?;
+    let released: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE station_fill_requests r \
+         SET attempts = 0, refusals = 0, held_at = NULL, next_attempt_at = now() \
+         FROM accounts a, stations s \
+         WHERE a.id = r.account_id AND s.id = r.station_id AND r.held_at IS NOT NULL \
+           AND ($1::text IS NULL OR (a.name = lower($1) AND s.call_sign = lower($2))) \
+         RETURNING r.account_id, r.station_id",
+    )
+    .bind(account)
+    .bind(call_sign)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (account_id, station_id) in &released {
+        audit::record(
+            &mut *tx,
+            "mail",
+            "fill.retried",
+            Some(&account_id.to_string()),
+            serde_json::json!({ "station_id": station_id }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(released.len())
 }
 
 /// The wait after a failed read that had `attempts` failures before it.

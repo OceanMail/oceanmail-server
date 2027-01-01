@@ -377,6 +377,127 @@ async fn a_failed_read_is_kept_and_retried_later(pool: PgPool) {
     assert_eq!(rows(&pool, a).await, queued(&[2, 3]));
 }
 
+async fn make_due(pool: &PgPool) {
+    sqlx::query("UPDATE station_fill_requests SET next_attempt_at = now()")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// (action, detail) of the fill events about a hold, in order.
+async fn hold_events(pool: &PgPool) -> Vec<(String, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT action, detail FROM audit_events \
+         WHERE action IN ('fill.held', 'fill.retried') ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Server #142: mailcow refuses the mailbox again and again.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_request_refused_too_often_is_held_for_the_operator(pool: PgPool) {
+    let dir = tmpdir();
+    let fake = bobs_mailbox().await;
+    let wrong = imap_client(&fake, &dir.0, "not-the-master-password");
+    let (_, a) = confirmed(&pool, &dir).await;
+
+    for n in 1..=fill::MAX_REFUSALS {
+        assert!(fill::held(&pool).await.unwrap().is_empty(), "before {n}");
+        make_due(&pool).await;
+        let report = fill::run_due(&pool, &wrong, DOMAIN, 10).await.unwrap();
+        let held = usize::from(n == fill::MAX_REFUSALS);
+        assert_eq!((report.failed, report.held), (1, held), "refusal {n}");
+    }
+    // Held: a pass finds nothing to do, even when the wait is over.
+    make_due(&pool).await;
+    assert_eq!(
+        fill::run_due(&pool, &wrong, DOMAIN, 10).await.unwrap(),
+        FillReport::default()
+    );
+    let held = fill::held(&pool).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].account.as_str(), held[0].call_sign.as_str()),
+        ("bob", "kd7aaa")
+    );
+    assert_eq!(held[0].error.as_deref(), Some("login_refused"));
+    assert_eq!(held[0].attempts, fill::MAX_REFUSALS);
+    // Ids and the error's name only: not the mailbox address.
+    assert_eq!(
+        hold_events(&pool).await,
+        [(
+            "fill.held".to_owned(),
+            serde_json::json!({
+                "station_id": a, "error": "login_refused", "attempts": fill::MAX_REFUSALS,
+            })
+        )]
+    );
+
+    // The operator fixed the cause and asks for another try.
+    assert_eq!(
+        fill::retry(&pool, Some(("bob", "kd7bbb"))).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        fill::retry(&pool, Some(("bob", "KD7AAA"))).await.unwrap(),
+        1
+    );
+    assert_eq!(hold_events(&pool).await[1].0, "fill.retried");
+    // It starts from the first refusal again, not from the last one.
+    fill::run_due(&pool, &wrong, DOMAIN, 10).await.unwrap();
+    assert!(fill::held(&pool).await.unwrap().is_empty());
+    make_due(&pool).await;
+    let dir2 = tmpdir();
+    let right = imap_client(&fake, &dir2.0, MASTER_PW);
+    let report = fill::run_due(&pool, &right, DOMAIN, 10).await.unwrap();
+    assert_eq!(report.queued, 2);
+    assert_eq!(rows(&pool, a).await, queued(&[2, 3]));
+    assert_eq!(fill::retry(&pool, None).await.unwrap(), 0);
+}
+
+/// Server #142: a new activation tries a held request again by itself, and a
+/// departure takes it away.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn a_new_activation_or_a_departure_ends_a_hold(pool: PgPool) {
+    let dir = tmpdir();
+    let (bob, a) = confirmed(&pool, &dir).await;
+    let hold = "UPDATE station_fill_requests \
+                SET held_at = now(), refusals = 12, attempts = 12, last_error = 'refused'";
+    sqlx::query(hold).execute(&pool).await.unwrap();
+    stations::set_disabled(&pool, "kd7aaa", true).await.unwrap();
+    stations::set_disabled(&pool, "kd7aaa", false)
+        .await
+        .unwrap();
+    assert!(fill::held(&pool).await.unwrap().is_empty());
+    assert_eq!(requests(&pool).await, [(bob, a, 0)]);
+
+    sqlx::query(hold).execute(&pool).await.unwrap();
+    assert_eq!(fill::held(&pool).await.unwrap().len(), 1);
+    home::holder_depart(&pool, bob, "kd7aaa").await.unwrap();
+    assert!(fill::held(&pool).await.unwrap().is_empty());
+}
+
+/// Server #142: a mailcow that is not there refuses nothing.
+#[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
+async fn an_outage_of_mailcow_never_holds_a_request(pool: PgPool) {
+    let dir = tmpdir();
+    let fake = bobs_mailbox().await;
+    let gone = imap_client(&fake, &dir.0, MASTER_PW);
+    drop(fake);
+    let (bob, a) = confirmed(&pool, &dir).await;
+    let tries = fill::MAX_REFUSALS + 3;
+    for _ in 0..tries {
+        make_due(&pool).await;
+        let report = fill::run_due(&pool, &gone, DOMAIN, 10).await.unwrap();
+        assert_eq!((report.failed, report.held), (1, 0));
+    }
+    assert_eq!(requests(&pool).await, [(bob, a, tries)]);
+    assert!(fill::held(&pool).await.unwrap().is_empty());
+    assert!(hold_events(&pool).await.is_empty());
+}
+
 #[sqlx::test(migrator = "oceanmail_server::db::MIGRATOR")]
 async fn no_row_can_reference_a_message_in_another_account(pool: PgPool) {
     let dir = tmpdir();

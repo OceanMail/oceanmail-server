@@ -405,7 +405,12 @@ for the next pass. It records `mail` / `fill.queued` with ids and counts only. A
 (departure, revocation) deletes the requests it covers before it cancels rows, so a fill it
 overtakes queues nothing, and one it waits for has its rows cancelled. A failed read keeps
 the request and retries it after 1 minute, doubling to at most 1 hour; the log gives ids and
-an error kind, never the mailbox address. INBOX only for now. IMAP `SINCE` compares dates
+an error kind, never the mailbox address. When mailcow itself refused a request's read 12 times
+(`MAX_REFUSALS`, about 7 hours: no such mailbox, login refused), the request is held (#142):
+it is not retried, `mail` / `fill.held` is recorded with ids and the error kind, and the operator
+sees it with `oceanmail-server fill held`. `fill retry ACCOUNT CALL_SIGN`, or `fill retry --all`,
+starts it again after the cause is fixed; so does a new activation. A mailcow that is down or
+unreachable refuses nothing, so an outage never holds a request. INBOX only for now. IMAP `SINCE` compares dates
 only, in mailcow's own time zone, so the search starts one day before the UTC date of the
 window's start: the window can hold up to two days more than `fill_window_days`, never less,
 whatever mailcow's time zone. The search runs in slices of 4,096 messages (by sequence number,
