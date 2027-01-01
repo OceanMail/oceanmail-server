@@ -30,7 +30,7 @@
 //! as revocation and disabling take it, and grant before request as a
 //! departure does (grant update, then [`super::queue::cancel`]).
 //!
-//! INBOX only in this step (#107 adds the other folders' pickup). IMAP's
+//! INBOX only in this step, as in [`super::pickup`]. IMAP's
 //! `SINCE` compares dates only, in mailcow's own time zone, so the search
 //! starts one day before the UTC date of the window's start: the window may
 //! hold up to two days more than `stations.fill_window_days`, never less,
@@ -40,8 +40,8 @@
 //! it with backoff: 1 minute, doubling, at most 1 hour. Logs carry ids and an
 //! error kind, never the mailbox address.
 //!
-//! Nothing calls [`run_due`] from `serve` yet: the poll task comes with the
-//! IMAP pickup (#107), which also needs the mail domain in the configuration.
+//! [`super::pickup::run_periodically`] calls [`run_due`] after each of its
+//! passes.
 
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -66,6 +66,9 @@ pub struct FillReport {
     pub skipped: usize,
     /// Requests whose mailbox read failed; they are retried later.
     pub failed: usize,
+    /// mailcow did not answer (connect, TLS or timeout), so the pass ended
+    /// there and left the other due requests for a later pass.
+    pub unreachable: bool,
 }
 
 struct Request {
@@ -130,10 +133,23 @@ pub async fn run_due(
                     "fill from mailcow failed; will retry"
                 );
                 retry_later(db, &req).await?;
+                // A mailcow that is down would cost one timeout per request.
+                if unreachable(&e) {
+                    report.unreachable = true;
+                    break;
+                }
             }
         }
     }
     Ok(report)
+}
+
+/// mailcow did not answer at all, as opposed to refusing this one mailbox.
+pub(super) fn unreachable(e: &ImapError) -> bool {
+    matches!(
+        e,
+        ImapError::Io(_) | ImapError::Tls(_) | ImapError::Timeout(_)
+    )
 }
 
 /// The INBOX's `UIDVALIDITY` and the UIDs filed on or after `since`.
@@ -244,8 +260,6 @@ async fn queue(
 /// Keep a request whose read failed, due again after the backoff. A request
 /// replaced or cancelled meanwhile is left alone.
 async fn retry_later(db: &PgPool, req: &Request) -> Result<(), sqlx::Error> {
-    let shift = u32::try_from(req.attempts.clamp(0, 12)).unwrap_or(12);
-    let backoff = (60_i64 << shift).min(MAX_BACKOFF_SECS);
     sqlx::query(
         "UPDATE station_fill_requests \
          SET attempts = attempts + 1, next_attempt_at = now() + make_interval(secs => $4) \
@@ -254,15 +268,21 @@ async fn retry_later(db: &PgPool, req: &Request) -> Result<(), sqlx::Error> {
     .bind(req.account_id)
     .bind(req.station_id)
     .bind(req.requested_at)
-    .bind(backoff as f64)
+    .bind(backoff_secs(req.attempts))
     .execute(db)
     .await?;
     Ok(())
 }
 
+/// The wait after a failed read that had `attempts` failures before it.
+pub(super) fn backoff_secs(attempts: i32) -> f64 {
+    let shift = u32::try_from(attempts.clamp(0, 12)).unwrap_or(12);
+    (60_i64 << shift).min(MAX_BACKOFF_SECS) as f64
+}
+
 /// A short name for the log. Never the error text, which can hold the
 /// mailbox address or text from mailcow.
-fn error_kind(e: &ImapError) -> &'static str {
+pub(super) fn error_kind(e: &ImapError) -> &'static str {
     match e {
         ImapError::PasswordFile { .. }
         | ImapError::PasswordFormat(_)

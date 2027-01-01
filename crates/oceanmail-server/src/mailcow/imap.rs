@@ -640,6 +640,41 @@ impl ImapSession {
         Ok(uids)
     }
 
+    /// The highest UID in the open mailbox, 0 if it was empty when it was
+    /// opened.
+    pub async fn highest_uid(&mut self) -> Result<u32, ImapError> {
+        // `*` names no message in an empty mailbox, and a server may refuse it.
+        if self.selected()?.exists == 0 {
+            return Ok(0);
+        }
+        let done = self.command("UID FETCH", "* (UID)").await?;
+        Ok(done
+            .untagged
+            .iter()
+            .filter_map(fetch_uid)
+            .max()
+            .unwrap_or(0))
+    }
+
+    /// The UIDs above `uid` in the open mailbox, ascending: the mail filed
+    /// since the one with `uid`.
+    pub async fn uids_above(&mut self, uid: u32) -> Result<Vec<u32>, ImapError> {
+        self.selected()?;
+        let Some(first) = uid.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let done = self
+            .command("UID FETCH", &format!("{first}:* (UID)"))
+            .await?;
+        let mut uids: Vec<u32> = done.untagged.iter().filter_map(fetch_uid).collect();
+        // `n:*` always names the last message, also when its UID is below n
+        // (RFC 9051 section 9, `seq-range`).
+        uids.retain(|found| *found > uid);
+        uids.sort_unstable();
+        uids.dedup();
+        Ok(uids)
+    }
+
     /// The UIDs of the messages in the open mailbox whose internal date (when
     /// mailcow filed them) is on or after `since`, ascending (`UID SEARCH
     /// SINCE`). IMAP compares dates only, ignoring the time and the time zone

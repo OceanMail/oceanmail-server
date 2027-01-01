@@ -7,7 +7,7 @@ use oceanmail_server::keys::{self, DirectorySigner};
 use oceanmail_server::stations::{
     self, StationCa, api::StationState, tls::StationPeer, tls::StationTlsListener,
 };
-use oceanmail_server::{Config, db, http, mail};
+use oceanmail_server::{Config, db, http, mail, mailcow};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -394,6 +394,23 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         }
     };
 
+    // Pickup of new mail, only with a poll interval configured. Fail closed:
+    // a bad master password or CA file stops the start.
+    let pickup_task = match (&config.mailcow_poll, &config.mailcow_imap) {
+        (Some(poll), Some(imap)) => {
+            let imap = mailcow::imap::MailcowImap::from_config(imap)?;
+            tracing::info!(every = ?poll.interval, "mail pickup from mailcow started");
+            Some(tokio::spawn(mail::pickup::run_periodically(
+                pool.clone(),
+                imap,
+                poll.mail_domain.clone(),
+                poll.interval,
+                stop_rx.clone(),
+            )))
+        }
+        _ => None,
+    };
+
     let retention = tokio::spawn(oceanmail_server::retention::run_periodically(
         pool.clone(),
         config.retention.clone(),
@@ -439,6 +456,9 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> Result<(), Box<dyn std::er
         t.await??;
     }
     let _ = retention_task.await;
+    if let Some(t) = pickup_task {
+        let _ = t.await;
+    }
     // Let a send in progress finish and store its result. If it is cut off,
     // its recipients are held as unknown for the operator (mail::outbound).
     if let Some(t) = outbound_task
